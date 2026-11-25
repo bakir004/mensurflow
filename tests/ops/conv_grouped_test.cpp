@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -241,6 +242,31 @@ void test_conv_transpose2d() {
                         "conv_transpose2d autograd bias");
 }
 
+// An infinity in the input must reach only the weight gradients of the taps that read it: the
+// vectorized kernels read past the end of a row (other rows' cells) in their last chunk and must
+// not let those cells in, not even multiplied by 0 (inf * 0 = NaN).
+void test_infinity_in_input() {
+    const float inf = std::numeric_limits<float>::infinity();
+    for (std::int64_t stride : {1, 2}) {
+        for (std::int64_t groups : {2, 4}) { // depthwise (groups == C_in) and grouped
+            const reference::ConvConfig c{1, 4, 9, 10, 4, 3, 3, stride, stride, 1, 1, 1, 1, groups};
+            auto x = test::random_values(numel(x_shape(c)), 61);
+            x[0] = inf;                                                    // corner of plane 0
+            x[static_cast<std::size_t>((1 * 9 + 4) * 10 + 9)] = -inf;      // right edge of plane 1
+            x[static_cast<std::size_t>(((3 * 9) + 8) * 10 + 9)] = inf;     // last cell of plane 3
+            const auto gy = test::random_values(numel(y_shape(c)), 62);
+            const Tensor gw = conv2d_backward_weight(Tensor::from_vector(gy, y_shape(c)),
+                                                     Tensor::from_vector(x, x_shape(c)),
+                                                     w_shape(c), {stride, stride}, {1, 1}, {1, 1},
+                                                     groups);
+            test::require_close(gw.to_vector<float>(), reference::conv_backward_weight(gy, x, c),
+                                1e-4, 1e-4,
+                                "inf input, stride " + std::to_string(stride) + " groups " +
+                                    std::to_string(groups));
+        }
+    }
+}
+
 void test_errors() {
     using E = std::invalid_argument;
     const Tensor x = Tensor::ones({1, 4, 6, 6});
@@ -273,6 +299,7 @@ int main() {
         test_parallel();
         test_conv1d();
         test_conv_transpose2d();
+        test_infinity_in_input();
         test_errors();
     });
 }

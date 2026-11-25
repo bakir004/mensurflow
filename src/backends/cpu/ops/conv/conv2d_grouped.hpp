@@ -7,18 +7,25 @@
 // kernel taps: tap (i, j) reads input row oh * stride_h - pad_h + i * dilation_h (and likewise for
 // columns), so H_out = floor((H + 2 pad_h - dilation_h (kH - 1) - 1) / stride_h) + 1.
 //
-// Two paths:
+// Three paths:
 // * depthwise (C_in/G == 1, each output channel reads one input channel: MobileNet's 3x3 layers):
 //   no im2col. The input plane is copied into a zero-padded buffer split into stride_h x stride_w
-//   phase planes; every tap is then one contiguous AVX2 FMA run over the whole "wide" output plane
-//   (junk columns dropped at the end). The weight gradient is one dot product per tap over the same
-//   wide plane; the data gradient (stride 1) runs the same trick on the padded output gradient with
-//   the flipped taps, other strides a direct scatter per plane.
+//   phase planes, so every tap reads one contiguous run. The forward pass sums the taps of 8
+//   outputs in a register and stores them once; the weight gradient keeps one accumulator per tap
+//   (up to 64 taps) while reading the gradient once; the data gradient is the forward pass's
+//   adjoint (tap * gradient added into a zeroed phase buffer, read back out; stride 1 uses the
+//   flipped-tap correlation instead).
+// * small groups (at most 16 output channels per group, AVX2): a direct kernel on the group's phase
+//   planes, 4 output channels x 16 positions in registers per (input channel, tap) step; the weight
+//   gradient as blocked dot products over the valid columns.
 // * otherwise: the forward pass in tasks of (image, group, tile of output pixels), each building
 //   the tile's dilated im2col block and running the single-threaded packed GEMM into the tile's
 //   output columns. The data gradient with stride 1 is the forward pass of the gradient with the
 //   flipped, transposed weight (same tiles); other strides compute weight_g^T * grad_y_g per
 //   (image, group) and a dilated col2im. The weight gradient sums per-image GEMMs in image order.
+//
+// Vector reads that run past the end of a row only ever feed outputs that are dropped, or are
+// masked off: an inf in the input reaches exactly the gradients of the taps that read it.
 //
 // The parallel versions split those tasks, planes or channels across threads (or, for the col2im
 // path with fewer (image, group) pairs than threads, run the GEMM on all threads); every output is
