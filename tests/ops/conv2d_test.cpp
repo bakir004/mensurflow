@@ -280,8 +280,11 @@ void test_errors() {
     test::require_throws<E>([&] { conv2d(x, w, &bias_2d); }, "2-D bias");
     test::require_throws<E>([&] { conv2d(x, w, &b, {0, 1}); }, "zero stride");
     test::require_throws<E>([&] { conv2d(x, w, &b, {1, 1}, {0, -1}); }, "negative padding");
-    test::require_throws<E>([&] { conv2d(x, w, &b, {1, 1}, {0, 0}, {2, 1}); }, "dilation 2");
-    test::require_throws<E>([&] { conv2d(x, w, &b, {1, 1}, {0, 0}, {1, 1}, 2); }, "groups 2");
+    // Dilation and groups are supported since 2026-11-25 (conv_grouped_test); these are invalid.
+    test::require_throws<E>([&] { conv2d(x, w, &b, {1, 1}, {0, 0}, {3, 1}); },
+                            "dilated kernel taller than the input");
+    test::require_throws<E>([&] { conv2d(x, w, &b, {1, 1}, {0, 0}, {1, 1}, 2); },
+                            "groups 2 does not divide C_out = 3");
     test::require_throws<E>([&] { conv2d(x, Tensor::zeros({3, 2, 6, 3})); },
                             "kernel taller than the input");
     const Tensor wide = Tensor::zeros({3, 2, 3, 8});

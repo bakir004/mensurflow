@@ -19,6 +19,7 @@
 #include "backends/cpu/ops/random/random.hpp"
 #include "backends/cpu/ops/reduction/reduction.hpp"
 #include "backends/cpu/ops/softmax/softmax.hpp"
+#include "backends/cpu/register_reduction_conv.hpp"
 #include "backends/cpu/threads.hpp"
 #include "core/dispatcher.hpp"
 #include "core/registry.hpp"
@@ -971,6 +972,7 @@ class CpuBackend final : public Backend {
         add(OpId::RmsNormBackward, rms_norm_backward_kernel);
         add(OpId::BatchNorm, batch_norm_kernel);
         add(OpId::BatchNormBackward, batch_norm_backward_kernel);
+        register_reduction_conv_kernels(dispatcher);
     }
 
   private:

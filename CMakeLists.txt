@@ -71,7 +71,18 @@ add_library(mensurflow
     src/backends/cpu/ops/reduction/reduction.cpp
     src/backends/cpu/ops/softmax/softmax.cpp
     src/backends/cpu/ops/optimizer.cpp
-    src/backends/cpu/ops/normalization.cpp)
+    src/backends/cpu/ops/normalization.cpp
+    src/backends/cpu/register_reduction_conv.cpp
+    src/backends/cpu/ops/reduction/axis_reductions.cpp
+    src/backends/cpu/ops/reduction/sort.cpp
+    src/backends/cpu/ops/reduction/segment.cpp
+    src/backends/cpu/ops/conv/adaptive_pool.cpp
+    src/backends/cpu/ops/conv/conv2d_grouped.cpp
+    src/backends/cpu/ops/conv/upsample.cpp
+    src/backends/cpu/ops/gemm/pairwise_distance.cpp
+    src/ops/sort.cpp
+    src/ops/segment.cpp
+    src/ops/linalg.cpp)
 # PUBLIC requirements also apply to programs that link against the library.
 target_include_directories(mensurflow
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -190,6 +201,12 @@ mensurflow_add_test(argmin_test tests/ops/argmin_test.cpp)
 mensurflow_add_test(var_std_test tests/ops/var_std_test.cpp)
 mensurflow_add_test(softmax_loss_test tests/ops/softmax_loss_test.cpp)
 mensurflow_add_test(optimizer_normalization_test tests/ops/optimizer_normalization_test.cpp)
+mensurflow_add_test(axis_reductions_test tests/ops/axis_reductions_test.cpp)
+mensurflow_add_test(sort_test tests/ops/sort_test.cpp)
+mensurflow_add_test(pool_upsample_test tests/ops/pool_upsample_test.cpp)
+mensurflow_add_test(conv_grouped_test tests/ops/conv_grouped_test.cpp)
+mensurflow_add_test(segment_test tests/ops/segment_test.cpp)
+mensurflow_add_test(einsum_test tests/ops/einsum_test.cpp)
 
 # Benchmarks are not tests: run them by hand, e.g. ./elementwise_benchmark.
 # The shared harness every benchmark uses (timing, checks, header, table): benchmarks/bench.hpp.
@@ -308,6 +325,8 @@ mensurflow_add_benchmark(ger_benchmark benchmarks/blas/ger_benchmark.cpp)
 mensurflow_add_benchmark(movement_benchmark benchmarks/movement_benchmark.cpp)
 mensurflow_add_benchmark(random_indexing_benchmark benchmarks/random_indexing_benchmark.cpp)
 mensurflow_add_benchmark(softmax_loss_benchmark benchmarks/softmax_loss_benchmark.cpp)
+mensurflow_add_benchmark(axis_ops_benchmark benchmarks/blas/axis_ops_benchmark.cpp)
+mensurflow_add_benchmark(conv_extra_benchmark benchmarks/conv/conv_extra_benchmark.cpp)
 
 # LibTorch from a CPU PyTorch wheel is an optional native reference, not a core dependency.
 # Configure a separate build directory with Torch's CMake prefix when enabling this target.

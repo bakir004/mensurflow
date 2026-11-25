@@ -124,7 +124,35 @@ enum class OpId {
     RmsNorm,
     RmsNormBackward,
     BatchNorm,
-    BatchNormBackward
+    BatchNormBackward,
+    // Reductions, sorting, pooling, convolution and segments of the 2026-11-20 plan (Asja); the
+    // CPU kernels are registered in src/backends/cpu/register_reduction_conv.cpp.
+    SumOfSquares,
+    Any,
+    All,
+    LogSumExp,
+    LogSumExpBackward,
+    Cumsum,
+    Norm,
+    NormBackward,
+    Normalize,
+    NormalizeBackward,
+    Sort,
+    SortBackward,
+    AdaptiveAvgPool2d,
+    AdaptiveAvgPool2dBackward,
+    GlobalMaxPool2d,
+    GlobalMaxPool2dBackward,
+    Conv2dGrouped,
+    Conv2dGroupedBackwardData,
+    Conv2dGroupedBackwardWeight,
+    UpsampleNearest2d,
+    UpsampleNearest2dBackward,
+    UpsampleBilinear2d,
+    UpsampleBilinear2dBackward,
+    SegmentReduce,
+    SegmentReduceBackward,
+    PairwiseDistanceFinish
 };
 
 const char* op_name(OpId op);
@@ -193,6 +221,14 @@ struct OpArgs {
     std::uint64_t offset = 0;
     bool training = true;  // Dropout: eval mode is the identity.
     int reduction = 0;     // Losses: 0 none, 1 sum, 2 mean (the order of mensurflow::Reduction).
+    // Convolution with dilation or groups: {dilation_h, dilation_w} and the group count.
+    std::vector<std::int64_t> dilation{};
+    std::int64_t groups = 1;
+    double order = 2.0;         // norm / normalize: p (infinity for the max norm)
+    bool descending = false;    // sort
+    bool reverse = false;       // cumsum: suffix sums (the backward pass)
+    bool align_corners = false; // bilinear upsampling
+    int segment_op = 0;         // segment reductions: 0 sum, 1 max, 2 min, 3 prod
     TuningConfig tuning{}; // Set by dispatch() from the active tuner; only tunable kernels read it.
 };
 

@@ -221,6 +221,58 @@ const char* op_name(OpId op) {
         return "batch_norm";
     case OpId::BatchNormBackward:
         return "batch_norm_backward";
+    case OpId::SumOfSquares:
+        return "sum_of_squares";
+    case OpId::Any:
+        return "any";
+    case OpId::All:
+        return "all";
+    case OpId::LogSumExp:
+        return "logsumexp";
+    case OpId::LogSumExpBackward:
+        return "logsumexp_backward";
+    case OpId::Cumsum:
+        return "cumsum";
+    case OpId::Norm:
+        return "norm";
+    case OpId::NormBackward:
+        return "norm_backward";
+    case OpId::Normalize:
+        return "normalize";
+    case OpId::NormalizeBackward:
+        return "normalize_backward";
+    case OpId::Sort:
+        return "sort";
+    case OpId::SortBackward:
+        return "sort_backward";
+    case OpId::AdaptiveAvgPool2d:
+        return "adaptive_avg_pool2d";
+    case OpId::AdaptiveAvgPool2dBackward:
+        return "adaptive_avg_pool2d_backward";
+    case OpId::GlobalMaxPool2d:
+        return "global_max_pool2d";
+    case OpId::GlobalMaxPool2dBackward:
+        return "global_max_pool2d_backward";
+    case OpId::Conv2dGrouped:
+        return "conv2d_grouped";
+    case OpId::Conv2dGroupedBackwardData:
+        return "conv2d_grouped_backward_data";
+    case OpId::Conv2dGroupedBackwardWeight:
+        return "conv2d_grouped_backward_weight";
+    case OpId::UpsampleNearest2d:
+        return "upsample_nearest2d";
+    case OpId::UpsampleNearest2dBackward:
+        return "upsample_nearest2d_backward";
+    case OpId::UpsampleBilinear2d:
+        return "upsample_bilinear2d";
+    case OpId::UpsampleBilinear2dBackward:
+        return "upsample_bilinear2d_backward";
+    case OpId::SegmentReduce:
+        return "segment_reduce";
+    case OpId::SegmentReduceBackward:
+        return "segment_reduce_backward";
+    case OpId::PairwiseDistanceFinish:
+        return "pairwise_distance_finish";
     }
     throw std::invalid_argument("invalid OpId");
 }
