@@ -3,6 +3,7 @@
 // differences) and autograd, the sequential versus parallel kernels at several thread counts
 // (including long axes split into blocks), special values, views, empty shapes and errors.
 #include "backends/cpu/ops/reduction/axis_reductions.hpp"
+#include "backends/cpu/ops/simd_exp.hpp"
 #include "backends/cpu/threads.hpp"
 #include "gradient_check.hpp"
 #include "mensurflow/mensurflow.hpp"
@@ -21,6 +22,12 @@
 using namespace mensurflow;
 
 namespace {
+
+#ifdef MENSURFLOW_EXP_AVX2
+MENSURFLOW_EXP_TARGET void vector_exp8(const float* in, float* out) {
+    _mm256_storeu_ps(out, cpu::simd::exp_avx2(_mm256_loadu_ps(in)));
+}
+#endif
 
 const float nan = std::numeric_limits<float>::quiet_NaN();
 const float inf = std::numeric_limits<float>::infinity();
@@ -399,6 +406,48 @@ void test_parallel() {
     cpu::set_max_threads(original);
 }
 
+// simd_exp.hpp: within 2 ulp of std::exp over the useful range, the scalar twin equal to the vector
+// version bit for bit, and the ends (0 below -87.3, inf above 88.7, NaN kept).
+void test_simd_exp() {
+    std::vector<float> xs;
+    for (float v = -87.0f; v < 88.0f; v += 0.0137f) {
+        xs.push_back(v);
+    }
+    for (float v : {0.0f, -0.0f, 1e-8f, -1e-8f, 0.5f, -0.5f}) {
+        xs.push_back(v);
+    }
+    for (float v : xs) {
+        const float got = cpu::simd::exp_scalar(v);
+        const float want = std::exp(v);
+        const double ulp = std::nextafter(want, inf) - want;
+        test::require(std::abs(static_cast<double>(got) - want) <= 2.0 * ulp,
+                      "exp_scalar(" + std::to_string(v) + ") = " + std::to_string(got) +
+                          ", std::exp = " + std::to_string(want));
+    }
+    test::require(cpu::simd::exp_scalar(-100.0f) == 0.0f && cpu::simd::exp_scalar(-inf) == 0.0f,
+                  "exp below the range is 0");
+    test::require(cpu::simd::exp_scalar(89.0f) == inf && cpu::simd::exp_scalar(inf) == inf,
+                  "exp above the range is inf");
+    test::require(std::isnan(cpu::simd::exp_scalar(nan)), "exp of NaN is NaN");
+#ifdef MENSURFLOW_EXP_AVX2
+    if (cpu::simd::exp_avx2_available()) {
+        xs.insert(xs.end(), {-100.0f, -inf, 89.0f, inf, nan, -87.33f, 88.72f});
+        while (xs.size() % 8 != 0) {
+            xs.push_back(1.0f);
+        }
+        std::vector<float> vec(xs.size());
+        for (std::size_t k = 0; k < xs.size(); k += 8) {
+            vector_exp8(xs.data() + k, vec.data() + k);
+        }
+        for (std::size_t k = 0; k < xs.size(); ++k) {
+            const float s = cpu::simd::exp_scalar(xs[k]);
+            test::require(std::memcmp(&s, &vec[k], sizeof s) == 0,
+                          "vector and scalar exp differ at " + std::to_string(xs[k]));
+        }
+    }
+#endif
+}
+
 void test_views_and_errors() {
     const auto x = test::random_values(12, 3);
     const Tensor t = Tensor::from_vector(x, {3, 4}).transpose(0, 1); // [4, 3] view
@@ -429,6 +478,7 @@ int main() {
         test_normalize_finite_differences();
         test_whole_tensor();
         test_special_values();
+        test_simd_exp();
         test_views_and_errors();
     });
 }

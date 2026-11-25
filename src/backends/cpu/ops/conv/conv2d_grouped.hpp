@@ -9,13 +9,22 @@
 //
 // Two paths:
 // * depthwise (C_in/G == 1, each output channel reads one input channel: MobileNet's 3x3 layers):
-//   a direct loop per plane, tap by tap over whole output rows, no im2col;
-// * otherwise, per (image, group): a dilated im2col of the group's channels and the packed GEMM.
+//   no im2col. The input plane is copied into a zero-padded buffer split into stride_h x stride_w
+//   phase planes; every tap is then one contiguous AVX2 FMA run over the whole "wide" output plane
+//   (junk columns dropped at the end). The weight gradient is one dot product per tap over the same
+//   wide plane; the data gradient (stride 1) runs the same trick on the padded output gradient with
+//   the flipped taps, other strides a direct scatter per plane.
+// * otherwise: the forward pass in tasks of (image, group, tile of output pixels), each building
+//   the tile's dilated im2col block and running the single-threaded packed GEMM into the tile's
+//   output columns. The data gradient with stride 1 is the forward pass of the gradient with the
+//   flipped, transposed weight (same tiles); other strides compute weight_g^T * grad_y_g per
+//   (image, group) and a dilated col2im. The weight gradient sums per-image GEMMs in image order.
 //
-// The parallel versions split (image, group) pairs or planes across threads, or, when there are
-// fewer of those than threads, run the GEMM itself on all threads; every output is computed with
-// the same operations in the same order, so they give exactly the sequential bits at every thread
-// count. Callers (src/ops) have validated the shapes; buffers are contiguous.
+// The parallel versions split those tasks, planes or channels across threads (or, for the col2im
+// path with fewer (image, group) pairs than threads, run the GEMM on all threads); every output is
+// computed with the same operations in the same order as in the sequential version, so they give
+// exactly the sequential bits at every thread count. AVX2 is chosen at run time, the same way in
+// both. Callers (src/ops) have validated the shapes; buffers are contiguous.
 #pragma once
 
 #include <cstdint>

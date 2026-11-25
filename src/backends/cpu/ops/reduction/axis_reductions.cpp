@@ -1,6 +1,7 @@
 #include "backends/cpu/ops/reduction/axis_reductions.hpp"
 
 #include "backends/cpu/ops/reduction/axis_engine.hpp"
+#include "backends/cpu/ops/simd_exp.hpp"
 #include "backends/cpu/parallel.hpp"
 
 #include <algorithm>
@@ -17,25 +18,111 @@ constexpr float inf = std::numeric_limits<float>::infinity();
 constexpr float nan = std::numeric_limits<float>::quiet_NaN();
 constexpr std::int64_t lanes8 = 8;
 
+// ---- AVX2 sums of squares / absolute values in double ---------------------------------------
+//
+// Floats are widened to double 4 at a time; a contiguous line keeps 16 double lanes (element k of a
+// group of 16 goes to lane k), the tail goes to lanes 0, 1, ..., and the lanes are added in a fixed
+// tree. A strided block keeps one double per position and adds the rows in order. The sequential and
+// parallel kernels make the same choice (avx2 below), so they give the same bits.
+
+#ifdef MENSURFLOW_EXP_AVX2
+template <bool Square> MENSURFLOW_EXP_TARGET inline __m256d widen_term(__m128 v, __m256d acc) {
+    const __m256d d = _mm256_cvtps_pd(v);
+    if constexpr (Square) {
+        return _mm256_fmadd_pd(d, d, acc);
+    } else {
+        return _mm256_add_pd(acc, _mm256_andnot_pd(_mm256_set1_pd(-0.0), d));
+    }
+}
+
+template <bool Square>
+MENSURFLOW_EXP_TARGET double power_sum_line_avx2(const float* p, std::int64_t n) {
+    __m256d a0 = _mm256_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
+    std::int64_t k = 0;
+    for (; k + 16 <= n; k += 16) {
+        const __m256 v0 = _mm256_loadu_ps(p + k);
+        const __m256 v1 = _mm256_loadu_ps(p + k + 8);
+        a0 = widen_term<Square>(_mm256_castps256_ps128(v0), a0);
+        a1 = widen_term<Square>(_mm256_extractf128_ps(v0, 1), a1);
+        a2 = widen_term<Square>(_mm256_castps256_ps128(v1), a2);
+        a3 = widen_term<Square>(_mm256_extractf128_ps(v1, 1), a3);
+    }
+    alignas(32) double lane[16];
+    _mm256_store_pd(lane, a0);
+    _mm256_store_pd(lane + 4, a1);
+    _mm256_store_pd(lane + 8, a2);
+    _mm256_store_pd(lane + 12, a3);
+    for (std::int64_t l = 0; k < n; ++k, ++l) {
+        const double v = p[k];
+        lane[l] += Square ? v * v : std::abs(v);
+    }
+    for (int width = 8; width >= 1; width /= 2) {
+        for (int l = 0; l < width; ++l) {
+            lane[l] += lane[l + width];
+        }
+    }
+    return lane[0];
+}
+
+template <bool Square>
+MENSURFLOW_EXP_TARGET void power_sum_strided_avx2(const float* x, std::int64_t inner,
+                                                  std::int64_t count, std::int64_t n, double* acc) {
+    for (std::int64_t j = 0; j < n; ++j) {
+        acc[j] = 0.0;
+    }
+    for (std::int64_t r = 0; r < count; ++r) {
+        const float* row = x + r * inner;
+        std::int64_t j = 0;
+        for (; j + 4 <= n; j += 4) {
+            _mm256_storeu_pd(acc + j, widen_term<Square>(_mm_loadu_ps(row + j), _mm256_loadu_pd(acc + j)));
+        }
+        for (; j < n; ++j) {
+            const double v = row[j];
+            acc[j] = Square ? std::fma(v, v, acc[j]) : acc[j] + std::abs(v);
+        }
+    }
+}
+#endif
+
 // ---- Reduction objects (see axis_engine.hpp) ------------------------------------------------
 
-struct SumSquares {
+// sum(x^2) (Square) or sum(|x|), in double, with an AVX2 block when the CPU has it.
+template <bool Square> struct PowerSum {
     using Acc = double;
     const float* x;
+    bool avx2;
     Acc identity() const { return 0.0; }
     void add(Acc& a, std::int64_t k) const {
         const double v = x[k];
-        a += v * v;
+        a += Square ? v * v : std::abs(v);
     }
     void merge(Acc& a, const Acc& b) const { a += b; }
+    void block(std::int64_t start, std::int64_t inner, std::int64_t count, std::int64_t n,
+               Acc* acc) const {
+#ifdef MENSURFLOW_EXP_AVX2
+        if (avx2) {
+            if (inner == 1) {
+                acc[0] = power_sum_line_avx2<Square>(x + start, count);
+            } else {
+                power_sum_strided_avx2<Square>(x + start, inner, count, n, acc);
+            }
+            return;
+        }
+#endif
+        if (inner == 1) {
+            acc[0] = axis::reduce_contiguous(*this, start, count);
+        } else {
+            axis::reduce_strided(*this, start, inner, count, n, acc);
+        }
+    }
 };
 
-struct SumAbs {
-    using Acc = double;
-    const float* x;
-    Acc identity() const { return 0.0; }
-    void add(Acc& a, std::int64_t k) const { a += std::abs(static_cast<double>(x[k])); }
-    void merge(Acc& a, const Acc& b) const { a += b; }
+struct SumSquares : PowerSum<true> {
+    explicit SumSquares(const float* data) : PowerSum<true>{data, simd::exp_avx2_available()} {}
+};
+
+struct SumAbs : PowerSum<false> {
+    explicit SumAbs(const float* data) : PowerSum<false>{data, simd::exp_avx2_available()} {}
 };
 
 struct SumPow {
@@ -109,9 +196,159 @@ struct LseAcc {
 // 1, so a float sum of 1024 of them keeps about 7 digits).
 constexpr std::int64_t lse_flush = 1024;
 
+// ---- exp loops: AVX2 (simd_exp.hpp) or std::exp ---------------------------------------------
+//
+// The choice is made once per call (LogSumExp::avx2) and is the same for the sequential and the
+// parallel kernel, so both give the same bits. The AVX2 loops keep the scalar loops' structure (lane
+// l takes elements k + l of each group of 8; the tail goes to lanes 0, 1, ...), and their scalar
+// tails use simd::exp_scalar, the bit-exact twin of the vector exp.
+
+#ifdef MENSURFLOW_EXP_AVX2
+// lane[l] += exp(p[k + l] - shift) over the groups of 8 in [b, e), then the tail.
+MENSURFLOW_EXP_TARGET void exp_lanes_avx2(const float* p, std::int64_t b, std::int64_t e,
+                                          float shift, float* lane) {
+    __m256 acc = _mm256_loadu_ps(lane);
+    const __m256 s = _mm256_set1_ps(shift);
+    std::int64_t k = b;
+    for (; k + lanes8 <= e; k += lanes8) {
+        acc = _mm256_add_ps(acc, simd::exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(p + k), s)));
+    }
+    _mm256_storeu_ps(lane, acc);
+    for (std::int64_t l = 0; k < e; ++k, ++l) {
+        lane[l] += simd::exp_scalar(p[k] - shift);
+    }
+}
+
+// partial[j] += exp(row[j] - shift[j]) for j in [0, n).
+MENSURFLOW_EXP_TARGET void exp_row_avx2(const float* row, const float* shift, float* partial,
+                                        std::int64_t n) {
+    std::int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const __m256 v = _mm256_sub_ps(_mm256_loadu_ps(row + j), _mm256_loadu_ps(shift + j));
+        _mm256_storeu_ps(partial + j, _mm256_add_ps(_mm256_loadu_ps(partial + j), simd::exp_avx2(v)));
+    }
+    for (; j < n; ++j) {
+        partial[j] += simd::exp_scalar(row[j] - shift[j]);
+    }
+}
+
+// The largest element of p[0 .. count) ignoring NaNs (-inf if none), and whether there is a NaN.
+// The maximum does not depend on the order, so this gives the scalar loop's result exactly.
+MENSURFLOW_EXP_TARGET void max_line_avx2(const float* p, std::int64_t count, float& m, bool& bad) {
+    __m256 best = _mm256_set1_ps(-inf);
+    __m256 nans = _mm256_setzero_ps();
+    std::int64_t k = 0;
+    for (; k + 8 <= count; k += 8) {
+        const __m256 v = _mm256_loadu_ps(p + k);
+        best = _mm256_max_ps(v, best); // a NaN in v leaves best unchanged
+        nans = _mm256_or_ps(nans, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+    }
+    alignas(32) float lane[8];
+    _mm256_store_ps(lane, best);
+    m = -inf;
+    for (float v : lane) {
+        m = v > m ? v : m;
+    }
+    bad = _mm256_movemask_ps(nans) != 0;
+    for (; k < count; ++k) {
+        m = p[k] > m ? p[k] : m;
+        bad = bad || p[k] != p[k];
+    }
+}
+
+// out[k] = scale * exp(x[k] - shift) for k in [0, n).
+MENSURFLOW_EXP_TARGET void scaled_exp_avx2(const float* x, float* out, std::int64_t n, float shift,
+                                           float scale) {
+    const __m256 s = _mm256_set1_ps(shift);
+    const __m256 c = _mm256_set1_ps(scale);
+    std::int64_t k = 0;
+    for (; k + 8 <= n; k += 8) {
+        _mm256_storeu_ps(out + k,
+                         _mm256_mul_ps(c, simd::exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(x + k), s))));
+    }
+    for (; k < n; ++k) {
+        out[k] = scale * simd::exp_scalar(x[k] - shift);
+    }
+}
+
+// out[i] = scale[i] * exp(x[i] - shift[i]) for i in [0, n).
+MENSURFLOW_EXP_TARGET void scaled_exp_row_avx2(const float* x, float* out, std::int64_t n,
+                                               const float* shift, const float* scale) {
+    std::int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_sub_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(shift + i));
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(scale + i), simd::exp_avx2(v)));
+    }
+    for (; i < n; ++i) {
+        out[i] = scale[i] * simd::exp_scalar(x[i] - shift[i]);
+    }
+}
+#endif
+
+void exp_lanes(bool avx2, const float* p, std::int64_t b, std::int64_t e, float shift,
+               float* lane) {
+#ifdef MENSURFLOW_EXP_AVX2
+    if (avx2) {
+        exp_lanes_avx2(p, b, e, shift, lane);
+        return;
+    }
+#endif
+    (void)avx2;
+    std::int64_t k = b;
+    for (; k + lanes8 <= e; k += lanes8) {
+        for (std::int64_t l = 0; l < lanes8; ++l) {
+            lane[l] += std::exp(p[k + l] - shift);
+        }
+    }
+    for (std::int64_t l = 0; k < e; ++k, ++l) {
+        lane[l] += std::exp(p[k] - shift);
+    }
+}
+
+void exp_row(bool avx2, const float* row, const float* shift, float* partial, std::int64_t n) {
+#ifdef MENSURFLOW_EXP_AVX2
+    if (avx2) {
+        exp_row_avx2(row, shift, partial, n);
+        return;
+    }
+#endif
+    (void)avx2;
+    for (std::int64_t j = 0; j < n; ++j) {
+        partial[j] += std::exp(row[j] - shift[j]);
+    }
+}
+
+void scaled_exp(bool avx2, const float* x, float* out, std::int64_t n, float shift, float scale) {
+#ifdef MENSURFLOW_EXP_AVX2
+    if (avx2) {
+        scaled_exp_avx2(x, out, n, shift, scale);
+        return;
+    }
+#endif
+    (void)avx2;
+    for (std::int64_t k = 0; k < n; ++k) {
+        out[k] = scale * std::exp(x[k] - shift);
+    }
+}
+
+void scaled_exp_row(bool avx2, const float* x, float* out, std::int64_t n, const float* shift,
+                    const float* scale) {
+#ifdef MENSURFLOW_EXP_AVX2
+    if (avx2) {
+        scaled_exp_row_avx2(x, out, n, shift, scale);
+        return;
+    }
+#endif
+    (void)avx2;
+    for (std::int64_t i = 0; i < n; ++i) {
+        out[i] = scale[i] * std::exp(x[i] - shift[i]);
+    }
+}
+
 struct LogSumExp {
     using Acc = LseAcc;
     const float* x;
+    bool avx2; // simd::exp_avx2_available(), chosen once per call
     Acc identity() const { return {}; }
 
     // Two passes over a block: the maximum (and whether there is a NaN), then the exponentials,
@@ -145,10 +382,7 @@ struct LogSumExp {
             shift[j] = std::isinf(m[j]) ? 0.0f : m[j];
         }
         for (std::int64_t r = 0; r < count; ++r) {
-            const float* row = x + start + r * inner;
-            for (std::int64_t j = 0; j < n; ++j) {
-                partial[j] += std::exp(row[j] - shift[j]);
-            }
+            exp_row(avx2, x + start + r * inner, shift, partial, n);
             if ((r + 1) % lse_flush == 0) {
                 for (std::int64_t j = 0; j < n; ++j) {
                     total[j] += partial[j];
@@ -172,6 +406,14 @@ struct LogSumExp {
 
     // A contiguous line: 8 lanes for the maximum, 8 float lanes of exponentials flushed into double.
     Acc line(const float* p, std::int64_t count) const {
+#ifdef MENSURFLOW_EXP_AVX2
+        if (avx2) {
+            float m;
+            bool bad;
+            max_line_avx2(p, count, m, bad);
+            return exp_sum(p, count, m, bad);
+        }
+#endif
         float lane_max[lanes8];
         bool bad = false;
         for (float& v : lane_max) {
@@ -193,20 +435,17 @@ struct LogSumExp {
         for (float v : lane_max) {
             m = v > m ? v : m;
         }
+        return exp_sum(p, count, m, bad);
+    }
+
+    // The second pass of a line: sum exp(p - m) in 8 float lanes per 1024 elements, into double.
+    Acc exp_sum(const float* p, std::int64_t count, float m, bool bad) const {
         const float shift = std::isinf(m) ? 0.0f : m;
         double total = 0.0;
         for (std::int64_t b = 0; b < count; b += lse_flush) {
             const std::int64_t e = std::min(count, b + lse_flush);
             float lane[lanes8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            std::int64_t k = b;
-            for (; k + lanes8 <= e; k += lanes8) {
-                for (std::int64_t l = 0; l < lanes8; ++l) {
-                    lane[l] += std::exp(p[k + l] - shift);
-                }
-            }
-            for (std::int64_t l = 0; k < e; ++k, ++l) {
-                lane[l] += std::exp(p[k] - shift);
-            }
+            exp_lanes(avx2, p, b, e, shift, lane);
             total += ((static_cast<double>(lane[0]) + lane[1]) + (static_cast<double>(lane[2]) + lane[3])) +
                      ((static_cast<double>(lane[4]) + lane[5]) + (static_cast<double>(lane[6]) + lane[7]));
         }
@@ -508,13 +747,13 @@ void all_u8_parallel(const std::uint8_t* x, std::uint8_t* out, AxisDims d) {
 }
 
 void logsumexp_f32_sequential(const float* x, float* out, AxisDims d) {
-    axis::reduce(false, LogSumExp{x}, d, [out](std::int64_t position, const LseAcc& a) {
+    axis::reduce(false, LogSumExp{x, simd::exp_avx2_available()}, d, [out](std::int64_t position, const LseAcc& a) {
         out[position] = LogSumExp::finish(a);
     });
 }
 
 void logsumexp_f32_parallel(const float* x, float* out, AxisDims d) {
-    axis::reduce(true, LogSumExp{x}, d, [out](std::int64_t position, const LseAcc& a) {
+    axis::reduce(true, LogSumExp{x, simd::exp_avx2_available()}, d, [out](std::int64_t position, const LseAcc& a) {
         out[position] = LogSumExp::finish(a);
     });
 }
@@ -522,24 +761,28 @@ void logsumexp_f32_parallel(const float* x, float* out, AxisDims d) {
 namespace {
 void logsumexp_backward_impl(bool parallel, const float* x, const float* lse, const float* grad,
                              float* grad_x, const AxisDims& d) {
+    // grad * exp(x - lse); a line whose lse is -inf gets 0 (scale 0, shift 0 keeps exp finite).
+    const bool avx2 = simd::exp_avx2_available();
     axis::map_elements(parallel, d, [&](std::int64_t o, std::int64_t r0, std::int64_t r1) {
         const float* l = lse + o * d.inner;
         const float* g = grad + o * d.inner;
         if (d.inner == 1) {
-            const std::int64_t base = o * d.width;
-            const float shift = l[0];
-            const float scale = shift == -inf ? 0.0f : g[0];
-            const float safe_shift = shift == -inf ? 0.0f : shift;
-            for (std::int64_t r = r0; r < r1; ++r) {
-                grad_x[base + r] = scale * std::exp(x[base + r] - safe_shift);
-            }
+            const std::int64_t at = o * d.width + r0;
+            const bool empty = l[0] == -inf;
+            scaled_exp(avx2, x + at, grad_x + at, r1 - r0, empty ? 0.0f : l[0],
+                       empty ? 0.0f : g[0]);
             return;
+        }
+        std::vector<float> shift(static_cast<std::size_t>(d.inner));
+        std::vector<float> scale(static_cast<std::size_t>(d.inner));
+        for (std::int64_t i = 0; i < d.inner; ++i) {
+            const bool empty = l[i] == -inf;
+            shift[static_cast<std::size_t>(i)] = empty ? 0.0f : l[i];
+            scale[static_cast<std::size_t>(i)] = empty ? 0.0f : g[i];
         }
         for (std::int64_t r = r0; r < r1; ++r) {
             const std::int64_t row = (o * d.width + r) * d.inner;
-            for (std::int64_t i = 0; i < d.inner; ++i) {
-                grad_x[row + i] = l[i] == -inf ? 0.0f : g[i] * std::exp(x[row + i] - l[i]);
-            }
+            scaled_exp_row(avx2, x + row, grad_x + row, d.inner, shift.data(), scale.data());
         }
     });
 }

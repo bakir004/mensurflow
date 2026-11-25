@@ -76,7 +76,7 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`conv2d`|`*_sequential` and `*_parallel`, float32 NCHW. Parallel, three strategies chosen by thread count and shape (`conv2d_forward_strategy`, `conv2d_backward_data_strategy`): folded (im2col of a batch chunk of at most 32 MB on all threads, one large packed GEMM), whole images per thread, and (forward only) tiles of output pixels (each thread runs im2col of a tile of at most 384 pixels into its own buffer, the single-threaded GEMM and the bias); tiles for batches below the core count, short depths (K <= 170) and layers with <= 64 output channels, whole images for 1x1/stride 1 layers and small images when the batch spreads evenly over the cores (busiest thread at most 1.25x the average), folded otherwise; whole images and tiles run on at most one thread per physical core, each pinned to its core (`parallel_for_pinned`); col2im one task per (image, channel) plane; weight gradient in fixed image groups or one folded GEMM, no atomics; same bits at every thread count. Sequential: im2col + single-threaded packed GEMM per image; stride and zero padding per dimension, optional bias; dilation 1 and groups 1 only; forward, backward (data via col2im, weight, bias) and CPU autograd; see [CPU convolution and pooling](#cpu-convolution-and-pooling)|—|—|
 |`max_pool2d`|`*_sequential` and `*_parallel` (one task per output row, with AVX2 chosen at run time 8 output columns at a time, lane by lane with the sequential tie and NaN rules; columns whose window touches the padding stay scalar; backward one task per plane, so the scatter through the indices never races), float32 NCHW; exactly the sequential results at every thread count; kernel, stride (default = kernel) and zero padding per dimension; I64 indices saved per output element; forward, backward (scatter-add through the indices) and CPU autograd|—|—|
 |`avg_pool2d`|`*_sequential` and `*_parallel` (one task per output row; backward gathers per input row, adding in the sequential scatter's order), float32 NCHW; same bits at every thread count; kernel, stride (default = kernel) and zero padding per dimension; padding counts in the divisor (`count_include_pad = true`), `ceil_mode = false`; forward, backward and CPU autograd|—|—|
-|`conv2d` with dilation / groups, depthwise|`conv2d_grouped_*_sequential` and `*_parallel`, float32 NCHW: per (image, group) a dilated im2col and the packed GEMM; `groups == C_in` (depthwise, any multiplier) a direct per-plane loop, tap by tap over output rows; forward, backward data and weight, CPU autograd; parallel over (image, group) pairs, planes or channels, or the GEMM on all threads when pairs are fewer than threads; exactly the sequential bits at every thread count|—|—|
+|`conv2d` with dilation / groups, depthwise|`conv2d_grouped_*_sequential` and `*_parallel`, float32 NCHW: tasks of (image, group, tile of output pixels), each a dilated im2col of its tile and the single-threaded packed GEMM; stride-1 data gradient as the forward pass with the flipped weight; `groups == C_in` (depthwise, any multiplier) AVX2 runs over whole padded "wide" planes split into stride phases (no im2col); forward, backward data and weight, CPU autograd; exactly the sequential bits at every thread count|—|—|
 |`conv1d`|`conv2d` on `[N, C, 1, L]` views (every `conv2d` path, autograd through the views); stride, padding, dilation, groups|—|—|
 |`conv_transpose2d`|`conv2d_backward_data` of the matching convolution (plain or grouped kernels); stride, padding, output padding, dilation, groups, bias; CPU autograd for x, weight, bias|—|—|
 |`adaptive_avg_pool2d`, `global_avg_pool2d`, `global_max_pool2d`|`*_sequential` and `*_parallel` (output rows, input rows or planes per task), float32 NCHW; PyTorch's adaptive bins, sums in double; global max with `max_pool2d`'s tie and NaN rules and indices; forward, backward, CPU autograd; exactly the sequential bits|—|—|
@@ -187,11 +187,14 @@ packed before the kernel runs.
   `H_out = floor((H + 2 * pad_h - dilation_h * (kH - 1) - 1) / stride_h) + 1`. `groups` (at least
   1) must divide `C_in` and `C_out`; the weight is then `[C_out, C_in / groups, kH, kW]`. Dilation
   1 and groups 1 run the tuned kernels below; anything else runs `conv2d_grouped_*`
-  (`src/backends/cpu/ops/conv/conv2d_grouped.cpp`): per (image, group) a dilated im2col and the
-  packed GEMM, or, when `groups == C_in` (depthwise, any channel multiplier), a direct loop per
-  plane, tap by tap over whole output rows. The parallel versions split (image, group) pairs,
-  planes or channels, or run the GEMM on all threads when there are fewer pairs than threads;
-  exactly the sequential bits at every thread count. `conv2d_backward_data` and
+  (`src/backends/cpu/ops/conv/conv2d_grouped.cpp`). Forward: tasks of (image, group, tile of up
+  to 512 output pixels), each a dilated im2col of its tile and the single-threaded packed GEMM;
+  data gradient with stride 1: the same forward on the gradient with the flipped, transposed weight
+  (other strides: GEMM then col2im per (image, group)); weight gradient: per-image GEMMs summed in
+  order. Depthwise (`groups == C_in`, any channel multiplier): no im2col; the padded plane is split
+  into stride phase planes so every tap is one AVX2 FMA run over the whole output plane, and the
+  weight gradient one dot product per tap. The sequential kernels walk the same tasks in the same
+  order, so the parallel ones give exactly the sequential bits at every thread count. `conv2d_backward_data` and
   `conv2d_backward_weight` have overloads taking dilation and groups.
 * Cross-correlation (the kernel is not flipped), as in PyTorch.
 * Computed with im2col and the existing packed GEMM, one image at a time; the strided GEMM entry
@@ -290,10 +293,14 @@ kernels in `src/backends/cpu/ops/reduction/` (`axis_reductions.cpp` with the sha
   result in the last bits but is the same at every thread count. The max norm, `any`, `all`,
   sorting and every elementwise backward pass are always exact.
 * **`sum_of_squares`, `norm`.** Double accumulation; `norm` for any `p > 0` (`p = 1` and `2` have
-  their own loops, others use `pow`) and `p = inf`. Gradient: `sign(x) |x|^(p-1) / norm^(p-1)`, 0
+  their own loops, others use `pow`) and `p = inf`. With AVX2 (chosen at run time, the same way in
+  both kernels) `p = 1`, `p = 2` and `sum_of_squares` widen 4 floats at a time to double: 16 double
+  lanes on a contiguous axis, 4 positions per vector on a strided one. Gradient: `sign(x) |x|^(p-1) / norm^(p-1)`, 0
   at 0; for `p = inf` shared equally among the elements that reach the maximum.
-* **`logsumexp`.** Two passes per block, the maximum then `exp(x - max)` (vectorized `exp`, float
-  partial sums of 1024 terms added in double); blocks of a split axis merge with the rescaling
+* **`logsumexp`.** Two passes per block, the maximum then `exp(x - max)` (float partial sums of
+  1024 terms added in double). With AVX2 both passes are vectorized; `exp` is our own
+  (`src/backends/cpu/ops/simd_exp.hpp`: Cephes' polynomial, within 2 ulp of `std::exp`, with a
+  bit-exact scalar twin for tails), also used by the backward pass; blocks of a split axis merge with the rescaling
   formula. `-inf` lines give `-inf`, `+inf` gives `+inf`, NaN gives NaN. Gradient
   `grad * softmax(x)`.
 * **`cumsum`.** Inclusive, in double, `reverse` for suffix sums (its own gradient). A contiguous
