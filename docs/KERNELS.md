@@ -76,6 +76,16 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`conv2d`|`*_sequential` and `*_parallel`, float32 NCHW. Parallel, three strategies chosen by thread count and shape (`conv2d_forward_strategy`, `conv2d_backward_data_strategy`): folded (im2col of a batch chunk of at most 32 MB on all threads, one large packed GEMM), whole images per thread, and (forward only) tiles of output pixels (each thread runs im2col of a tile of at most 384 pixels into its own buffer, the single-threaded GEMM and the bias); tiles for batches below the core count, short depths (K <= 170) and layers with <= 64 output channels, whole images for 1x1/stride 1 layers and small images when the batch spreads evenly over the cores (busiest thread at most 1.25x the average), folded otherwise; whole images and tiles run on at most one thread per physical core, each pinned to its core (`parallel_for_pinned`); col2im one task per (image, channel) plane; weight gradient in fixed image groups or one folded GEMM, no atomics; same bits at every thread count. Sequential: im2col + single-threaded packed GEMM per image; stride and zero padding per dimension, optional bias; dilation 1 and groups 1 only; forward, backward (data via col2im, weight, bias) and CPU autograd; see [CPU convolution and pooling](#cpu-convolution-and-pooling)|—|—|
 |`max_pool2d`|`*_sequential` and `*_parallel` (one task per output row, with AVX2 chosen at run time 8 output columns at a time, lane by lane with the sequential tie and NaN rules; columns whose window touches the padding stay scalar; backward one task per plane, so the scatter through the indices never races), float32 NCHW; exactly the sequential results at every thread count; kernel, stride (default = kernel) and zero padding per dimension; I64 indices saved per output element; forward, backward (scatter-add through the indices) and CPU autograd|—|—|
 |`avg_pool2d`|`*_sequential` and `*_parallel` (one task per output row; backward gathers per input row, adding in the sequential scatter's order), float32 NCHW; same bits at every thread count; kernel, stride (default = kernel) and zero padding per dimension; padding counts in the divisor (`count_include_pad = true`), `ceil_mode = false`; forward, backward and CPU autograd|—|—|
+|`conv2d` with dilation / groups, depthwise|`conv2d_grouped_*_sequential` and `*_parallel`, float32 NCHW: per (image, group) a dilated im2col and the packed GEMM; `groups == C_in` (depthwise, any multiplier) a direct per-plane loop, tap by tap over output rows; forward, backward data and weight, CPU autograd; parallel over (image, group) pairs, planes or channels, or the GEMM on all threads when pairs are fewer than threads; exactly the sequential bits at every thread count|—|—|
+|`conv1d`|`conv2d` on `[N, C, 1, L]` views (every `conv2d` path, autograd through the views); stride, padding, dilation, groups|—|—|
+|`conv_transpose2d`|`conv2d_backward_data` of the matching convolution (plain or grouped kernels); stride, padding, output padding, dilation, groups, bias; CPU autograd for x, weight, bias|—|—|
+|`adaptive_avg_pool2d`, `global_avg_pool2d`, `global_max_pool2d`|`*_sequential` and `*_parallel` (output rows, input rows or planes per task), float32 NCHW; PyTorch's adaptive bins, sums in double; global max with `max_pool2d`'s tie and NaN rules and indices; forward, backward, CPU autograd; exactly the sequential bits|—|—|
+|`upsample_nearest2d`, `upsample_bilinear2d`|`*_sequential` and `*_parallel`, float32 NCHW, any output size or a scale factor; PyTorch's index rules (`align_corners` either way); nearest backward a gather in double, bilinear backward a scatter per plane; CPU autograd; exactly the sequential bits|—|—|
+|`sum_of_squares`, `any`, `all`, `logsumexp`, `cumsum`, `norm`, `normalize`|`*_sequential` and `*_parallel` on a shared axis engine (8 interleaved lanes on a contiguous axis, 256 positions at a time on a strided one); whole tensor or any axis with `keepdim`; double accumulation; `any`/`all` on F32 or Bool giving Bool; backward kernels and CPU autograd for all but `any`/`all`; exactly the sequential bits unless an axis with few output chunks is split into fixed blocks (then the same bits at every thread count); see [CPU reductions, scans, norms and sorting](#cpu-reductions-scans-norms-and-sorting)|—|—|
+|`sort`, `argsort`|`*_sequential` and `*_parallel` (lines across threads, or a parallel radix sort over fixed chunks for a few long lines), float32 any axis, I64 indices; stable both ways, NaN last ascending / first descending, -0 == +0; LSD radix sort on order-preserving keys (std::sort below 2048); identical output at every thread count; CPU autograd through the values|—|—|
+|`segment_sum`, `unsorted_segment_sum` / `_max` / `_min` / `_prod`|`*_sequential` and `*_parallel` (rows grouped by a stable counting sort, each segment reduced in row order; few outputs: fixed row blocks merged in order), float32 data, I64 ids; TensorFlow's empty-segment values; double accumulation; forward, backward, CPU autograd|—|—|
+|`einsum`|parsed equation lowered to `sum`, `permute` and `gemm_strided_batched` (pairwise, left to right; transposed operands read in place); implicit output; CPU autograd through einsums of the gradient|—|—|
+|`pairwise_squared_distances`|one GEMM writing -2 x y^T, then one pass adding the squared norms and clamping at 0 (`pairwise_distance_finish_*`); 2-D or batched; CPU autograd|—|—|
 |`softmax`, `log_softmax`|OpenMP over lines (one line per thread, so the same bits at every thread count), any axis; stable (max subtracted, double sums); fully masked lines give 0 / -inf; forward/backward and CPU autograd|—|—|
 |`cross_entropy`|OpenMP, fused log-softmax + NLL per row with I64 labels, no softmax stored; none/sum/mean; forward/backward and CPU autograd|—|—|
 |`mse_loss`, `binary_cross_entropy_with_logits`|OpenMP, none/sum/mean; BCE uses max(x,0) - xt + log1p(exp(-\|x\|)) and a cancellation-free gradient; forward/backward and CPU autograd for input and target|—|—|
@@ -173,8 +183,16 @@ packed before the kernel runs.
   added on both sides.
 * `H_out = floor((H + 2 * pad_h - kH) / stride_h) + 1`, `W_out` likewise. A kernel larger than the
   padded input (output size below 1) and a kernel dimension of 0 are rejected.
-* Only `dilation = {1, 1}` and `groups = 1`. Other values throw `invalid_argument`; they are not
-  silently ignored.
+* `dilation = {dilation_h, dilation_w}` (at least 1) spreads the taps:
+  `H_out = floor((H + 2 * pad_h - dilation_h * (kH - 1) - 1) / stride_h) + 1`. `groups` (at least
+  1) must divide `C_in` and `C_out`; the weight is then `[C_out, C_in / groups, kH, kW]`. Dilation
+  1 and groups 1 run the tuned kernels below; anything else runs `conv2d_grouped_*`
+  (`src/backends/cpu/ops/conv/conv2d_grouped.cpp`): per (image, group) a dilated im2col and the
+  packed GEMM, or, when `groups == C_in` (depthwise, any channel multiplier), a direct loop per
+  plane, tap by tap over whole output rows. The parallel versions split (image, group) pairs,
+  planes or channels, or run the GEMM on all threads when there are fewer pairs than threads;
+  exactly the sequential bits at every thread count. `conv2d_backward_data` and
+  `conv2d_backward_weight` have overloads taking dilation and groups.
 * Cross-correlation (the kernel is not flipped), as in PyTorch.
 * Computed with im2col and the existing packed GEMM, one image at a time; the strided GEMM entry
   point reads the transposed operands of the backward pass in place, without copies. Float32
@@ -187,6 +205,33 @@ packed before the kernel runs.
   `C_in = 0` gives the bias, or zeros.
 * Tested against a direct-loop double reference (`tests/reference/conv.hpp`) and with central
   finite differences for all three gradients (`tests/ops/conv2d_test.cpp`).
+
+**`conv1d(x, weight, bias, stride, padding, dilation, groups)`**: `x[N, C_in, L]`,
+`weight[C_out, C_in / groups, K]`, computed as `conv2d` on the views `[N, C_in, 1, L]` and
+`[C_out, C_in / groups, 1, K]`, so it has every `conv2d` path and autograd through the views.
+
+**`conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups)`**:
+`x[N, C_in, H, W]`, `weight[C_in, C_out / groups, kH, kW]` (PyTorch's layout), output
+`H_out = (H - 1) * stride_h - 2 * pad_h + dilation_h * (kH - 1) + output_padding_h + 1`. Computed
+as `conv2d_backward_data` of the convolution from the output's shape to `x`'s shape (the same
+weight). `output_padding` must be below the stride (PyTorch also allows below the dilation; that is
+rejected here). Autograd: `x` gets `conv2d(grad, weight)`, `weight` gets
+`conv2d_backward_weight(x, grad)`, `bias` the summed gradient.
+
+**Adaptive and global pooling.** `adaptive_avg_pool2d(x, {out_h, out_w})` uses PyTorch's bins
+(row `oh` averages rows `[floor(oh * H / out_h), ceil((oh + 1) * H / out_h))`, which overlap when
+`H` is not a multiple), sums in double; backward gathers per input row (the row bins summed per
+output column, then the column bins per cell), or, when the bins tile the input exactly (global
+pooling included), writes each bin's share straight into its cells. `global_avg_pool2d(x)` is the `{1, 1}` case. `global_max_pool2d(x)` returns `[N, C, 1, 1]`
+values and indices with `max_pool2d`'s rules. Kernels in `adaptive_pool.cpp`; parallel over output
+rows, input rows or planes, exactly the sequential bits.
+
+**Upsampling.** `upsample_nearest2d(x, {out_h, out_w})` (or a scale factor): output row `oh` reads
+row `min(floor(oh * H / out_h), H - 1)` with a float scale, as PyTorch's `mode="nearest"`.
+`upsample_bilinear2d(x, size, align_corners)`: PyTorch's source coordinates (`(oh + 0.5) * H /
+out_h - 0.5` clamped at 0, or `oh * (H - 1) / (out_h - 1)` with `align_corners`), weights in float.
+Backward: nearest gathers (in double) per input cell; bilinear scatters the four weights in output
+order, one task per plane. Kernels in `upsample.cpp`; exactly the sequential bits in parallel.
 
 **Pooling, shared conventions**
 
@@ -226,6 +271,61 @@ packed before the kernel runs.
   gradient by `kH * kW` and adds it to every input cell of the window; padding takes no gradient.
 * Tests: `tests/ops/avg_pool2d_test.cpp` against `tests/reference/pooling.hpp`, including the
   divisor convention and a finite-difference check.
+
+## CPU reductions, scans, norms and sorting
+
+Declared in `include/mensurflow/ops/reduction.hpp`, `sort.hpp`, `segment.hpp` and `linalg.hpp`;
+kernels in `src/backends/cpu/ops/reduction/` (`axis_reductions.cpp` with the shared loops in
+`axis_engine.hpp`, `sort.cpp`, `segment.cpp`), registered in
+`src/backends/cpu/register_reduction_conv.cpp`. Float32 (plus Bool for `any`/`all`), CPU, a
+`*_sequential` and a `*_parallel` kernel each.
+
+* **Layout.** A contiguous tensor reduced along one axis is `[outer, width, inner]`. A contiguous
+  line runs as 8 interleaved lanes merged in order (the update vectorizes); a strided axis updates
+  up to 256 neighbouring outputs per pass. Whole-tensor versions flatten to one axis.
+* **Determinism.** The work is a list of items, one line and a chunk of up to 256 positions each.
+  The parallel kernels split the items (exactly the sequential bits) unless there are fewer than 32
+  items and the axis holds at least two blocks of about 32768 elements (`splits_axis`): then every
+  item is cut into fixed blocks of rows merged in order, which can differ from the sequential
+  result in the last bits but is the same at every thread count. The max norm, `any`, `all`,
+  sorting and every elementwise backward pass are always exact.
+* **`sum_of_squares`, `norm`.** Double accumulation; `norm` for any `p > 0` (`p = 1` and `2` have
+  their own loops, others use `pow`) and `p = inf`. Gradient: `sign(x) |x|^(p-1) / norm^(p-1)`, 0
+  at 0; for `p = inf` shared equally among the elements that reach the maximum.
+* **`logsumexp`.** Two passes per block, the maximum then `exp(x - max)` (vectorized `exp`, float
+  partial sums of 1024 terms added in double); blocks of a split axis merge with the rescaling
+  formula. `-inf` lines give `-inf`, `+inf` gives `+inf`, NaN gives NaN. Gradient
+  `grad * softmax(x)`.
+* **`cumsum`.** Inclusive, in double, `reverse` for suffix sums (its own gradient). A contiguous
+  line runs eight elements at a time (their own prefix sums, then the carry: one dependent add per
+  eight elements). A split axis: block sums first, then each block scanned from its offset.
+* **`normalize`.** `x / max(norm_p(x), eps)` along the axis (`F.normalize`); gradient
+  `g / s - (sum g x) / s^2 * d norm / dx` above `eps`, `g / eps` below.
+* **`sort`, `argsort`.** Stable both ways; ascending puts NaN last, descending first; -0 equals +0.
+  Floats map to unsigned keys in that order, packed as `key << 32 | position`; lines of at least
+  2048 run an LSD radix sort on the key half (three passes of 11, 11 and 10 bits, histograms from
+  one read, passes skipped when all keys share a digit), shorter ones `std::sort` on the words. A single long line with few lines in total runs a parallel radix sort over
+  fixed 65536-element chunks. A stable sort has one result, so every path gives identical output.
+  Values are gathered through the indices and keep their bits. Gradient: a scatter through the
+  indices.
+* **Segment reductions.** `data[rows, ...]`, I64 `segment_ids[rows]` → `[segments, ...]`;
+  TensorFlow's empty-segment values (0, 1, lowest, largest); ids out of range are rejected. The
+  parallel kernel groups rows by segment with a stable counting sort and reduces each (segment,
+  256-column chunk) in row order, exactly the sequential loop's order. With few outputs and many
+  rows (`segment_splits_rows`) it reduces fixed blocks of rows instead and merges them in order
+  (max and min still exact; sum and prod the same at every thread count). Gradients: sum gathers
+  the segment's gradient per row; max/min share it among ties; prod uses prefix and suffix
+  products (zeros handled without division).
+* **`einsum`.** Parsed letters, implicit output in alphabetical order; letters in one operand only
+  are summed first; each pair (left to right) becomes one `gemm_strided_batched` with batch / M /
+  K / N letters (an operand already laid out as `[batch, K, M]` or `[batch, N, K]` is read
+  transposed in place, not copied). Autograd: each operand's gradient is an einsum of the output
+  gradient with the others, broadcast over the letters only it has.
+* **`pairwise_squared_distances`.** `|x|^2 + |y|^2 - 2 x y^T`: one GEMM writes `-2 x y^T`, one pass
+  adds the norms and clamps at 0; gradient masked where the clamp acted.
+* Tests: `axis_reductions_test`, `sort_test`, `segment_test`, `einsum_test` against double
+  references in `tests/reference/`; benchmarks: `axis_ops_benchmark`
+  (PyTorch side: `benchmarks/reference/axis_ops.py`).
 
 ## CPU variance and standard deviation
 
@@ -403,22 +503,30 @@ integer masks and unpacking int4 weights.
 ### Additional reductions and linear algebra
 
 * \[x] `min` and `prod`.
-* \[ ] `sum\_of\_squares`, `any`, and `all`.
+* \[x] `sum\_of\_squares`, `any`, and `all` — whole tensor or one axis with `keepdim`; `any` and
+`all` take F32 or Bool and give Bool; see
+[CPU reductions, scans, norms and sorting](#cpu-reductions-scans-norms-and-sorting).
 * \[x] `argmin(x, axis)` — last axis only, like `argmax`; ties select the first index and the
 first NaN of a row is selected (CPU, float32 input, int64 output, sequential and parallel kernels).
-* \[ ] `cumsum` along an axis — top-p sampling and state-space models.
-* \[ ] `logsumexp` as a standalone reduction.
-* \[ ] `sort` and `argsort`, with defined tie and stability rules.
-* \[ ] L1/L2 norms, with explicit axes.
-* \[ ] Lp normalization, e.g. L2 `x / ||x||` — embedding and retrieval models.
+* \[x] `cumsum` along an axis — top-p sampling and state-space models — inclusive, in double,
+`reverse` for suffix sums; autograd.
+* \[x] `logsumexp` as a standalone reduction — any axis, one pass with an online maximum; autograd.
+* \[x] `sort` and `argsort`, with defined tie and stability rules — stable in both directions,
+NaN last ascending and first descending, -0 equal to +0; LSD radix sort.
+* \[x] L1/L2 norms, with explicit axes — `norm(x, p, axis)` for any p > 0 and p = inf, or the
+whole tensor; autograd.
+* \[x] Lp normalization, e.g. L2 `x / ||x||` — embedding and retrieval models —
+`normalize(x, p, axis, eps)`, as PyTorch's `F.normalize`; autograd.
 * \[x] Variance and standard deviation; specify population/sample convention and
 use a numerically stable algorithm where practical — `var` and `std`, Welford, `correction`
 default 1; see [CPU variance and standard deviation](#cpu-variance-and-standard-deviation).
 * \[x] Batched `matmul` (`gemm_strided_batched`), with NumPy-style batch broadcasting.
 * \[x] `outer(x, y)` — outer product, as `ger(1, x, y)`; also appears in gradient formulas.
-* \[ ] `einsum` — lowered to permute, reshape, and batched GEMM.
-* \[ ] Pairwise squared Euclidean distances, initially composed from reductions
-and GEMM; clamp small negative roundoff artifacts to zero.
+* \[x] `einsum` — lowered to permute, reshape, and batched GEMM — any number of operands (pairwise,
+left to right), implicit output; no ellipsis and no repeated letter within a term; autograd.
+* \[x] Pairwise squared Euclidean distances, initially composed from reductions
+and GEMM; clamp small negative roundoff artifacts to zero — `pairwise_squared_distances(x, y)`,
+2-D or batched, one GEMM and one pass for the norms and the clamp; autograd.
 
 ### Indexing and shape operations
 
@@ -513,9 +621,10 @@ behavior.
 
 ### Useful accumulation primitives
 
-* \[ ] Grouped sums/counts or scatter-add for centroid updates and embeddings.
+* \[x] Grouped sums/counts or scatter-add for centroid updates and embeddings.
 Segment reductions (`segment\_sum`, unsorted segment sum/max/min/prod) are the
-same operation keyed by a segment id.
+same operation keyed by a segment id — `segment_sum`, `unsorted_segment_sum`, `_max`, `_min`,
+`_prod` (CPU, deterministic: rows grouped by segment and added in row order; forward and backward).
 * \[ ] Define determinism guarantees when GPU atomic accumulation is used.
 
 **Runtime requirements:** save or recompute values needed by backward; distinguish
@@ -534,7 +643,7 @@ loss on a controlled dataset.
 * \[x] `conv2d` forward, with one documented layout, e.g. NCHW — CPU float32, NCHW; see
 [CPU convolution and pooling](#cpu-convolution-and-pooling).
 * \[x] Stride and padding, then dilation and groups if needed — stride and zero padding per
-dimension; dilation and groups other than 1 are rejected.
+dimension; dilation and groups (since 2026-11-25) through `conv2d_grouped` kernels.
 * \[x] Simple direct convolution reference implementation — the double-precision test reference
 in `tests/reference/conv.hpp`.
 * \[x] Optional im2col + GEMM implementation; account for temporary memory costs — the column
@@ -542,18 +651,26 @@ matrix is `C_in * kH * kW` by `H_out * W_out` floats, one image at a time.
 `col2im` is its inverse, used by transposed convolution and backward.
 * \[x] Max pooling (returning indices, for backward and `max\_unpool`) and average
 pooling — `max_pool2d` and `avg_pool2d`, CPU float32, forward and backward.
-* \[ ] Adaptive / global average pooling — classifier heads, e.g. ResNet. Also
-global max pooling and Lp pooling.
-* \[ ] `conv1d` — audio and sequence models, e.g. Whisper's front end and Mamba's
-short causal convolution.
-* \[ ] Depthwise convolution kernel (`groups == channels`) — mobile CNNs; the
-general grouped-convolution path is slow for this case.
-* \[ ] Transposed convolution (`conv\_transpose1d/2d`) — decoders and U-Net
-upsampling.
+* \[x] Adaptive / global average pooling — classifier heads, e.g. ResNet. Also
+global max pooling — `adaptive_avg_pool2d`, `global_avg_pool2d`, `global_max_pool2d` (CPU,
+forward and backward); see [CPU convolution and pooling](#cpu-convolution-and-pooling).
+* \[ ] Lp pooling (backlog).
+* \[x] `conv1d` — audio and sequence models, e.g. Whisper's front end and Mamba's
+short causal convolution — lowered to `conv2d` on `[N, C, 1, L]`, with stride, padding,
+dilation and groups.
+* \[x] Depthwise convolution kernel (`groups == channels`) — mobile CNNs; the
+general grouped-convolution path is slow for this case — a direct per-plane kernel (no im2col),
+taken whenever `groups == C_in` (channel multiplier any).
+* \[x] Transposed convolution (`conv\_transpose2d`) — decoders and U-Net
+upsampling — the data gradient of the matching `conv2d`, with stride, padding, output padding,
+dilation and groups.
+* \[ ] `conv\_transpose1d` (backlog).
 * \[ ] 3D convolution, 3D transposed convolution, and 3D pooling — video and
 medical imaging.
 * \[ ] Deformable convolution — learned sampling offsets; detection models.
-* \[ ] Upsampling: nearest, bilinear, and bicubic interpolation.
+* \[x] Upsampling: nearest and bilinear interpolation — `upsample_nearest2d`,
+`upsample_bilinear2d` (`align_corners` either way), PyTorch's index rules, forward and backward.
+* \[ ] Bicubic upsampling (backlog).
 * \[ ] `grid\_sample` — bilinear sampling at given coordinates; spatial
 transformers and optical flow. `affine\_grid` builds the coordinates.
 * \[ ] Non-maximum suppression, ROI Align, and ROI pooling — object detection.
