@@ -1,4 +1,5 @@
-// Seeded CPU random generation and dropout. All random values come from Philox4x32-10.
+// Seeded CPU random generation and dropout, randperm, and the Xavier / He initializers. All random
+// values come from Philox4x32-10.
 #pragma once
 
 #include "mensurflow/execution.hpp"
@@ -33,6 +34,50 @@ struct DropoutResult {
     Tensor output;
     Tensor mask;
 };
+
+// A uniformly random permutation of 0 .. n-1 as an I64 tensor [n] (n >= 0), for shuffling data,
+// like torch.randperm but with the seeded Philox stream of the factories above: the same seed gives
+// the same permutation at every thread count. Every index gets a 64-bit random key and the
+// permutation sorts the indices by key, with the index itself as the tie-break.
+Tensor randperm(std::int64_t n, std::uint64_t seed = 0, Execution execution = Execution::Auto);
+
+// Initialization of weights from their fan, as torch.nn.init. For a weight of rank >= 2,
+// fan_in = shape[1] * receptive and fan_out = shape[0] * receptive, where receptive is the product
+// of the remaining dimensions (a convolution kernel's size): [out, in] for a linear layer,
+// [out, in, kh, kw] for conv2d. Rank 0 and 1 are rejected, as in torch.
+struct Fans {
+    std::int64_t in = 0;
+    std::int64_t out = 0;
+};
+
+Fans fans(const Shape& shape);
+
+// The gain torch.nn.init.calculate_gain recommends for a nonlinearity: 1 for Linear and Sigmoid,
+// 5/3 for Tanh, sqrt(2) for Relu, sqrt(2 / (1 + slope^2)) for LeakyRelu with negative slope
+// `param`, and 3/4 for Selu.
+enum class Nonlinearity { Linear, Sigmoid, Tanh, Relu, LeakyRelu, Selu };
+float calculate_gain(Nonlinearity nonlinearity, float param = 0.01f);
+
+// Xavier (Glorot) initialization: uniform in [-a, a] with a = gain * sqrt(6 / (fan_in + fan_out)),
+// or normal with standard deviation gain * sqrt(2 / (fan_in + fan_out)). Built on uniform / normal,
+// with their seed and offset (uniform draws from [-a, a)).
+Tensor xavier_uniform(Shape shape, float gain = 1.0f, std::uint64_t seed = 0,
+                      std::uint64_t offset = 0, Execution execution = Execution::Auto);
+Tensor xavier_normal(Shape shape, float gain = 1.0f, std::uint64_t seed = 0,
+                     std::uint64_t offset = 0, Execution execution = Execution::Auto);
+
+// He (Kaiming) initialization: with fan = fan_in (FanMode::FanIn, keeps the forward variance) or
+// fan_out (FanMode::FanOut, keeps the backward variance) and
+// gain = calculate_gain(nonlinearity, a), uniform in [-b, b] with b = gain * sqrt(3 / fan), or
+// normal with standard deviation gain / sqrt(fan). The defaults are torch's: a = 0, fan_in,
+// LeakyRelu (so gain = sqrt(2)).
+enum class FanMode { FanIn, FanOut };
+Tensor kaiming_uniform(Shape shape, float a = 0.0f, FanMode mode = FanMode::FanIn,
+                       Nonlinearity nonlinearity = Nonlinearity::LeakyRelu, std::uint64_t seed = 0,
+                       std::uint64_t offset = 0, Execution execution = Execution::Auto);
+Tensor kaiming_normal(Shape shape, float a = 0.0f, FanMode mode = FanMode::FanIn,
+                      Nonlinearity nonlinearity = Nonlinearity::LeakyRelu, std::uint64_t seed = 0,
+                      std::uint64_t offset = 0, Execution execution = Execution::Auto);
 
 // Inverted dropout: training keeps each element with probability 1-probability and scales
 // kept values by 1/(1-probability). Dropped values are +0, even for NaN/Inf inputs. At p=1

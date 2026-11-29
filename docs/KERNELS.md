@@ -63,12 +63,28 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`ger`|OpenMP, rows split across threads|—|—|
 |`pow`, `minimum`, `maximum`|OpenMP, with broadcasting|—|—|
 |`log`, `rsqrt`, `tanh`, `sin`, `cos`, `reciprocal`, `clamp`|OpenMP, float32|—|—|
-|`leaky_relu`, `gelu`, `silu`, `elu`, `softplus`|OpenMP, float32, forward only|—|—|
+|`leaky_relu`, `elu`, `softplus`|OpenMP, float32, forward only|—|—|
+|`gelu`, `silu`|OpenMP, float32; CPU autograd through `gelu_backward` / `silu_backward` (the `relu`, `sigmoid` and `tanh` nodes also run their backward kernels now instead of a host loop)|—|—|
 |`relu`, `sigmoid`, `tanh`, `gelu`, `silu` backward|OpenMP, float32|—|—|
 |`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `where`|OpenMP, with broadcasting; Bool masks|—|—|
 |`min`, `prod`|OpenMP, float32; full and arbitrary-axis reductions|—|—|
-|`concat`, `pad`|OpenMP, memcpy pieces and vectorized fills; `pad` is constant mode only|—|—|
-|`gather`, `index_select`|CPU, integer indices|—|—|
+|`concat`, `pad`|OpenMP, memcpy pieces and vectorized fills; `pad` in constant mode, CPU autograd|—|—|
+|`gather`, `index_select`|CPU, integer indices; CPU autograd through `gather_backward` / `index_select_backward`|—|—|
+|`gather_backward`, `index_select_backward`|`*_sequential` and `*_parallel`: zeros of the input's shape plus the gradient added at the gathered positions, in index order (repeated indices add up); one task per (line, column chunk) or, for few lines with a long axis, per range of target rows after a stable counting sort; same bits at every thread count; see [CPU shape, indexing and scatter ops](#cpu-shape-indexing-and-scatter-ops)|—|—|
+|`sum_to_shape`|`*_sequential` and `*_parallel`: merged kept/summed dimensions, double sums over (output vector, column chunk, summed chunk) tasks fixed by the shape, chunk partials added in order; same bits at every thread count; CPU autograd (its backward is `expand`); autograd's internal `reduce_gradient` now calls it instead of a host loop|—|—|
+|`flip`, `roll`, `repeat`, `pad` (reflect, replicate)|`*_sequential` and `*_parallel` of one remapping copy (`cpu::Remap`): per-dimension index maps, trailing identity dimensions copied as one block, the last mapped dimension cut into runs of step +1 (memcpy), -1 and 0, and output rows cut into 16K-float pieces so that even one long row is shared; CPU autograd (flip / roll by their inverse, repeat by `sum_to_shape`, padding by `index_select_backward` per padded dimension)|—|—|
+|`tril`, `triu`|`*_sequential` and `*_parallel`, one task per matrix row (copy the kept part, zero the rest); any `diagonal`; batches of matrices; CPU autograd|—|—|
+|`stack`, `unstack`|`stack`: `concat` of `unsqueeze` views, CPU autograd per input; `unstack`: `select` views (no kernel)|—|—|
+|`arange`|`*_sequential` and `*_parallel`, F32 (start + i * step in double, rounded once) and I64|—|—|
+|`select_scatter`, `slice_scatter`, `diagonal_scatter`|`*_sequential` and `*_parallel` of one strided-view write (copy x, then src into the view); the same kernel writes the gradients of `select`, `slice` and `diagonal` (the `slice` gradient was a host loop); CPU autograd for x and src|—|—|
+|`scatter`, `scatter_reduce`|`*_sequential` and `*_parallel`, one task per (line, column chunk) of the index (a fast path for scatters along the last indexed dimension); duplicates combined in row-major index order (`scatter`: the last write wins); `sum`, `prod`, `mean`, `amax`, `amin` with `include_self`; CPU autograd for x and src except `prod`|—|—|
+|`index_put`|`*_sequential` and `*_parallel`: target rows grouped by a stable counting sort (comparison sort for huge targets), one task per (target row, column chunk); `accumulate` adds in index order, otherwise the last write wins; broadcast indices and values; CPU autograd for x and values|—|—|
+|`masked_select`, `masked_scatter`, `nonzero`|`*_sequential` and `*_parallel` in two passes (count per fixed 64K-element block, then write from the prefix-sum offsets); the output size is known before it is allocated; Bool masks (`nonzero` also F32); CPU autograd for the two masked ops|—|—|
+|`hardmax`|`*_sequential` and `*_parallel`, any axis; argmax's tie and NaN rules; forward only|—|—|
+|`randperm`|`*_sequential` and `*_parallel`: a 64-bit Philox key per index, sorted by a counting pass on the top 8 bits and a counting pass plus insertion sort per bucket; the same permutation at every thread count|—|—|
+|`xavier_uniform`, `xavier_normal`, `kaiming_uniform`, `kaiming_normal`|`uniform` / `normal` with torch's fan and gain formulas (`fans`, `calculate_gain`)|—|—|
+|`clip_grad_norm`|`*_sequential` and `*_parallel` norm (8 float lanes per 1024 elements, double across blocks fixed by the size) and scale; in place when no other tensor shares the gradient, a scaled copy otherwise; same total at every thread count|—|—|
+|`group_norm`, `instance_norm`|`*_sequential` and `*_parallel`, one task per (sample, group) line; weight/bias gradients summed per (sample, channel) and then over samples in order; forward, backward and CPU autograd; same bits at every thread count|—|—|
 |`uniform`, `normal`, `bernoulli`|OpenMP over Philox4x32-10 blocks; seeded F32 output, sample offsets, same stream at every thread count; forward only|—|—|
 |`dropout`|OpenMP, F32 forward/backward and CPU autograd; saved Bool mask, inverted scaling and explicit train/eval|—|—|
 |`one_hot`|OpenMP, I64 indices and output; arbitrary-rank indices, explicit class count; forward only|—|—|
@@ -84,7 +100,7 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`layer_norm`, `rms_norm`|OpenMP over lines (one line per thread; line sums in 8 float lanes combined in double), any number of trailing normalized dimensions, optional weight/bias; forward/backward and CPU autograd for input, weight and bias; weight/bias gradients added in 64 fixed blocks, so the same bits at every thread count|—|—|
 |`batch_norm`|OpenMP over planes (`[N,C,...]`, NCHW) or row blocks (`[N,C]`); training (batch statistics, running mean/unbiased variance updated in place) and evaluation (running statistics); forward/backward and CPU autograd; per-channel sums added in a fixed order, so the same bits at every thread count|—|—|
 |`split`|views (no kernel)|views|views|
-|`transpose`, `permute`, `slice`, `expand`, `unsqueeze`, `view`|views (no kernel); `contiguous()` packs them, with a tiled kernel for 2D transposes|—|—|
+|`transpose`, `permute`, `slice`, `expand`, `unsqueeze`, `squeeze`, `select`, `diagonal`, `view`|views (no kernel); `contiguous()` packs them, with a tiled kernel for 2D transposes|—|—|
 
 CUDA was tested on an RTX 3060; Metal is built and tested on an M3 Pro (`dot`, the elementwise ops
 and `matmul` pass the device tests). The
@@ -156,7 +172,90 @@ Embedding accepts arbitrary-rank I64 indices, appends the table's feature width,
 duplicate-index gradients in input order at every thread count. Both ops integrate with CPU F32
 autograd; their explicit backward calls also work without recording a graph. Views are packed
 before dispatch. Index validation rejects negative and out-of-range IDs, including for empty
-feature dimensions. GPU kernels and general gather backward are still pending.
+feature dimensions. GPU kernels are still pending; general `gather` / `index_select` backward exists
+now (see below).
+
+## CPU shape, indexing and scatter ops
+
+The functions of the 2026-11-20 plan for shape, indexing and training. Declared in
+`include/mensurflow/ops/movement.hpp` (copies and the gather gradients), `indexing.hpp` (writes,
+masks, `arange`, `hardmax`), `random.hpp` (`randperm`, initialization), `optimizers.hpp`
+(`clip_grad_norm`), `normalization.hpp` (`group_norm`, `instance_norm`) and `tensor.hpp` (the
+`squeeze`, `select`, `diagonal` views). Kernels in `src/backends/cpu/ops/movement/shape.cpp`,
+`src/backends/cpu/ops/indexing/scatter.cpp`, `random/random.cpp`, `optimizer.cpp` and
+`normalization.cpp`. Each kernel has a `*_sequential` and a `*_parallel` version built on
+`parallel_for`, running the same loop body; the parallel one hands disjoint targets to different
+threads, so both give the same bits at every thread count (tested at 1, 2, 3 and all threads, and in
+the benchmark before every timed row).
+
+```cpp
+auto steps = arange(0.0, 10.0, 2.0);                      // [0, 2, 4, 6, 8]
+auto padded = pad(image, {1, 1, 1, 1}, PadMode::Reflect); // mirror without repeating the edge
+auto causal = tril(Tensor::ones({T, T}));                 // lower triangle, diagonal 0
+auto summed = scatter_reduce(x, 1, index, src, ScatterReduction::Mean, /*include_self=*/false);
+auto cache2 = index_put(cache, {heads, position}, kv);    // cache[heads, position] = kv
+auto picked = masked_select(x, x_gt_zero);                // 1-D, size known after a counting pass
+auto order = randperm(n, /*seed=*/42);                    // the same permutation at any thread count
+float norm = clip_grad_norm(parameters, 1.0f);            // total before clipping
+```
+
+* **Dynamic output size** (`masked_select`, `nonzero`, also the count in `masked_scatter`): two
+  passes. The first counts the selected elements in fixed blocks of 65536 elements and writes the
+  prefix sums of the counts; the host reads the total, allocates exactly that output, and the second
+  pass writes each block from its offset. Nothing is allocated for the worst case, no atomics are
+  used, and the order is row-major. On a GPU the total would be one read back between the passes.
+* **Several writes to one element**: applied in a defined order, so results never depend on the
+  thread count. `scatter` and `index_put` without `accumulate`: the last write in row-major index
+  order wins (torch leaves this undefined). Sums (`scatter_reduce`, `index_put` with `accumulate`,
+  the gather gradients) add in that order, in float32, which is also the order of the naive
+  references in `tests/reference/shape_indexing.hpp`, so the tests compare them bit for bit.
+* **Indices** are I64 and must lie in `[0, size)` (negative ones are rejected, as in `gather`);
+  validation runs on the host before any kernel. An index tensor may be smaller than the tensor it
+  addresses in the other dimensions (`scatter`, `gather_backward`), as in torch.
+* **`scatter_reduce`**: `sum`, `prod`, `mean`, `amax`, `amin` and `include_self`, matching torch,
+  including `mean` without self (the contributions alone) and NaN propagation in `amax` / `amin`.
+  The `amax` / `amin` gradient is split evenly between the contributions equal to the result, as
+  torch does; `prod` is not differentiable and throws `invalid_argument` when a gradient is needed.
+* **Gradients of writes**: the overwritten elements of x get zero; src / values / source get the
+  gradient read through the same positions. For duplicate targets without accumulation every
+  duplicate receives the gradient, as in torch.
+* **Padding**: `pad(x, padding, PadMode::Reflect | Replicate)` pads any dimension (torch only the
+  last one to three in these modes); reflect needs each amount smaller than its dimension.
+* **Views**: `squeeze` (of a dimension that is not 1 leaves it, as torch), `select`, `diagonal`
+  (offset, any two dimensions, appended last) cost O(rank) and record autograd; their gradients and
+  the `slice` gradient are written by the strided-view kernel instead of host loops.
+* **`randperm`**: a 64-bit Philox key per index (index i reads half of stream block i / 2) with the
+  index as the tie-break, sorted; not torch's stream, but uniform (tested on all 24 permutations of 4
+  and every value-position pair of 10) and seeded like the other random factories.
+* **Initialization**: `fans` and `calculate_gain` follow `torch.nn.init`; `xavier_*` and
+  `kaiming_*` are `uniform` / `normal` with that scale (bit for bit the same as calling them with
+  torch's bound, which the tests check).
+* **`clip_grad_norm`**: torch's `clip_grad_norm_` (norm of the per-tensor norms, coefficient
+  `max_norm / (total + 1e-6)`, NaN propagates, `error_if_nonfinite`). A gradient is scaled in place
+  when no other tensor refers to its memory, else replaced by a scaled copy: `add` hands one gradient
+  tensor to both inputs, and scaling it in place would scale both twice.
+* **`group_norm` / `instance_norm`**: torch's formulas (biased variance per group; per-channel
+  affine), forward, backward and autograd for x, weight and bias; checked against a double reference
+  written from the definitions, finite differences and torch's own values.
+* **Tests**: `tests/ops/shape_ops_test.cpp` (week 1), `tests/ops/scatter_masked_test.cpp` and
+  `tests/ops/training_ops_test.cpp` (week 2), with naive references in
+  `tests/reference/shape_indexing.hpp` and PyTorch 2.15 known answers in
+  `tests/reference/shape_indexing_torch.hpp` (written by `shape_indexing_torch.py`).
+* **Benchmark**: `shape_indexing_benchmark` (sequential and parallel through the public API) and
+  `benchmarks/reference/shape_indexing.py` (torch, same shapes and inputs); results in
+  [vgastan-ryzen5-5500-2026-11-29.md](benchmarks/vgastan-ryzen5-5500-2026-11-29.md).
+
+## Autograd graph execution
+
+`backward()` runs the graph in topological order (`src/core/autograd.cpp`): an iterative depth-first
+search from the output lists every pending node so that each comes before the nodes of its inputs,
+and each node runs once, with the sum of every gradient it received. An intermediate tensor used by
+several later ops (a residual connection, `x * x`) therefore passes its full gradient upstream;
+before 2026-11-20 a node ran as soon as its first gradient arrived, so such a tensor passed only that
+first gradient on (`exp(x)` used twice got half its gradient), and the recursion overflowed the stack
+on a chain of 20000 ops. Both are covered by `tests/core/autograd_test.cpp`, which fails on the old
+code. A graph is still used once (its nodes are released by the pass), and leaves accumulate across
+passes as before.
 
 ## CPU convolution and pooling
 
@@ -358,7 +457,9 @@ with a reference. This supports inference, not training by itself.
 autograd for the implemented elementwise, reduction, bias, and matrix multiply
 operations, and a runnable MLP example (`examples/mlp_xor.cpp`) that writes its
 loss and update step from those operations. Of the five additional activations below, `gelu` and
-`silu` have explicit backward functions without autograd and the other three are forward only. Softmax, log-softmax and the losses (cross-entropy, MSE, binary
+`silu` record autograd through their backward kernels and the other three are forward only. Backward runs
+in topological order, so tensors used by several ops get all their gradients (see
+[Autograd graph execution](#autograd-graph-execution)). Softmax, log-softmax and the losses (cross-entropy, MSE, binary
 cross-entropy with logits) are back, with backward and autograd; SGD (with momentum and weight
 decay), Adam and AdamW are back as fused in-place updates, and layer, RMS and batch normalization
 have forward, backward and autograd. GPU backends,
@@ -423,33 +524,35 @@ and GEMM; clamp small negative roundoff artifacts to zero.
 ### Indexing and shape operations
 
 * \[x] `slice` — `Tensor::slice(dim, start, end, step)`, a view; Python-style clamping, step ≥ 1.
-* \[ ] `select` and `diagonal` — single-index and diagonal views. Also building a
+* \[x] `select` and `diagonal` — single-index and diagonal views. Also building a
 diagonal matrix from a vector and overwriting a diagonal.
 * \[ ] `as\_strided` — general strided view, once views are supported.
 * \[x] `concat` and `split` along a selected axis (`split` returns views).
-* \[ ] `stack` / `unstack` — join along, or split into, a new axis.
+* \[x] `stack` / `unstack` — join along, or split into, a new axis.
 * \[x] `gather` / row selection with integer indices and bounds validation (CPU).
 * \[ ] `gather\_nd` / `scatter\_nd` — multi-dimensional index tuples.
-* \[ ] Boolean-mask selection (`masked\_select`, ONNX `Compress`).
+* \[x] Boolean-mask selection (`masked\_select`, ONNX `Compress`).
 * \[x] `one\_hot` — I64 indices/output, explicit positive class count, CPU.
-* \[ ] `hardmax` (one-hot of the argmax).
+* \[x] `hardmax` (one-hot of the argmax).
 * \[ ] `unique` — output shape depends on data, like `nonzero`.
 * \[x] `broadcast\_to` / `expand` — `Tensor::expand`, a zero-stride view.
 * \[x] `unsqueeze` — metadata-only (`Tensor::unsqueeze`).
-* \[ ] `squeeze` — metadata-only.
-* \[ ] `repeat` / tile.
-* \[ ] `pad` — constant mode done; reflection and replication modes remain.
-* \[ ] `flip` and `roll`; `reverse\_sequence` for variable-length sequences.
+* \[x] `squeeze` — metadata-only.
+* \[x] `repeat` / tile.
+* \[x] `pad` — constant, reflection and replication modes.
+* \[x] `flip` and `roll`.
+* \[ ] `reverse\_sequence` for variable-length sequences.
 * \[ ] `depth\_to\_space` / `space\_to\_depth` (pixel shuffle) — super-resolution.
 `batch\_to\_space` / `space\_to\_batch` are the batch-axis equivalents.
-* \[ ] `tril` / `triu` — build causal masks.
-* \[ ] `arange` — index and position tensors.
+* \[x] `tril` / `triu` — build causal masks.
+* \[x] `arange` — index and position tensors.
 * \[x] `index\_select` (CPU).
-* \[ ] `scatter` and `scatter\_reduce` beyond scatter-add.
-* \[ ] `slice\_scatter`, `select\_scatter`, and `index\_put` — write values into part
-of a tensor, e.g. KV-cache updates.
-* \[ ] `masked\_scatter` — fill masked positions from a source tensor.
-* \[ ] `nonzero` — output shape depends on data; needs a dynamic-shape rule.
+* \[x] `scatter` and `scatter\_reduce` beyond scatter-add.
+* \[x] `slice\_scatter`, `select\_scatter`, and `index\_put` — write values into part
+of a tensor, e.g. KV-cache updates (also `diagonal\_scatter`).
+* \[x] `masked\_scatter` — fill masked positions from a source tensor.
+* \[x] `nonzero` — output shape depends on data; the dynamic-shape rule is in
+[CPU shape, indexing and scatter ops](#cpu-shape-indexing-and-scatter-ops).
 
 ### Losses and evaluation
 
@@ -484,14 +587,15 @@ graphs if a full automatic differentiation system would exceed scope.
 `binary_cross_entropy_with_logits_backward`), also recorded by autograd.
 * \[x] Softmax/log-softmax backward when required independently of fused losses
 (`softmax_backward`, `log_softmax_backward`).
-* \[ ] `sum\_to\_shape` — reduce broadcasted gradients back to an input's shape. Autograd does this
-internally (`reduce_gradient` in `src/core/autograd.cpp`); there is no public op.
-* \[ ] Gradient accumulation for parameters used by multiple graph branches. Leaf tensors
-accumulate (`propagate` in `src/core/autograd.cpp` adds into an existing `grad`), but an
-intermediate tensor used twice seems to pass only its first gradient upstream, because backward
-does not run in topological order. Read from the code; no test confirms it yet.
+* \[x] `sum\_to\_shape` — reduce broadcasted gradients back to an input's shape (public op, CPU
+parallel kernel; autograd's `reduce_gradient` calls it).
+* \[x] Gradient accumulation for parameters used by multiple graph branches. Leaf tensors
+accumulated before; an intermediate tensor used twice passed only its first gradient upstream,
+because backward did not run in topological order (`tests/core/autograd_test.cpp` showed it:
+`sum(exp(x) * exp(x))` got half its gradient). Backward now runs in topological order.
 * \[x] Embedding indexing gradients use deterministic scatter-add; repeated indices accumulate.
-* \[ ] Backward for general `gather` / `index_select`.
+* \[x] Backward for general `gather` / `index_select` (`gather_backward`, `index_select_backward`,
+also recorded by autograd).
 
 A mathematical backward formula may use existing primitives rather than a new
 kernel. For example, GEMM backward can dispatch two existing GEMM operations.
@@ -500,14 +604,15 @@ kernel. For example, GEMM backward can dispatch two existing GEMM operations.
 
 * \[x] Seeded `uniform` and `normal` random initialization, Philox4x32-10, CPU F32.
 * \[x] `bernoulli` sampling — CPU F32 zeros/ones with explicit probability.
-* \[ ] `randperm` — data shuffling.
-* \[ ] Xavier/He initialization built from random generation and scaling.
+* \[x] `randperm` — data shuffling.
+* \[x] Xavier/He initialization built from random generation and scaling (`xavier_uniform`,
+`xavier_normal`, `kaiming_uniform`, `kaiming_normal`).
 * \[x] `sgd` parameter update, in place, with optional momentum and weight decay (CPU, F32).
 * \[x] `adam` with optimizer state and bias correction (CPU, F32, fused single pass).
 * \[x] `adamw` — Adam with decoupled weight decay; the usual optimizer for
 transformer training (CPU, F32, fused single pass).
-* \[ ] Gradient zeroing and optional global-norm clipping. Zeroing exists (`Tensor::zero_grad()`);
-clipping remains.
+* \[x] Gradient zeroing and optional global-norm clipping: `Tensor::zero_grad()` and
+`clip_grad_norm` (torch's `clip_grad_norm_`, any p-norm or infinity).
 * \[x] Optional dropout forward/backward with saved masks and explicit train/eval
 behavior.
 
@@ -567,8 +672,9 @@ dimensions (CPU, F32); `rms_norm` likewise, without centering or bias.
 * \[x] `batch_norm` inference using stored running statistics (`[N, C, ...]`, CPU, F32).
 * \[x] `batch_norm` training and running-statistic updates (batch statistics; running variance gets
 the unbiased estimate, as in PyTorch).
-* \[ ] Group normalization — diffusion U-Nets and small-batch training. Instance
-normalization is the case of one group per channel.
+* \[x] Group normalization — diffusion U-Nets and small-batch training. Instance
+normalization is the case of one group per channel (`group_norm`, `instance_norm`, forward,
+backward and CPU autograd).
 * \[ ] Local response normalization — older CNNs such as AlexNet.
 * \[x] Normalization backward for `layer_norm`, `rms_norm` and `batch_norm` (training and
 evaluation), with CPU autograd.
@@ -585,7 +691,7 @@ evaluation), with CPU autograd.
 * \[ ] Squared ReLU, `relu(x)^2` — used in some recent LLMs.
 * \[ ] `selu`, `celu`, `mish`, `softsign`, `shrink`, and `thresholded\_relu`.
 
-`gelu` and `silu` have explicit `gelu_backward` / `silu_backward` but no autograd node yet; `leaky_relu`, `elu` and `softplus` are forward only.
+`gelu` and `silu` record autograd through `gelu_backward` / `silu_backward`; `leaky_relu`, `elu` and `softplus` are forward only.
 
 ### Recurrent networks
 

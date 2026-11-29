@@ -29,6 +29,27 @@ Tensor unary_op(detail::OpId op, const Tensor& x, Execution execution, float alp
     detail::dispatch(op, args, execution);
     if (x.requires_grad()) {
         detail::AutogradAccess::record(out, {x}, [x, op, approximate](const Tensor& gradient) {
+            // Activations with a backward kernel use it (parallel, and the same values as the
+            // explicit *_backward calls); the rest are computed here on the host.
+            switch (op) {
+            case detail::OpId::Relu:
+                detail::autograd::propagate(x, relu_backward(x, gradient));
+                return;
+            case detail::OpId::Sigmoid:
+                detail::autograd::propagate(x, sigmoid_backward(x, gradient));
+                return;
+            case detail::OpId::Tanh:
+                detail::autograd::propagate(x, tanh_backward(x, gradient));
+                return;
+            case detail::OpId::Gelu:
+                detail::autograd::propagate(x, gelu_backward(x, gradient, approximate));
+                return;
+            case detail::OpId::Silu:
+                detail::autograd::propagate(x, silu_backward(x, gradient));
+                return;
+            default:
+                break;
+            }
             const auto input = x.to_vector<float>();
             const auto upstream = gradient.to_vector<float>();
             std::vector<float> values(upstream.size());
@@ -44,62 +65,18 @@ Tensor unary_op(detail::OpId op, const Tensor& x, Execution execution, float alp
                 case detail::OpId::Square:
                     values[i] = 2.0f * value * upstream[i];
                     break;
-                case detail::OpId::Relu:
-                    values[i] = value > 0.0f ? upstream[i] : 0.0f;
-                    break;
                 case detail::OpId::Sqrt:
                     values[i] = upstream[i] / (2.0f * std::sqrt(value));
                     break;
                 case detail::OpId::Exp:
                     values[i] = std::exp(value) * upstream[i];
                     break;
-                case detail::OpId::Sigmoid: {
-                    const float sigmoid_value = value >= 0.0f
-                                                    ? 1.0f / (1.0f + std::exp(-value))
-                                                    : (std::exp(value) / (1.0f + std::exp(value)));
-                    values[i] = sigmoid_value * (1.0f - sigmoid_value) * upstream[i];
-                    break;
-                }
                 case detail::OpId::Log:
                     values[i] = upstream[i] / value;
                     break;
                 case detail::OpId::Rsqrt:
                     values[i] = -0.5f * std::pow(value, -1.5f) * upstream[i];
                     break;
-                case detail::OpId::Tanh: {
-                    const float tanh_value = std::tanh(value);
-                    values[i] = (1.0f - tanh_value * tanh_value) * upstream[i];
-                    break;
-                }
-                case detail::OpId::Gelu: {
-                    const double v = value;
-                    double derivative;
-                    if (approximate) {
-                        const double u =
-                            0.79788456080286535588 * v * (1.0 + 0.044715 * v * v);
-                        const double t = std::tanh(u);
-                        derivative = 0.5 * (1.0 + t) +
-                                     0.5 * v * (1.0 - t * t) *
-                                         0.79788456080286535588 *
-                                         (1.0 + 3.0 * 0.044715 * v * v);
-                    } else {
-                        derivative =
-                            0.5 * std::erfc(-v * 0.70710678118654752440) +
-                            v * 0.39894228040143267794 * std::exp(-0.5 * v * v);
-                    }
-                    values[i] = static_cast<float>(derivative) * upstream[i];
-                    break;
-                }
-                case detail::OpId::Silu: {
-                    const double v = value;
-                    const double z = std::exp(-std::fabs(v));
-                    const double normalized = v < 0.0 ? z / (1.0 + z) : 1.0 / (1.0 + z);
-                    values[i] = static_cast<float>(
-                                    normalized + static_cast<double>(value) * normalized *
-                                                                (1.0 - normalized)) *
-                                upstream[i];
-                    break;
-                }
                 case detail::OpId::Sin:
                     values[i] = std::cos(value) * upstream[i];
                     break;
@@ -143,9 +120,8 @@ Tensor comparison_op(detail::OpId op, const Tensor& a, const Tensor& b, Executio
         throw std::invalid_argument(name + ": " + e.what());
     }
     const auto packed = [&shape](const Tensor& input) {
-        return input.shape() == shape && input.is_contiguous()
-                   ? input
-                   : input.expand(shape).contiguous();
+        return input.shape() == shape && input.is_contiguous() ? input
+                                                               : input.expand(shape).contiguous();
     };
     const Tensor x = packed(a);
     const Tensor y = packed(b);
@@ -469,9 +445,8 @@ Tensor where(const Tensor& condition, const Tensor& x, const Tensor& y, Executio
         throw std::invalid_argument(std::string("where: ") + e.what());
     }
     const auto packed = [&shape](const Tensor& input) {
-        return input.shape() == shape && input.is_contiguous()
-                   ? input
-                   : input.expand(shape).contiguous();
+        return input.shape() == shape && input.is_contiguous() ? input
+                                                               : input.expand(shape).contiguous();
     };
     const Tensor a = packed(x);
     const Tensor b = packed(y);

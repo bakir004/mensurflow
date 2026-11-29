@@ -15,6 +15,10 @@ struct TensorAccess {
         auto* base = static_cast<std::byte*>(buffer(t).native());
         return reinterpret_cast<T*>(base + static_cast<std::size_t>(t.offset()) * sizeof(T));
     }
+
+    // True when `t` is the only Tensor that refers to its memory (no copies, views or other
+    // tensors share it), so it may be changed in place without anyone else seeing the change.
+    static bool owns_storage(const Tensor& t) { return t.storage_.use_count() == 1; }
 };
 
 } // namespace mensurflow::detail

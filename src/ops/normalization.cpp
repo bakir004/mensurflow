@@ -1,5 +1,5 @@
-// Validation, dispatch and autograd for layer_norm, rms_norm and batch_norm (see
-// ops/normalization.hpp).
+// Validation, dispatch and autograd for layer_norm, rms_norm, batch_norm, group_norm and
+// instance_norm (see ops/normalization.hpp).
 #include "mensurflow/ops/normalization.hpp"
 
 #include "core/autograd.hpp"
@@ -335,6 +335,119 @@ NormalizationBackward batch_norm_backward(const Tensor& x, const Tensor& gradien
         detail::dispatch(detail::OpId::BatchNormBackward, args, execution);
     }
     return result;
+}
+
+} // namespace mensurflow
+
+namespace mensurflow {
+
+// ------------------------------------------------------------------------------ group norm
+
+namespace {
+
+void check_groups(const Tensor& x, std::int64_t groups, const char* op) {
+    require_f32_cpu(x, op, "input");
+    if (x.dim() < 2) {
+        fail(op, "input must be [N, C, ...] (rank 2 or more), got " + to_string(x.shape()));
+    }
+    if (groups < 1 || x.size(1) % groups != 0) {
+        fail(op, "num_groups " + std::to_string(groups) + " must be at least 1 and divide the " +
+                     std::to_string(x.size(1)) + " channels");
+    }
+}
+
+// An optional parameter for the kernel: packed, or an empty tensor for "none".
+Tensor optional_parameter(const Tensor* t, Device device) {
+    return t != nullptr ? t->contiguous() : Tensor::empty({0}, DType::F32, device);
+}
+
+Tensor group_norm_impl(const Tensor& x, std::int64_t groups, const Tensor* weight,
+                       const Tensor* bias, float epsilon, Execution execution, const char* op) {
+    check_groups(x, groups, op);
+    check_parameter(weight, {x.size(1)}, op, "weight");
+    check_parameter(bias, {x.size(1)}, op, "bias");
+    require_epsilon(epsilon, op);
+    Tensor out = Tensor::empty(x.shape(), DType::F32, x.device());
+    if (x.numel() > 0) {
+        detail::OpArgs args{{x.contiguous(), optional_parameter(weight, x.device()),
+                             optional_parameter(bias, x.device())},
+                            {out}};
+        args.epsilon = epsilon;
+        args.groups = groups;
+        detail::dispatch(detail::OpId::GroupNorm, args, execution);
+    }
+    if (detail::autograd::enabled() && any_requires_grad(x, weight, bias)) {
+        const Tensor w = weight != nullptr ? *weight : Tensor();
+        const Tensor b = bias != nullptr ? *bias : Tensor();
+        detail::AutogradAccess::record(
+            out, autograd_parents(x, w, b),
+            [x, w, b, groups, epsilon, execution](const Tensor& gradient) {
+                detail::autograd::NoGradGuard guard;
+                const NormalizationBackward g = group_norm_backward(
+                    x, gradient, groups, w.defined() ? &w : nullptr, epsilon, execution);
+                detail::autograd::propagate(x, g.input);
+                if (w.defined()) {
+                    detail::autograd::propagate(w, g.weight);
+                }
+                if (b.defined()) {
+                    detail::autograd::propagate(b, g.bias);
+                }
+            });
+    }
+    return out;
+}
+
+NormalizationBackward group_norm_backward_impl(const Tensor& x, const Tensor& gradient,
+                                               std::int64_t groups, const Tensor* weight,
+                                               float epsilon, Execution execution, const char* op) {
+    check_groups(x, groups, op);
+    check_gradient(x, gradient, op);
+    check_parameter(weight, {x.size(1)}, op, "weight");
+    require_epsilon(epsilon, op);
+    const std::int64_t channels = x.size(1);
+    NormalizationBackward result;
+    result.input = Tensor::empty(x.shape(), DType::F32, x.device());
+    result.weight = Tensor::zeros({channels}, DType::F32, x.device());
+    result.bias = Tensor::zeros({channels}, DType::F32, x.device());
+    if (x.numel() > 0) {
+        detail::OpArgs args{
+            {x.contiguous(), gradient.contiguous(), optional_parameter(weight, x.device())},
+            {result.input, result.weight, result.bias}};
+        args.epsilon = epsilon;
+        args.groups = groups;
+        detail::dispatch(detail::OpId::GroupNormBackward, args, execution);
+    }
+    return result;
+}
+
+} // namespace
+
+Tensor group_norm(const Tensor& x, std::int64_t num_groups, const Tensor* weight,
+                  const Tensor* bias, float epsilon, Execution execution) {
+    return group_norm_impl(x, num_groups, weight, bias, epsilon, execution, "group_norm");
+}
+
+NormalizationBackward group_norm_backward(const Tensor& x, const Tensor& gradient,
+                                          std::int64_t num_groups, const Tensor* weight,
+                                          float epsilon, Execution execution) {
+    return group_norm_backward_impl(x, gradient, num_groups, weight, epsilon, execution,
+                                    "group_norm_backward");
+}
+
+Tensor instance_norm(const Tensor& x, const Tensor* weight, const Tensor* bias, float epsilon,
+                     Execution execution) {
+    require_f32_cpu(x, "instance_norm", "input");
+    return group_norm_impl(x, x.dim() >= 2 ? std::max<std::int64_t>(x.size(1), 1) : 1, weight, bias,
+                           epsilon, execution, "instance_norm");
+}
+
+NormalizationBackward instance_norm_backward(const Tensor& x, const Tensor& gradient,
+                                             const Tensor* weight, float epsilon,
+                                             Execution execution) {
+    require_f32_cpu(x, "instance_norm_backward", "input");
+    return group_norm_backward_impl(x, gradient,
+                                    x.dim() >= 2 ? std::max<std::int64_t>(x.size(1), 1) : 1, weight,
+                                    epsilon, execution, "instance_norm_backward");
 }
 
 } // namespace mensurflow

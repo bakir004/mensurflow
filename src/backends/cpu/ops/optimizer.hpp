@@ -1,4 +1,5 @@
-// CPU optimizer updates: one fused pass over the parameter and its state, in place.
+// CPU optimizer updates: one fused pass over the parameter and its state, in place; and the
+// gradient norm and scaling of clip_grad_norm.
 #pragma once
 
 #include <cstdint>
@@ -25,5 +26,16 @@ void adam_f32(float* p, const float* g, float* m, float* v, std::int64_t n, floa
 bool optimizer_avx2_available();
 void set_optimizer_avx2(bool enabled); // default true; ignored when AVX2 is not available
 bool optimizer_avx2_enabled();         // available and not switched off
+
+// For clip_grad_norm. The p-norm (sum |g|^p)^(1/p) of one gradient, with p = norm_type, or max |g|
+// for p = infinity; NaN propagates. p = 1 and p = 2 add in eight float lanes over stretches of
+// 1024 elements combined in double, other p in double. The partial sums are fixed blocks of 2^14
+// elements added in block order, so the sequential and parallel versions give the same bits.
+float gradient_norm_f32_sequential(const float* g, std::int64_t n, double norm_type);
+float gradient_norm_f32_parallel(const float* g, std::int64_t n, double norm_type);
+
+// out = g * scale (out may be g itself).
+void gradient_scale_f32_sequential(const float* g, float* out, std::int64_t n, float scale);
+void gradient_scale_f32_parallel(const float* g, float* out, std::int64_t n, float scale);
 
 } // namespace mensurflow::cpu

@@ -1,5 +1,6 @@
 #include "backends/cpu/ops/normalization.hpp"
 
+#include "backends/cpu/parallel.hpp"
 #include "backends/cpu/threads.hpp"
 
 #include <algorithm>
@@ -706,6 +707,145 @@ void batch_norm_backward_f32(const float* x, const float* dy, const float* w,
             }
         }
     }
+}
+
+// ------------------------------------------------------------------------------ group norm
+namespace {
+
+// One (sample, group) line per item: the line's statistics and every output of it belong to one
+// task, so the thread count cannot change the bits.
+template <class Body>
+void for_lines(bool parallel, std::int64_t lines, std::int64_t line_length, Body&& body) {
+    if (lines <= 0) {
+        return;
+    }
+    if (parallel) {
+        parallel_for(lines, grain_for(parallel_threshold, line_length), body);
+    } else {
+        body(std::int64_t{0}, lines);
+    }
+}
+
+void group_norm(bool parallel, const float* x, const float* w, const float* b, float* y,
+                std::int64_t n, std::int64_t c, std::int64_t s, std::int64_t groups, float eps) {
+    const std::int64_t per_group = c / groups;
+    const std::int64_t length = per_group * s;
+    const double inv_length = 1.0 / static_cast<double>(length);
+    for_lines(parallel, n * groups, length, [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t line = begin; line < end; ++line) {
+            const float* in = x + line * length;
+            float* out = y + line * length;
+            const float mean = static_cast<float>(line_sum(in, length) * inv_length);
+            const float inv = inverse_std(line_sum_sq_dev(in, length, mean) * inv_length, eps);
+            const std::int64_t c0 = line % groups * per_group;
+            for (std::int64_t k = 0; k < per_group; ++k) {
+                const float scale = inv * (w != nullptr ? w[c0 + k] : 1.0f);
+                const float shift = b != nullptr ? b[c0 + k] : 0.0f;
+                const float* MENSURFLOW_RESTRICT src = in + k * s;
+                float* MENSURFLOW_RESTRICT dst = out + k * s;
+                for (std::int64_t j = 0; j < s; ++j) {
+                    dst[j] = (src[j] - mean) * scale + shift;
+                }
+            }
+        }
+    });
+}
+
+void group_norm_backward(bool parallel, const float* x, const float* dy, const float* w, float* dx,
+                         float* dw, float* db, std::int64_t n, std::int64_t c, std::int64_t s,
+                         std::int64_t groups, float eps) {
+    const std::int64_t per_group = c / groups;
+    const std::int64_t length = per_group * s;
+    const double inv_length = 1.0 / static_cast<double>(length);
+    // Per (sample, channel): the sums of dy and of dy * xhat, added over the samples afterwards.
+    const bool want_params = dw != nullptr || db != nullptr;
+    std::vector<double> part_dy(want_params ? static_cast<std::size_t>(n * c) : 0);
+    std::vector<double> part_dyx(part_dy.size());
+    for_lines(parallel, n * groups, 2 * length, [&](std::int64_t begin, std::int64_t end) {
+        std::vector<double> sum_dy(static_cast<std::size_t>(per_group));
+        std::vector<double> sum_dyx(static_cast<std::size_t>(per_group));
+        for (std::int64_t line = begin; line < end; ++line) {
+            const float* in = x + line * length;
+            const float* grad = dy + line * length;
+            const float mean = static_cast<float>(line_sum(in, length) * inv_length);
+            const float inv = inverse_std(line_sum_sq_dev(in, length, mean) * inv_length, eps);
+            const std::int64_t c0 = line % groups * per_group;
+            // The line sums of g = dy * w and of g * xhat, from per-channel sums.
+            double sum_g = 0.0;
+            double sum_gx = 0.0;
+            for (std::int64_t k = 0; k < per_group; ++k) {
+                const auto ku = static_cast<std::size_t>(k);
+                line_sum_and_dot_dev(grad + k * s, in + k * s, s, mean, sum_dy[ku], sum_dyx[ku]);
+                sum_dyx[ku] *= static_cast<double>(inv);
+                const double wk = w != nullptr ? static_cast<double>(w[c0 + k]) : 1.0;
+                sum_g += wk * sum_dy[ku];
+                sum_gx += wk * sum_dyx[ku];
+            }
+            if (want_params) {
+                const auto at = static_cast<std::ptrdiff_t>(line / groups * c + c0);
+                std::copy(sum_dy.begin(), sum_dy.end(), part_dy.begin() + at);
+                std::copy(sum_dyx.begin(), sum_dyx.end(), part_dyx.begin() + at);
+            }
+            const float mean_g = static_cast<float>(sum_g * inv_length);
+            const float mean_gx = static_cast<float>(sum_gx * inv_length);
+            float* out = dx + line * length;
+            for (std::int64_t k = 0; k < per_group; ++k) {
+                const float wk = w != nullptr ? w[c0 + k] : 1.0f;
+                const float* MENSURFLOW_RESTRICT src = in + k * s;
+                const float* MENSURFLOW_RESTRICT g = grad + k * s;
+                float* MENSURFLOW_RESTRICT dst = out + k * s;
+                for (std::int64_t j = 0; j < s; ++j) {
+                    const float xhat = (src[j] - mean) * inv;
+                    dst[j] = inv * (g[j] * wk - mean_g - xhat * mean_gx);
+                }
+            }
+        }
+    });
+    if (!want_params) {
+        return;
+    }
+    for_lines(parallel, c, n, [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t ch = begin; ch < end; ++ch) {
+            double total_dy = 0.0;
+            double total_dyx = 0.0;
+            for (std::int64_t sample = 0; sample < n; ++sample) {
+                total_dy += part_dy[static_cast<std::size_t>(sample * c + ch)];
+                total_dyx += part_dyx[static_cast<std::size_t>(sample * c + ch)];
+            }
+            if (db != nullptr) {
+                db[ch] = static_cast<float>(total_dy);
+            }
+            if (dw != nullptr) {
+                dw[ch] = static_cast<float>(total_dyx);
+            }
+        }
+    });
+}
+
+} // namespace
+
+void group_norm_f32_sequential(const float* x, const float* w, const float* b, float* y,
+                               std::int64_t n, std::int64_t c, std::int64_t s, std::int64_t groups,
+                               float eps) {
+    group_norm(false, x, w, b, y, n, c, s, groups, eps);
+}
+
+void group_norm_f32_parallel(const float* x, const float* w, const float* b, float* y,
+                             std::int64_t n, std::int64_t c, std::int64_t s, std::int64_t groups,
+                             float eps) {
+    group_norm(true, x, w, b, y, n, c, s, groups, eps);
+}
+
+void group_norm_backward_f32_sequential(const float* x, const float* dy, const float* w, float* dx,
+                                        float* dw, float* db, std::int64_t n, std::int64_t c,
+                                        std::int64_t s, std::int64_t groups, float eps) {
+    group_norm_backward(false, x, dy, w, dx, dw, db, n, c, s, groups, eps);
+}
+
+void group_norm_backward_f32_parallel(const float* x, const float* dy, const float* w, float* dx,
+                                      float* dw, float* db, std::int64_t n, std::int64_t c,
+                                      std::int64_t s, std::int64_t groups, float eps) {
+    group_norm_backward(true, x, dy, w, dx, dw, db, n, c, s, groups, eps);
 }
 
 } // namespace mensurflow::cpu

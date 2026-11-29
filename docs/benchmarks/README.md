@@ -7,6 +7,7 @@ by side and nobody edits the same big file at the same time.
 - [`docs/BENCHMARKS.md`](../BENCHMARKS.md): the shared summary and comparisons between machines.
 - [`vgastan-ryzen5-5500-2026-11-08.md`](vgastan-ryzen5-5500-2026-11-08.md): activation-backward and tensor-movement reference comparison.
 - [`vgastan-ryzen5-5500-2026-11-14.md`](vgastan-ryzen5-5500-2026-11-14.md): SGD, Adam, AdamW, layer / RMS / batch normalization (forward and backward), compared with PyTorch's fused and ATen kernels.
+- [`vgastan-ryzen5-5500-2026-11-29.md`](vgastan-ryzen5-5500-2026-11-29.md): the 31 shape, indexing, scatter, mask, normalization and training functions of the 2026-11-20 plan, sequential vs parallel, compared with PyTorch.
 - [`aldin-ryzen5-6600h-2026-11-11.md`](aldin-ryzen5-6600h-2026-11-11.md): Philox RNG, dropout and indexing, including backward, compared with native PyTorch.
 - [`asja-ryzen9-5900x-2026-11-14.md`](asja-ryzen9-5900x-2026-11-14.md): parallel conv2d, max/avg pooling, argmin, var and std (forward and backward) against their sequential versions, the FMA and bandwidth ceilings and MKL / AOCL-BLIS sgemm; PyTorch not measured.
 - [`bakir-m3pro-2026-11-07.md`](bakir-m3pro-2026-11-07.md): batched GEMM, concat / split / pad and ger, compared with PyTorch and NumPy.

@@ -1,4 +1,5 @@
-// Layer, RMS and batch normalization, forward and backward, on the CPU in float32. The last
+// Layer, RMS, batch, group and instance normalization, forward and backward, on the CPU in float32
+// (group and instance normalization are declared at the end). The last
 // argument says where the op runs (see execution.hpp); the result is on the input's device.
 //
 // layer_norm / rms_norm normalize over the last `normalized_shape.size()` dimensions of x
@@ -70,5 +71,27 @@ NormalizationBackward batch_norm_backward(const Tensor& x, const Tensor& gradien
                                           const Tensor* weight = nullptr, bool training = true,
                                           float epsilon = 1e-5f,
                                           Execution execution = Execution::Auto);
+
+// group_norm normalizes x = [N, C, ...] (rank >= 2) over each group of C / num_groups consecutive
+// channels of each sample together with their spatial dimensions, with the biased variance, then
+// applies the per-channel weight and bias ([C], optional), like torch.nn.functional.group_norm:
+//   y = (x - mean_group) / sqrt(var_group + epsilon) * weight[c] + bias[c]
+// num_groups must divide C. instance_norm is group_norm with one group per channel (each channel
+// of each sample normalized over its spatial dimensions), like torch's instance_norm without
+// running statistics. Both record autograd for x, weight and bias, and give the same bits at every
+// thread count.
+Tensor group_norm(const Tensor& x, std::int64_t num_groups, const Tensor* weight = nullptr,
+                  const Tensor* bias = nullptr, float epsilon = 1e-5f,
+                  Execution execution = Execution::Auto);
+NormalizationBackward group_norm_backward(const Tensor& x, const Tensor& gradient,
+                                          std::int64_t num_groups, const Tensor* weight = nullptr,
+                                          float epsilon = 1e-5f,
+                                          Execution execution = Execution::Auto);
+
+Tensor instance_norm(const Tensor& x, const Tensor* weight = nullptr, const Tensor* bias = nullptr,
+                     float epsilon = 1e-5f, Execution execution = Execution::Auto);
+NormalizationBackward instance_norm_backward(const Tensor& x, const Tensor& gradient,
+                                             const Tensor* weight = nullptr, float epsilon = 1e-5f,
+                                             Execution execution = Execution::Auto);
 
 } // namespace mensurflow
