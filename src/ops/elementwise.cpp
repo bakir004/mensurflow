@@ -6,7 +6,9 @@
 #include "core/autograd.hpp"
 #include "core/dispatcher.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,18 +17,25 @@ namespace mensurflow {
 
 namespace {
 
-Tensor unary_op(detail::OpId op, const Tensor& x, Execution execution, float alpha = 1.0f,
-                float beta = 20.0f, bool approximate = false) {
+Tensor unary_forward(detail::OpId op, const Tensor& x, DType dtype, Execution execution,
+                     float alpha = 1.0f, float beta = 20.0f, bool approximate = false) {
     if (!x.defined()) {
         throw std::invalid_argument(std::string(detail::op_name(op)) + ": undefined tensor");
     }
     const Tensor input = x.contiguous();
-    Tensor out = Tensor::empty(x.shape(), x.dtype(), x.device());
+    Tensor out = Tensor::empty(x.shape(), dtype, x.device());
     detail::OpArgs args{{input}, {out}};
     args.alpha = alpha;
     args.beta = beta;
     args.approximate = approximate;
     detail::dispatch(op, args, execution);
+    return out;
+}
+
+Tensor unary_op(detail::OpId op, const Tensor& x, Execution execution, float alpha = 1.0f,
+                float beta = 20.0f, bool approximate = false) {
+    const DType dtype = x.defined() ? x.dtype() : DType::F32;
+    Tensor out = unary_forward(op, x, dtype, execution, alpha, beta, approximate);
     if (x.requires_grad()) {
         detail::AutogradAccess::record(out, {x}, [x, op, approximate](const Tensor& gradient) {
             // Activations with a backward kernel use it (parallel, and the same values as the
@@ -110,7 +119,8 @@ void require_compatible(const Tensor& a, const Tensor& b, const std::string& nam
     }
 }
 
-Tensor comparison_op(detail::OpId op, const Tensor& a, const Tensor& b, Execution execution) {
+Tensor binary_forward(detail::OpId op, const Tensor& a, const Tensor& b, DType dtype,
+                      Execution execution) {
     const std::string name = detail::op_name(op);
     require_compatible(a, b, name);
     Shape shape;
@@ -125,9 +135,33 @@ Tensor comparison_op(detail::OpId op, const Tensor& a, const Tensor& b, Executio
     };
     const Tensor x = packed(a);
     const Tensor y = packed(b);
-    Tensor out = Tensor::empty(shape, DType::Bool, a.device());
+    Tensor out = Tensor::empty(shape, dtype, a.device());
     // Always dispatch, including empty results, to check dtype/backend support.
     detail::dispatch(op, {{x, y}, {out}}, execution);
+    return out;
+}
+
+Tensor comparison_op(detail::OpId op, const Tensor& a, const Tensor& b, Execution execution) {
+    return binary_forward(op, a, b, DType::Bool, execution);
+}
+
+Tensor search_sorted(detail::OpId op, const Tensor& values, const Tensor& boundaries, bool right,
+                     Execution execution) {
+    const std::string name = detail::op_name(op);
+    require_compatible(values, boundaries, name);
+    if (boundaries.dim() == 0 || (op == detail::OpId::Bucketize && boundaries.dim() != 1)) {
+        throw std::invalid_argument(name + ": invalid boundary rank");
+    }
+    if (boundaries.dim() > 1 &&
+        (values.dim() != boundaries.dim() ||
+         !std::equal(boundaries.shape().begin(), boundaries.shape().end() - 1,
+                     values.shape().begin()))) {
+        throw std::invalid_argument(name + ": leading dimensions must match");
+    }
+    Tensor out = Tensor::empty(values.shape(), DType::I64, values.device());
+    detail::OpArgs args{{values.contiguous(), boundaries.contiguous()}, {out}};
+    args.right = right;
+    detail::dispatch(op, args, execution);
     return out;
 }
 
@@ -476,6 +510,185 @@ Tensor cast(const Tensor& x, DType dtype, Execution execution) {
     // The existing key selects the source dtype; the adapter reads the destination from out.
     detail::dispatch(detail::OpId::Cast, {{input}, {out}}, execution);
     return out;
+}
+
+Tensor erf(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Erf, x, DType::F32, execution);
+}
+
+Tensor floor(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Floor, x, DType::F32, execution);
+}
+
+Tensor ceil(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Ceil, x, DType::F32, execution);
+}
+
+Tensor round(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Round, x, DType::F32, execution);
+}
+
+Tensor trunc(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Trunc, x, DType::F32, execution);
+}
+
+Tensor sign(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Sign, x, DType::F32, execution);
+}
+
+Tensor log1p(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Log1p, x, DType::F32, execution);
+}
+
+Tensor expm1(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Expm1, x, DType::F32, execution);
+}
+
+Tensor log2(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Log2, x, DType::F32, execution);
+}
+
+Tensor log10(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Log10, x, DType::F32, execution);
+}
+
+Tensor tan(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Tan, x, DType::F32, execution);
+}
+
+Tensor sinh(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Sinh, x, DType::F32, execution);
+}
+
+Tensor cosh(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Cosh, x, DType::F32, execution);
+}
+
+Tensor asin(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Asin, x, DType::F32, execution);
+}
+
+Tensor acos(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Acos, x, DType::F32, execution);
+}
+
+Tensor atan(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Atan, x, DType::F32, execution);
+}
+
+Tensor asinh(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Asinh, x, DType::F32, execution);
+}
+
+Tensor acosh(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Acosh, x, DType::F32, execution);
+}
+
+Tensor atanh(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Atanh, x, DType::F32, execution);
+}
+
+Tensor hardswish(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Hardswish, x, DType::F32, execution);
+}
+
+Tensor hardsigmoid(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Hardsigmoid, x, DType::F32, execution);
+}
+
+Tensor relu6(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Relu6, x, DType::F32, execution);
+}
+
+Tensor squared_relu(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::SquaredRelu, x, DType::F32, execution);
+}
+
+Tensor atan2(const Tensor& y, const Tensor& x, Execution execution) {
+    return binary_forward(detail::OpId::Atan2, y, x, DType::F32, execution);
+}
+
+Tensor remainder(const Tensor& a, const Tensor& b, Execution execution) {
+    return binary_forward(detail::OpId::Remainder, a, b, DType::F32, execution);
+}
+
+Tensor fmod(const Tensor& a, const Tensor& b, Execution execution) {
+    return binary_forward(detail::OpId::Fmod, a, b, DType::F32, execution);
+}
+
+Tensor floor_div(const Tensor& a, const Tensor& b, Execution execution) {
+    return binary_forward(detail::OpId::FloorDiv, a, b, DType::F32, execution);
+}
+
+Tensor isnan(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Isnan, x, DType::Bool, execution);
+}
+
+Tensor isinf(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Isinf, x, DType::Bool, execution);
+}
+
+Tensor logical_and(const Tensor& a, const Tensor& b, Execution execution) {
+    return binary_forward(detail::OpId::LogicalAnd, a, b, DType::Bool, execution);
+}
+
+Tensor logical_or(const Tensor& a, const Tensor& b, Execution execution) {
+    return binary_forward(detail::OpId::LogicalOr, a, b, DType::Bool, execution);
+}
+
+Tensor logical_xor(const Tensor& a, const Tensor& b, Execution execution) {
+    return binary_forward(detail::OpId::LogicalXor, a, b, DType::Bool, execution);
+}
+
+Tensor logical_not(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::LogicalNot, x, DType::Bool, execution);
+}
+
+Tensor hardtanh(const Tensor& x, float lower, float upper, Execution execution) {
+    if (!(lower < upper)) {
+        throw std::invalid_argument("hardtanh: lower must be less than upper");
+    }
+    return unary_forward(detail::OpId::Hardtanh, x, DType::F32, execution, lower, upper);
+}
+
+Tensor prelu(const Tensor& x, const Tensor& weight, Execution execution) {
+    require_compatible(x, weight, "prelu");
+    if (weight.dim() > 1 ||
+        (weight.numel() != 1 &&
+         (x.dim() < 2 || weight.numel() != x.size(1)))) {
+        throw std::invalid_argument("prelu: expected a scalar or one weight per channel");
+    }
+    Tensor out = Tensor::empty(x.shape(), x.dtype(), x.device());
+    detail::dispatch(detail::OpId::Prelu, {{x.contiguous(), weight.contiguous()}, {out}}, execution);
+    return out;
+}
+
+Tensor add_n(const std::vector<Tensor>& inputs, Execution execution) {
+    if (inputs.empty() || !inputs.front().defined()) {
+        throw std::invalid_argument("add_n: expected at least one defined tensor");
+    }
+    const Tensor& first = inputs.front();
+    std::vector<Tensor> packed;
+    packed.reserve(inputs.size());
+    for (const Tensor& input : inputs) {
+        require_compatible(first, input, "add_n");
+        if (first.shape() != input.shape()) {
+            throw std::invalid_argument("add_n: input shapes differ");
+        }
+        packed.push_back(input.contiguous());
+    }
+    Tensor out = Tensor::empty(first.shape(), first.dtype(), first.device());
+    detail::dispatch(detail::OpId::AddN, {std::move(packed), {out}}, execution);
+    return out;
+}
+
+Tensor bucketize(const Tensor& values, const Tensor& boundaries, bool right, Execution execution) {
+    return search_sorted(detail::OpId::Bucketize, values, boundaries, right, execution);
+}
+
+Tensor searchsorted(const Tensor& sorted_sequence, const Tensor& values, bool right,
+                     Execution execution) {
+    return search_sorted(detail::OpId::Searchsorted, values, sorted_sequence, right, execution);
 }
 
 } // namespace mensurflow

@@ -566,14 +566,40 @@ void cross_entropy_kernel(const OpArgs& args, Stream&) {
     const Tensor& logits = args.inputs[0];
     cpu::cross_entropy_f32(data<float>(logits), data<std::int64_t>(args.inputs[1]),
                            data<float>(args.outputs[0]), logits.size(0), logits.size(1),
-                           args.reduction);
+                           args.reduction, args.label_smoothing);
 }
 
 void cross_entropy_backward_kernel(const OpArgs& args, Stream&) {
     const Tensor& logits = args.inputs[0];
     cpu::cross_entropy_backward_f32(data<float>(logits), data<std::int64_t>(args.inputs[1]),
                                     data<float>(args.inputs[2]), data<float>(args.outputs[0]),
-                                    logits.size(0), logits.size(1), args.reduction);
+                                    logits.size(0), logits.size(1), args.reduction,
+                                    args.label_smoothing);
+}
+
+void nll_loss_kernel(const OpArgs& args, Stream&) {
+    const Tensor& input = args.inputs[0];
+    cpu::nll_loss_f32(data<float>(input), data<std::int64_t>(args.inputs[1]),
+                      data<float>(args.outputs[0]), input.size(0), input.size(1),
+                      args.reduction);
+}
+
+template <void (*Kernel)(const float*, const float*, float*, std::int64_t, int, float)>
+void parameterized_loss_kernel(const OpArgs& args, Stream&) {
+    Kernel(data<float>(args.inputs[0]), data<float>(args.inputs[1]), data<float>(args.outputs[0]),
+           args.inputs[0].numel(), args.reduction, args.alpha);
+}
+
+void kl_div_kernel(const OpArgs& args, Stream&) {
+    cpu::kl_div_f32(data<float>(args.inputs[0]), data<float>(args.inputs[1]),
+                    data<float>(args.outputs[0]), args.inputs[0].numel(), args.reduction,
+                    args.log_target);
+}
+
+void accuracy_kernel(const OpArgs& args, Stream&) {
+    const Tensor& matches = args.inputs[0];
+    data<float>(args.outputs[0])[0] = cpu::accuracy_bool(data<std::uint8_t>(matches),
+                                                        matches.numel());
 }
 
 // Inputs: x and target of the same shape.
@@ -617,11 +643,61 @@ void gelu_backward_kernel(const OpArgs& args, Stream&) {
                            data<float>(out), out.numel(), args.approximate);
 }
 
-template <void (*Kernel)(const float*, const float*, std::uint8_t*, std::int64_t)>
-void comparison_kernel(const OpArgs& args, Stream&) {
+template <typename Input, void (*Kernel)(const Input*, std::uint8_t*, std::int64_t)>
+void predicate_kernel(const OpArgs& args, Stream&) {
     const Tensor& out = args.outputs[0];
-    Kernel(data<float>(args.inputs[0]), data<float>(args.inputs[1]), data<std::uint8_t>(out),
+    Kernel(data<Input>(args.inputs[0]), data<std::uint8_t>(out), out.numel());
+}
+
+template <typename Input, void (*Kernel)(const Input*, const Input*, std::uint8_t*, std::int64_t)>
+void mask_binary_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    Kernel(data<Input>(args.inputs[0]), data<Input>(args.inputs[1]), data<std::uint8_t>(out),
            out.numel());
+}
+
+void hardtanh_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    cpu::hardtanh_f32(data<float>(args.inputs[0]), data<float>(out), out.numel(), args.alpha,
+                      args.beta);
+}
+
+void prelu_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& weight = args.inputs[1];
+    const std::int64_t channels = weight.numel();
+    const std::int64_t inner = channels > 1 && x.numel() > 0
+                                   ? x.numel() / x.size(0) / channels
+                                   : 1;
+    cpu::prelu_f32(data<float>(x), data<float>(weight), data<float>(args.outputs[0]), x.numel(),
+                   channels, inner);
+}
+
+void add_n_kernel(const OpArgs& args, Stream&) {
+    std::vector<const float*> inputs;
+    inputs.reserve(args.inputs.size());
+    for (const Tensor& input : args.inputs) {
+        inputs.push_back(data<float>(input));
+    }
+    const Tensor& out = args.outputs[0];
+    cpu::add_n_f32(inputs.data(), inputs.size(), data<float>(out), out.numel());
+}
+
+void bucketize_kernel(const OpArgs& args, Stream&) {
+    const Tensor& values = args.inputs[0];
+    const Tensor& boundaries = args.inputs[1];
+    cpu::bucketize_f32(data<float>(values), data<float>(boundaries),
+                       data<std::int64_t>(args.outputs[0]), values.numel(), boundaries.size(0),
+                       args.right);
+}
+
+void searchsorted_kernel(const OpArgs& args, Stream&) {
+    const Tensor& values = args.inputs[0];
+    const Tensor& boundaries = args.inputs[1];
+    const std::int64_t width = boundaries.dim() == 1 ? 0 : values.size(-1);
+    cpu::searchsorted_f32(data<float>(values), data<float>(boundaries),
+                          data<std::int64_t>(args.outputs[0]), values.numel(),
+                          boundaries.size(-1), width, args.right);
 }
 
 void where_kernel(const OpArgs& args, Stream&) {
@@ -1094,12 +1170,12 @@ class CpuBackend final : public Backend {
         add(OpId::Pow, binary_kernel<pow_f32>);
         add(OpId::Minimum, binary_kernel<minimum_f32>);
         add(OpId::Maximum, binary_kernel<maximum_f32>);
-        add(OpId::Eq, comparison_kernel<eq_f32>);
-        add(OpId::Ne, comparison_kernel<ne_f32>);
-        add(OpId::Lt, comparison_kernel<lt_f32>);
-        add(OpId::Le, comparison_kernel<le_f32>);
-        add(OpId::Gt, comparison_kernel<gt_f32>);
-        add(OpId::Ge, comparison_kernel<ge_f32>);
+        add(OpId::Eq, mask_binary_kernel<float, eq_f32>);
+        add(OpId::Ne, mask_binary_kernel<float, ne_f32>);
+        add(OpId::Lt, mask_binary_kernel<float, lt_f32>);
+        add(OpId::Le, mask_binary_kernel<float, le_f32>);
+        add(OpId::Gt, mask_binary_kernel<float, gt_f32>);
+        add(OpId::Ge, mask_binary_kernel<float, ge_f32>);
         add(OpId::Where, where_kernel);
         for (DType type : {DType::F32, DType::I32, DType::F16, DType::BF16}) {
             dispatcher.register_kernel({OpId::Cast, DeviceType::CPU, type}, cast_kernel);
@@ -1130,6 +1206,50 @@ class CpuBackend final : public Backend {
         add(OpId::Cos, unary_kernel<cos_f32>);
         add(OpId::Reciprocal, unary_kernel<reciprocal_f32>);
         add(OpId::Clamp, clamp_kernel);
+        add(OpId::Erf, unary_kernel<erf_f32>);
+        add(OpId::Floor, unary_kernel<floor_f32>);
+        add(OpId::Ceil, unary_kernel<ceil_f32>);
+        add(OpId::Round, unary_kernel<round_f32>);
+        add(OpId::Trunc, unary_kernel<trunc_f32>);
+        add(OpId::Sign, unary_kernel<sign_f32>);
+        add(OpId::Log1p, unary_kernel<log1p_f32>);
+        add(OpId::Expm1, unary_kernel<expm1_f32>);
+        add(OpId::Log2, unary_kernel<log2_f32>);
+        add(OpId::Log10, unary_kernel<log10_f32>);
+        add(OpId::Tan, unary_kernel<tan_f32>);
+        add(OpId::Sinh, unary_kernel<sinh_f32>);
+        add(OpId::Cosh, unary_kernel<cosh_f32>);
+        add(OpId::Asin, unary_kernel<asin_f32>);
+        add(OpId::Acos, unary_kernel<acos_f32>);
+        add(OpId::Atan, unary_kernel<atan_f32>);
+        add(OpId::Asinh, unary_kernel<asinh_f32>);
+        add(OpId::Acosh, unary_kernel<acosh_f32>);
+        add(OpId::Atanh, unary_kernel<atanh_f32>);
+        add(OpId::Hardswish, unary_kernel<hardswish_f32>);
+        add(OpId::Hardsigmoid, unary_kernel<hardsigmoid_f32>);
+        add(OpId::Relu6, unary_kernel<relu6_f32>);
+        add(OpId::SquaredRelu, unary_kernel<squared_relu_f32>);
+        add(OpId::Atan2, binary_kernel<atan2_f32>);
+        add(OpId::Remainder, binary_kernel<remainder_f32>);
+        add(OpId::Fmod, binary_kernel<fmod_f32>);
+        add(OpId::FloorDiv, binary_kernel<floor_div_f32>);
+        add(OpId::Isnan, predicate_kernel<float, isnan_f32>);
+        add(OpId::Isinf, predicate_kernel<float, isinf_f32>);
+        add(OpId::AddN, add_n_kernel);
+        add(OpId::Bucketize, bucketize_kernel);
+        add(OpId::Searchsorted, searchsorted_kernel);
+        add(OpId::Hardtanh, hardtanh_kernel);
+        add(OpId::Prelu, prelu_kernel);
+        dispatcher.register_kernel({OpId::Eq, DeviceType::CPU, DType::I64},
+                                   mask_binary_kernel<std::int64_t, eq_i64>);
+        dispatcher.register_kernel({OpId::LogicalAnd, DeviceType::CPU, DType::Bool},
+                                   mask_binary_kernel<std::uint8_t, logical_and_bool>);
+        dispatcher.register_kernel({OpId::LogicalOr, DeviceType::CPU, DType::Bool},
+                                   mask_binary_kernel<std::uint8_t, logical_or_bool>);
+        dispatcher.register_kernel({OpId::LogicalXor, DeviceType::CPU, DType::Bool},
+                                   mask_binary_kernel<std::uint8_t, logical_xor_bool>);
+        dispatcher.register_kernel({OpId::LogicalNot, DeviceType::CPU, DType::Bool},
+                                   predicate_kernel<std::uint8_t, logical_not_bool>);
 
         add(OpId::Sum, reduce_kernel<sum_f32>);
         add(OpId::Mean, reduce_kernel<mean_f32>);
@@ -1183,6 +1303,12 @@ class CpuBackend final : public Backend {
         add(OpId::LogSoftmaxBackward, softmax_backward_kernel<log_softmax_backward_f32>);
         add(OpId::CrossEntropy, cross_entropy_kernel);
         add(OpId::CrossEntropyBackward, cross_entropy_backward_kernel);
+        add(OpId::NllLoss, nll_loss_kernel);
+        add(OpId::HuberLoss, parameterized_loss_kernel<huber_loss_f32>);
+        add(OpId::SmoothL1Loss, parameterized_loss_kernel<smooth_l1_loss_f32>);
+        add(OpId::KlDiv, kl_div_kernel);
+        dispatcher.register_kernel({OpId::Accuracy, DeviceType::CPU, DType::Bool},
+                                   accuracy_kernel);
         add(OpId::MseLoss, loss_kernel<mse_loss_f32>);
         add(OpId::MseLossBackward, loss_backward_kernel<mse_loss_backward_f32>);
         add(OpId::BceWithLogits, loss_kernel<bce_with_logits_f32>);

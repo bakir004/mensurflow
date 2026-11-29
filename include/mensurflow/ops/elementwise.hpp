@@ -17,6 +17,8 @@
 #include "mensurflow/execution.hpp"
 #include "mensurflow/tensor.hpp"
 
+#include <vector>
+
 namespace mensurflow {
 
 // a + b
@@ -114,13 +116,13 @@ Tensor maximum(const Tensor& a, const Tensor& b, Execution execution = Execution
 // upper. lower must not exceed upper.
 Tensor clamp(const Tensor& x, float lower, float upper, Execution execution = Execution::Auto);
 
-// Elementwise F32 comparisons. Inputs must have the same dtype/device and broadcast normally.
+// Elementwise comparisons (F32, and I64 for eq on CPU). Inputs must have the same dtype/device and broadcast normally.
 // Return a new contiguous Bool tensor on the inputs' device, with byte values 0 or 1.
 // NaN follows ordinary floating-point comparisons: only ne is true for a NaN operand.
-// CPU F32 only; unsupported dtype/backend throws NotImplemented, including empty inputs.
+// Unsupported dtype/backend throws NotImplemented, including empty inputs.
 // Comparisons do not track gradients. Read Bool values with copy_to_host into uint8_t storage.
 
-// a == b, elementwise, as a Bool tensor
+// a == b, elementwise, as a Bool tensor. Also supports I64 on the CPU.
 Tensor eq(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
 // a != b, elementwise, as a Bool tensor (true when either is NaN)
 Tensor ne(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
@@ -148,5 +150,65 @@ Tensor where(const Tensor& condition, const Tensor& x, const Tensor& y,
 // CPU forward only: no gradient graph is recorded. Unsupported source/target dtype or backend
 // throws NotImplemented, including empty inputs. Undefined input/invalid dtype throws invalid_argument.
 Tensor cast(const Tensor& x, DType dtype, Execution execution = Execution::Auto);
+
+// CPU F32 math and activations (forward only). Round uses nearest, ties to even.
+Tensor erf(const Tensor& x, Execution execution = Execution::Auto);
+Tensor floor(const Tensor& x, Execution execution = Execution::Auto);
+Tensor ceil(const Tensor& x, Execution execution = Execution::Auto);
+Tensor round(const Tensor& x, Execution execution = Execution::Auto);
+Tensor trunc(const Tensor& x, Execution execution = Execution::Auto);
+Tensor sign(const Tensor& x, Execution execution = Execution::Auto);
+Tensor log1p(const Tensor& x, Execution execution = Execution::Auto);
+Tensor expm1(const Tensor& x, Execution execution = Execution::Auto);
+Tensor log2(const Tensor& x, Execution execution = Execution::Auto);
+Tensor log10(const Tensor& x, Execution execution = Execution::Auto);
+Tensor tan(const Tensor& x, Execution execution = Execution::Auto);
+Tensor sinh(const Tensor& x, Execution execution = Execution::Auto);
+Tensor cosh(const Tensor& x, Execution execution = Execution::Auto);
+Tensor asin(const Tensor& x, Execution execution = Execution::Auto);
+Tensor acos(const Tensor& x, Execution execution = Execution::Auto);
+Tensor atan(const Tensor& x, Execution execution = Execution::Auto);
+Tensor asinh(const Tensor& x, Execution execution = Execution::Auto);
+Tensor acosh(const Tensor& x, Execution execution = Execution::Auto);
+Tensor atanh(const Tensor& x, Execution execution = Execution::Auto);
+// atan2 uses the argument order (y, x); the inputs broadcast.
+Tensor atan2(const Tensor& y, const Tensor& x, Execution execution = Execution::Auto);
+// remainder follows the divisor's sign for nonzero results; fmod follows the dividend's.
+// Both return NaN for a zero divisor. floor_div rounds the quotient toward negative infinity.
+Tensor remainder(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+Tensor fmod(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+Tensor floor_div(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+
+// CPU F32 input, Bool output.
+Tensor isnan(const Tensor& x, Execution execution = Execution::Auto);
+Tensor isinf(const Tensor& x, Execution execution = Execution::Auto);
+// Bool inputs and output. Any nonzero byte is true; binary inputs broadcast.
+Tensor logical_and(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+Tensor logical_or(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+Tensor logical_xor(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+Tensor logical_not(const Tensor& x, Execution execution = Execution::Auto);
+
+// F32 input tensors of identical shape and device; at least one input is required.
+Tensor add_n(const std::vector<Tensor>& inputs, Execution execution = Execution::Auto);
+
+// Ascending F32 boundaries; returns I64 insertion indices with the shape of values.
+// right=false inserts before equal boundaries, right=true after them. NaN values insert at end.
+// bucketize requires a 1-D boundary tensor. searchsorted also accepts matching leading
+// dimensions, with each row of boundaries searched independently along the last axis.
+Tensor bucketize(const Tensor& values, const Tensor& boundaries, bool right = false,
+                 Execution execution = Execution::Auto);
+Tensor searchsorted(const Tensor& sorted_sequence, const Tensor& values, bool right = false,
+                     Execution execution = Execution::Auto);
+
+Tensor hardswish(const Tensor& x, Execution execution = Execution::Auto);
+Tensor hardsigmoid(const Tensor& x, Execution execution = Execution::Auto);
+Tensor relu6(const Tensor& x, Execution execution = Execution::Auto);
+// Clip to [lower, upper], with lower < upper.
+Tensor hardtanh(const Tensor& x, float lower = -1.0f, float upper = 1.0f,
+                Execution execution = Execution::Auto);
+// A scalar/one-element weight applies everywhere. A 1-D weight may also give one slope per
+// channel (dimension 1).
+Tensor prelu(const Tensor& x, const Tensor& weight, Execution execution = Execution::Auto);
+Tensor squared_relu(const Tensor& x, Execution execution = Execution::Auto);
 
 } // namespace mensurflow

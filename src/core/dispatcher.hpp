@@ -151,7 +151,50 @@ enum class OpId {
     GradientNorm,
     GradientScale,
     GroupNorm,
-    GroupNormBackward
+    GroupNormBackward,
+    Erf,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Sign,
+    Log1p,
+    Expm1,
+    Log2,
+    Log10,
+    Tan,
+    Sinh,
+    Cosh,
+    Asin,
+    Acos,
+    Atan,
+    Asinh,
+    Acosh,
+    Atanh,
+    Atan2,
+    Remainder,
+    Fmod,
+    FloorDiv,
+    Isnan,
+    Isinf,
+    LogicalAnd,
+    LogicalOr,
+    LogicalXor,
+    LogicalNot,
+    Hardswish,
+    Hardsigmoid,
+    Relu6,
+    SquaredRelu,
+    AddN,
+    Bucketize,
+    Searchsorted,
+    Hardtanh,
+    Prelu,
+    NllLoss,
+    HuberLoss,
+    SmoothL1Loss,
+    KlDiv,
+    Accuracy
 };
 
 const char* op_name(OpId op);
@@ -234,6 +277,9 @@ struct OpArgs {
     double range_step = 1.0;
     double norm_type = 2.0;  // clip_grad_norm: the p of the p-norm (infinity allowed).
     std::int64_t groups = 1; // group_norm: the number of channel groups.
+    float label_smoothing = 0.0f;
+    bool log_target = false; // KL divergence: the target is in log space.
+    bool right = false; // Bucketize/searchsorted: insert after equal boundaries.
     TuningConfig tuning{}; // Set by dispatch() from the active tuner; only tunable kernels read it.
 };
 

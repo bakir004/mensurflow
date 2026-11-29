@@ -12,12 +12,12 @@ namespace mensurflow::cpu {
 
 namespace {
 
-// Activation kernels share traversal and the in-place contract, with a cutoff per operation.
-template <ElementwiseOp Op, typename Function>
-void activation_f32(const float* x, float* out, std::int64_t n, Function apply) {
+// Unary kernels share traversal, with a separate scheduling cutoff for each operation.
+template <ElementwiseOp Op, typename Input, typename Output, typename Function>
+void unary_elementwise(const Input* x, Output* out, std::int64_t n, Function apply) {
     MENSURFLOW_PARALLEL_FOR(if (n > elementwise_parallel_cutoff(Op)))
     for (std::int64_t i = 0; i < n; ++i) {
-        out[i] = apply(x[i]);
+        out[i] = static_cast<Output>(apply(x[i]));
     }
 }
 
@@ -26,39 +26,72 @@ double stable_sigmoid(double value) {
     return value < 0.0 ? z / (1.0 + z) : 1.0 / (1.0 + z);
 }
 
-template <ElementwiseOp Op, typename Compare>
-void comparison_f32(const float* a, const float* b, std::uint8_t* out, std::int64_t n,
-                     Compare compare) {
+template <ElementwiseOp Op, typename Input, typename Output, typename Function>
+void binary_elementwise(const Input* a, const Input* b, Output* out, std::int64_t n,
+                        Function apply) {
     MENSURFLOW_PARALLEL_FOR(if (n > elementwise_parallel_cutoff(Op)))
     for (std::int64_t i = 0; i < n; ++i) {
-        out[i] = static_cast<std::uint8_t>(compare(a[i], b[i]));
+        out[i] = static_cast<Output>(apply(a[i], b[i]));
     }
+}
+
+float round_even(float value) {
+    const float magnitude = std::abs(value);
+    if (!(magnitude < 8388608.0f)) {
+        return value;
+    }
+    const float lower = std::floor(magnitude);
+    const float fraction = magnitude - lower;
+    const bool odd = static_cast<int>(lower) % 2 != 0;
+    return std::copysign(lower + (fraction > 0.5f || (fraction == 0.5f && odd)), value);
+}
+
+float python_remainder(float a, float b) {
+    const float rest = std::fmod(a, b);
+    return rest != 0.0f && ((rest < 0.0f) != (b < 0.0f)) ? rest + b : rest;
+}
+
+float floor_quotient(float a, float b) {
+    if (b == 0.0f) {
+        return a / b;
+    }
+    const float rest = std::fmod(a, b);
+    float quotient = (a - rest) / b;
+    if (rest != 0.0f && ((rest < 0.0f) != (b < 0.0f))) {
+        quotient -= 1.0f;
+    }
+    if (quotient == 0.0f) {
+        return std::copysign(0.0f, a / b);
+    }
+    // The remainder gives an integer quotient before floating-point rounding.
+    const float lower = std::floor(quotient);
+    return quotient - lower > 0.5f ? lower + 1.0f : lower;
 }
 
 } // namespace
 
 void eq_f32(const float* a, const float* b, std::uint8_t* out, std::int64_t n) {
-    comparison_f32<ElementwiseOp::eq>(a, b, out, n, [](float x, float y) { return x == y; });
+    binary_elementwise<ElementwiseOp::eq>(a, b, out, n, [](float x, float y) { return x == y; });
 }
 
 void ne_f32(const float* a, const float* b, std::uint8_t* out, std::int64_t n) {
-    comparison_f32<ElementwiseOp::ne>(a, b, out, n, [](float x, float y) { return x != y; });
+    binary_elementwise<ElementwiseOp::ne>(a, b, out, n, [](float x, float y) { return x != y; });
 }
 
 void lt_f32(const float* a, const float* b, std::uint8_t* out, std::int64_t n) {
-    comparison_f32<ElementwiseOp::lt>(a, b, out, n, [](float x, float y) { return x < y; });
+    binary_elementwise<ElementwiseOp::lt>(a, b, out, n, [](float x, float y) { return x < y; });
 }
 
 void le_f32(const float* a, const float* b, std::uint8_t* out, std::int64_t n) {
-    comparison_f32<ElementwiseOp::le>(a, b, out, n, [](float x, float y) { return x <= y; });
+    binary_elementwise<ElementwiseOp::le>(a, b, out, n, [](float x, float y) { return x <= y; });
 }
 
 void gt_f32(const float* a, const float* b, std::uint8_t* out, std::int64_t n) {
-    comparison_f32<ElementwiseOp::gt>(a, b, out, n, [](float x, float y) { return x > y; });
+    binary_elementwise<ElementwiseOp::gt>(a, b, out, n, [](float x, float y) { return x > y; });
 }
 
 void ge_f32(const float* a, const float* b, std::uint8_t* out, std::int64_t n) {
-    comparison_f32<ElementwiseOp::ge>(a, b, out, n, [](float x, float y) { return x >= y; });
+    binary_elementwise<ElementwiseOp::ge>(a, b, out, n, [](float x, float y) { return x >= y; });
 }
 
 void where_f32(const std::uint8_t* condition, const float* x, const float* y, float* out,
@@ -165,7 +198,7 @@ void relu_f32(const float* x, float* out, std::int64_t n) {
 }
 
 void leaky_relu_f32(const float* x, float* out, std::int64_t n, float negative_slope) {
-    activation_f32<ElementwiseOp::leaky_relu>(x, out, n, [negative_slope](float value) {
+    unary_elementwise<ElementwiseOp::leaky_relu>(x, out, n, [negative_slope](float value) {
         return value < 0.0f ? negative_slope * value : value;
     });
 }
@@ -174,7 +207,7 @@ void gelu_f32(const float* x, float* out, std::int64_t n, bool approximate) {
     // Compute the CDF in double to retain the negative tail before rounding to F32.
     // sigmoid(2*u) is algebraically (1+tanh(u))/2 without negative-tail cancellation.
     if (approximate) {
-        activation_f32<ElementwiseOp::gelu_tanh>(x, out, n, [](float value) {
+        unary_elementwise<ElementwiseOp::gelu_tanh>(x, out, n, [](float value) {
             if (std::isinf(value)) {
                 return value < 0.0f ? -0.0f : value;
             }
@@ -183,7 +216,7 @@ void gelu_f32(const float* x, float* out, std::int64_t n, bool approximate) {
             return static_cast<float>(v * stable_sigmoid(2.0 * u));
         });
     } else {
-        activation_f32<ElementwiseOp::gelu>(x, out, n, [](float value) {
+        unary_elementwise<ElementwiseOp::gelu>(x, out, n, [](float value) {
             if (std::isinf(value)) {
                 return value < 0.0f ? -0.0f : value;
             }
@@ -194,7 +227,7 @@ void gelu_f32(const float* x, float* out, std::int64_t n, bool approximate) {
 }
 
 void silu_f32(const float* x, float* out, std::int64_t n) {
-    activation_f32<ElementwiseOp::silu>(x, out, n, [](float value) {
+    unary_elementwise<ElementwiseOp::silu>(x, out, n, [](float value) {
         if (std::isinf(value) && value < 0.0f) {
             return -0.0f;
         }
@@ -204,13 +237,13 @@ void silu_f32(const float* x, float* out, std::int64_t n) {
 }
 
 void elu_f32(const float* x, float* out, std::int64_t n, float alpha) {
-    activation_f32<ElementwiseOp::elu>(x, out, n, [alpha](float value) {
+    unary_elementwise<ElementwiseOp::elu>(x, out, n, [alpha](float value) {
         return value < 0.0f ? alpha * std::expm1(value) : value;
     });
 }
 
 void softplus_f32(const float* x, float* out, std::int64_t n, float beta, float threshold) {
-    activation_f32<ElementwiseOp::softplus>(x, out, n, [beta, threshold](float value) {
+    unary_elementwise<ElementwiseOp::softplus>(x, out, n, [beta, threshold](float value) {
         const double scaled = static_cast<double>(beta) * value;
         if (scaled > threshold) {
             return value;
@@ -343,6 +376,223 @@ void clamp_f32(const float* x, float* out, std::int64_t n, float lower, float up
     for (std::int64_t i = 0; i < n; ++i) {
         out[i] = std::isnan(x[i]) ? x[i] : std::fmin(std::fmax(x[i], lower), upper);
     }
+}
+
+void erf_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::erf>(x, out, n, [](float v) { return std::erf(v); });
+}
+
+void floor_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::floor>(x, out, n, [](float v) { return std::floor(v); });
+}
+
+void ceil_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::ceil>(x, out, n, [](float v) { return std::ceil(v); });
+}
+
+void round_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::round>(x, out, n, [](float v) { return round_even(v); });
+}
+
+void trunc_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::trunc>(x, out, n, [](float v) { return std::trunc(v); });
+}
+
+void sign_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::sign>(x, out, n, [](float v) { return static_cast<float>((v > 0.0f) - (v < 0.0f)); });
+}
+
+void log1p_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::log1p>(x, out, n, [](float v) { return std::log1p(v); });
+}
+
+void expm1_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::expm1>(x, out, n, [](float v) { return std::expm1(v); });
+}
+
+void log2_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::log2>(x, out, n, [](float v) { return std::log2(v); });
+}
+
+void log10_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::log10>(x, out, n, [](float v) { return std::log10(v); });
+}
+
+void tan_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::tan>(x, out, n, [](float v) { return std::tan(v); });
+}
+
+void sinh_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::sinh>(x, out, n, [](float v) { return std::sinh(v); });
+}
+
+void cosh_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::cosh>(x, out, n, [](float v) { return std::cosh(v); });
+}
+
+void asin_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::asin>(x, out, n, [](float v) { return std::asin(v); });
+}
+
+void acos_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::acos>(x, out, n, [](float v) { return std::acos(v); });
+}
+
+void atan_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::atan>(x, out, n, [](float v) { return std::atan(v); });
+}
+
+void asinh_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::asinh>(x, out, n, [](float v) { return std::asinh(v); });
+}
+
+void acosh_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::acosh>(x, out, n, [](float v) { return std::acosh(v); });
+}
+
+void atanh_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::atanh>(x, out, n, [](float v) { return std::atanh(v); });
+}
+
+void hardswish_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::hardswish>(x, out, n, [](float v) { return v * (std::clamp(v + 3.0f, 0.0f, 6.0f) / 6.0f); });
+}
+
+void hardsigmoid_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::hardsigmoid>(x, out, n, [](float v) { return std::clamp(v + 3.0f, 0.0f, 6.0f) / 6.0f; });
+}
+
+void relu6_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::relu6>(x, out, n, [](float v) { return std::clamp(v, 0.0f, 6.0f); });
+}
+
+void squared_relu_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::squared_relu>(x, out, n, [](float v) { return v < 0.0f ? 0.0f : v * v; });
+}
+
+void atan2_f32(const float* a, const float* b, float* out, std::int64_t n) {
+    binary_elementwise<ElementwiseOp::atan2>(a, b, out, n,
+        [](float x, float y) { return std::atan2(x, y); });
+}
+
+void remainder_f32(const float* a, const float* b, float* out, std::int64_t n) {
+    binary_elementwise<ElementwiseOp::remainder>(a, b, out, n,
+        [](float x, float y) { return python_remainder(x, y); });
+}
+
+void fmod_f32(const float* a, const float* b, float* out, std::int64_t n) {
+    binary_elementwise<ElementwiseOp::fmod>(a, b, out, n,
+        [](float x, float y) { return std::fmod(x, y); });
+}
+
+void floor_div_f32(const float* a, const float* b, float* out, std::int64_t n) {
+    binary_elementwise<ElementwiseOp::floor_div>(a, b, out, n,
+        [](float x, float y) { return floor_quotient(x, y); });
+}
+
+void isnan_f32(const float* x, std::uint8_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::isnan>(x, out, n, [](float v) { return std::isnan(v); });
+}
+
+void isinf_f32(const float* x, std::uint8_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::isinf>(x, out, n, [](float v) { return std::isinf(v); });
+}
+
+void logical_and_bool(const std::uint8_t* a, const std::uint8_t* b,
+                       std::uint8_t* out, std::int64_t n) {
+    binary_elementwise<ElementwiseOp::logical_and>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return x != 0 && y != 0; });
+}
+
+void logical_or_bool(const std::uint8_t* a, const std::uint8_t* b,
+                       std::uint8_t* out, std::int64_t n) {
+    binary_elementwise<ElementwiseOp::logical_or>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return x != 0 || y != 0; });
+}
+
+void logical_xor_bool(const std::uint8_t* a, const std::uint8_t* b,
+                       std::uint8_t* out, std::int64_t n) {
+    binary_elementwise<ElementwiseOp::logical_xor>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return (x != 0) != (y != 0); });
+}
+
+void logical_not_bool(const std::uint8_t* x, std::uint8_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::logical_not>(x, out, n, [](std::uint8_t v) { return v == 0; });
+}
+
+void eq_i64(const std::int64_t* a, const std::int64_t* b, std::uint8_t* out, std::int64_t n) {
+    binary_elementwise<ElementwiseOp::eq>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return x == y; });
+}
+
+void hardtanh_f32(const float* x, float* out, std::int64_t n, float lower, float upper) {
+    unary_elementwise<ElementwiseOp::hardtanh>(x, out, n,
+        [lower, upper](float v) { return std::clamp(v, lower, upper); });
+}
+
+void prelu_f32(const float* x, const float* weight, float* out, std::int64_t n,
+               std::int64_t channels, std::int64_t inner) {
+    if (n == 0) {
+        return;
+    }
+    if (channels == 1) {
+        const float slope = weight[0];
+        unary_elementwise<ElementwiseOp::prelu>(x, out, n,
+            [slope](float v) { return v > 0.0f ? v : v * slope; });
+        return;
+    }
+    MENSURFLOW_PARALLEL_FOR(if (n > elementwise_parallel_cutoff(ElementwiseOp::prelu)))
+    for (std::int64_t i = 0; i < n; ++i) {
+        out[i] = x[i] > 0.0f ? x[i] : x[i] * weight[(i / inner) % channels];
+    }
+}
+
+void add_n_f32(const float* const* inputs, std::size_t count, float* out, std::int64_t n) {
+    MENSURFLOW_PARALLEL_FOR(if (n > elementwise_parallel_cutoff(ElementwiseOp::add_n)))
+    for (std::int64_t i = 0; i < n; ++i) {
+        float value = inputs[0][i];
+        for (std::size_t j = 1; j < count; ++j) {
+            value += inputs[j][i];
+        }
+        out[i] = value;
+    }
+}
+
+namespace {
+
+template <ElementwiseOp Op>
+void search_sorted(const float* values, const float* boundaries, std::int64_t* out,
+                   std::int64_t n, std::int64_t boundary_width, std::int64_t value_width,
+                   bool right) {
+    MENSURFLOW_PARALLEL_FOR(if (n > elementwise_parallel_cutoff(Op)))
+    for (std::int64_t i = 0; i < n; ++i) {
+        if (boundary_width == 0 || std::isnan(values[i])) {
+            out[i] = boundary_width;
+            continue;
+        }
+        const float* begin = boundaries;
+        if (value_width != 0) {
+            begin += (i / value_width) * boundary_width;
+        }
+        const float* end = begin + boundary_width;
+        const float* position = right ? std::upper_bound(begin, end, values[i])
+                                      : std::lower_bound(begin, end, values[i]);
+        out[i] = position - begin;
+    }
+}
+
+} // namespace
+
+void bucketize_f32(const float* values, const float* boundaries, std::int64_t* out,
+                   std::int64_t n, std::int64_t boundary_width, bool right) {
+    search_sorted<ElementwiseOp::bucketize>(values, boundaries, out, n, boundary_width, 0, right);
+}
+
+void searchsorted_f32(const float* values, const float* boundaries, std::int64_t* out,
+                      std::int64_t n, std::int64_t boundary_width, std::int64_t value_width,
+                      bool right) {
+    search_sorted<ElementwiseOp::searchsorted>(values, boundaries, out, n, boundary_width,
+                                               value_width, right);
 }
 
 } // namespace mensurflow::cpu

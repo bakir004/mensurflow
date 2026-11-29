@@ -4,7 +4,9 @@
 #include "core/autograd.hpp"
 #include "core/dispatcher.hpp"
 #include "mensurflow/ops/elementwise.hpp"
+#include "mensurflow/ops/reduction.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -96,12 +98,20 @@ void check_pair(const Tensor& x, const Tensor& target, const char* op) {
     }
 }
 
+void check_smoothing(float label_smoothing) {
+    if (!(label_smoothing >= 0.0f && label_smoothing <= 1.0f)) {
+        throw std::invalid_argument("cross_entropy: label_smoothing must be in [0, 1]");
+    }
+}
+
 Tensor run_pair(detail::OpId op, const Tensor& x, const Tensor& target, Reduction reduction,
-                Execution execution) {
+                Execution execution, float alpha = 1.0f, bool log_target = false) {
     check_pair(x, target, detail::op_name(op));
     Tensor out = Tensor::empty(loss_shape(reduction, x.shape()), DType::F32, x.device());
     detail::OpArgs args{{x.contiguous(), target.contiguous()}, {out}};
     args.reduction = static_cast<int>(reduction);
+    args.alpha = alpha;
+    args.log_target = log_target;
     detail::dispatch(op, args, execution);
     return out;
 }
@@ -123,21 +133,29 @@ Tensor run_pair_backward(detail::OpId op, const Tensor& x, const Tensor& target,
 
 Tensor cross_entropy(const Tensor& logits, const Tensor& labels, Reduction reduction,
                      Execution execution) {
+    return cross_entropy(logits, labels, reduction, 0.0f, execution);
+}
+
+Tensor cross_entropy(const Tensor& logits, const Tensor& labels, Reduction reduction,
+                     float label_smoothing, Execution execution) {
+    check_smoothing(label_smoothing);
     const std::vector<std::int64_t> values = check_classification(logits, labels, "cross_entropy");
     Tensor out =
         Tensor::empty(loss_shape(reduction, {logits.size(0)}), DType::F32, logits.device());
     detail::OpArgs args{{logits.contiguous(), labels.contiguous()}, {out}};
     args.reduction = static_cast<int>(reduction);
+    args.label_smoothing = label_smoothing;
     detail::dispatch(detail::OpId::CrossEntropy, args, execution);
     if (logits.requires_grad() && detail::autograd::enabled()) {
         // An independent copy, so changing the caller's labels after forward cannot change the
         // gradient.
         const Tensor saved = Tensor::from_vector(values, labels.shape(), labels.device());
         detail::AutogradAccess::record(
-            out, {logits}, [logits, saved, reduction, execution](const Tensor& gradient) {
+            out, {logits}, [logits, saved, reduction, label_smoothing, execution](const Tensor& gradient) {
                 detail::autograd::NoGradGuard guard;
                 detail::autograd::propagate(
-                    logits, cross_entropy_backward(logits, saved, gradient, reduction, execution));
+                    logits, cross_entropy_backward(logits, saved, gradient, reduction,
+                                                   label_smoothing, execution));
             });
     }
     return out;
@@ -145,12 +163,19 @@ Tensor cross_entropy(const Tensor& logits, const Tensor& labels, Reduction reduc
 
 Tensor cross_entropy_backward(const Tensor& logits, const Tensor& labels, const Tensor& gradient,
                               Reduction reduction, Execution execution) {
+    return cross_entropy_backward(logits, labels, gradient, reduction, 0.0f, execution);
+}
+
+Tensor cross_entropy_backward(const Tensor& logits, const Tensor& labels, const Tensor& gradient,
+                              Reduction reduction, float label_smoothing, Execution execution) {
+    check_smoothing(label_smoothing);
     check_classification(logits, labels, "cross_entropy_backward");
     require_upstream(gradient, reduction, {logits.size(0)}, "cross_entropy_backward");
     require_same_device(logits, gradient, "cross_entropy_backward");
     Tensor out = Tensor::empty(logits.shape(), DType::F32, logits.device());
     detail::OpArgs args{{logits.contiguous(), labels.contiguous(), gradient.contiguous()}, {out}};
     args.reduction = static_cast<int>(reduction);
+    args.label_smoothing = label_smoothing;
     detail::dispatch(detail::OpId::CrossEntropyBackward, args, execution);
     return out;
 }
@@ -210,6 +235,46 @@ Tensor binary_cross_entropy_with_logits_backward(const Tensor& x, const Tensor& 
                                                  Execution execution) {
     return run_pair_backward(detail::OpId::BceWithLogitsBackward, x, target, gradient, reduction,
                              execution);
+}
+
+Tensor nll_loss(const Tensor& log_probabilities, const Tensor& labels, Reduction reduction,
+                 Execution execution) {
+    check_classification(log_probabilities, labels, "nll_loss");
+    Tensor out = Tensor::empty(loss_shape(reduction, {log_probabilities.size(0)}), DType::F32,
+                               log_probabilities.device());
+    detail::OpArgs args{{log_probabilities.contiguous(), labels.contiguous()}, {out}};
+    args.reduction = static_cast<int>(reduction);
+    detail::dispatch(detail::OpId::NllLoss, args, execution);
+    return out;
+}
+
+Tensor huber_loss(const Tensor& x, const Tensor& target, Reduction reduction, float delta,
+                   Execution execution) {
+    if (!std::isfinite(delta) || delta <= 0.0f) {
+        throw std::invalid_argument("huber_loss: delta must be finite and positive");
+    }
+    return run_pair(detail::OpId::HuberLoss, x, target, reduction, execution, delta);
+}
+
+Tensor smooth_l1_loss(const Tensor& x, const Tensor& target, Reduction reduction, float beta,
+                       Execution execution) {
+    if (!std::isfinite(beta) || beta < 0.0f) {
+        throw std::invalid_argument("smooth_l1_loss: beta must be finite and nonnegative");
+    }
+    return run_pair(detail::OpId::SmoothL1Loss, x, target, reduction, execution, beta);
+}
+
+Tensor kl_div(const Tensor& input, const Tensor& target, Reduction reduction, bool log_target,
+               Execution execution) {
+    return run_pair(detail::OpId::KlDiv, input, target, reduction, execution, 1.0f, log_target);
+}
+
+Tensor accuracy(const Tensor& logits, const Tensor& labels, Execution execution) {
+    check_classification(logits, labels, "accuracy");
+    const Tensor matches = eq(argmax(logits, -1, execution), labels, execution);
+    Tensor out = Tensor::empty({}, DType::F32, logits.device());
+    detail::dispatch(detail::OpId::Accuracy, {{matches}, {out}}, execution);
+    return out;
 }
 
 } // namespace mensurflow

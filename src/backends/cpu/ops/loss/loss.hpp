@@ -18,12 +18,13 @@ namespace mensurflow::cpu {
 
 // Per row of [rows, classes] logits: logsumexp(row) - row[label]. Fused: no softmax is stored.
 void cross_entropy_f32(const float* logits, const std::int64_t* labels, float* out,
-                       std::int64_t rows, std::int64_t classes, int reduction);
+                       std::int64_t rows, std::int64_t classes, int reduction,
+                       float label_smoothing = 0.0f);
 
 // d loss / d logits = (softmax(row) - one_hot(label)) * upstream, row by row.
 void cross_entropy_backward_f32(const float* logits, const std::int64_t* labels,
                                 const float* gradient, float* out, std::int64_t rows,
-                                std::int64_t classes, int reduction);
+                                std::int64_t classes, int reduction, float label_smoothing = 0.0f);
 
 // (x - target)^2 per element.
 void mse_loss_f32(const float* x, const float* target, float* out, std::int64_t n, int reduction);
@@ -40,5 +41,15 @@ void bce_with_logits_f32(const float* x, const float* target, float* out, std::i
 // d loss / d x = (sigmoid(x) - target) * upstream.
 void bce_with_logits_backward_f32(const float* x, const float* target, const float* gradient,
                                   float* out, std::int64_t n, int reduction);
+
+void nll_loss_f32(const float* log_probabilities, const std::int64_t* labels, float* out,
+                  std::int64_t rows, std::int64_t classes, int reduction);
+void huber_loss_f32(const float* x, const float* target, float* out, std::int64_t n,
+                    int reduction, float delta);
+void smooth_l1_loss_f32(const float* x, const float* target, float* out, std::int64_t n,
+                        int reduction, float beta);
+void kl_div_f32(const float* x, const float* target, float* out, std::int64_t n, int reduction,
+                bool log_target);
+float accuracy_bool(const std::uint8_t* matches, std::int64_t n);
 
 } // namespace mensurflow::cpu
