@@ -8,6 +8,7 @@
 // configure time (-DMKL_ROOT=..., -DAOCL_BLIS_ROOT=..., see docs/BENCHMARKING.md).
 //   MKL        MENSURFLOW_MKL_DLL        mkl_rt.3.dll / libmkl_rt.so (LP64 interface, Intel OpenMP)
 //   AOCL-BLIS  MENSURFLOW_AOCL_BLIS_DLL  AOCL-LibBlis-Win-MT-dll.dll / libblis-mt.so
+//   Accelerate (macOS only)              /System/Library/Frameworks/Accelerate.framework/Accelerate
 //
 // MKL and AOCL-BLIS each bring their own copy of the LLVM/Intel OpenMP runtime (libiomp5md and
 // libomp). Two copies in one process abort unless KMP_DUPLICATE_LIB_OK is set; it is set here. The
@@ -143,7 +144,8 @@ inline std::string path_for(const char* variable, const char* configured) {
 inline bool load_mkl(Library& out) {
     detail::set_env("KMP_DUPLICATE_LIB_OK", "TRUE");
     detail::release_calling_thread();
-    void* library = detail::open(detail::path_for("MENSURFLOW_MKL_DLL", MENSURFLOW_MKL_DLL_DEFAULT));
+    void* library =
+        detail::open(detail::path_for("MENSURFLOW_MKL_DLL", MENSURFLOW_MKL_DLL_DEFAULT));
     if (!library) {
         return false;
     }
@@ -198,15 +200,15 @@ inline bool load_mkl(Library& out) {
 inline bool load_aocl_blis(Library& out) {
     detail::set_env("KMP_DUPLICATE_LIB_OK", "TRUE");
     detail::release_calling_thread();
-    void* library =
-        detail::open(detail::path_for("MENSURFLOW_AOCL_BLIS_DLL", MENSURFLOW_AOCL_BLIS_DLL_DEFAULT));
+    void* library = detail::open(
+        detail::path_for("MENSURFLOW_AOCL_BLIS_DLL", MENSURFLOW_AOCL_BLIS_DLL_DEFAULT));
     if (!library) {
         return false;
     }
-    using Sgemm = void (*)(const char*, const char*, const std::int64_t*, const std::int64_t*,
-                           const std::int64_t*, const float*, const float*, const std::int64_t*,
-                           const float*, const std::int64_t*, const float*, float*,
-                           const std::int64_t*);
+    using Sgemm =
+        void (*)(const char*, const char*, const std::int64_t*, const std::int64_t*,
+                 const std::int64_t*, const float*, const float*, const std::int64_t*, const float*,
+                 const std::int64_t*, const float*, float*, const std::int64_t*);
     const auto sgemm = detail::symbol<Sgemm>(library, "sgemm_");
     const auto set_threads =
         detail::symbol<void (*)(std::int64_t)>(library, "bli_thread_set_num_threads");
@@ -231,6 +233,47 @@ inline bool load_aocl_blis(Library& out) {
         out.detail += std::string(", configuration ") + arch_string(arch_id());
     }
     return true;
+}
+
+// Apple Accelerate (macOS), through cblas_sgemm. On Apple silicon its sgemm runs on the AMX
+// matrix units, not on the NEON cores, so it is a reference for what the chip can do rather than
+// for what a NEON kernel can do. Accelerate picks its own thread count; the only control is
+// BLASSetThreading (macOS 15+): a request for one thread selects single-threaded mode, any other
+// count lets Accelerate decide.
+inline bool load_accelerate(Library& out) {
+#if defined(__APPLE__)
+    void* library = detail::open("/System/Library/Frameworks/Accelerate.framework/Accelerate");
+    if (!library) {
+        return false;
+    }
+    using Sgemm = void (*)(int, int, int, int, int, int, float, const float*, int, const float*,
+                           int, float, float*, int);
+    const auto sgemm = detail::symbol<Sgemm>(library, "cblas_sgemm");
+    // enum BLAS_THREADING: 0 = multi-threaded (Accelerate decides), 1 = single-threaded.
+    const auto set_threading = detail::symbol<int (*)(int)>(library, "BLASSetThreading");
+    if (!sgemm) {
+        return false;
+    }
+    out.name = "acc";
+    out.set_threads = [set_threading](int threads) {
+        if (set_threading) {
+            set_threading(threads == 1 ? 1 : 0);
+        }
+    };
+    out.sgemm = [sgemm](bool ta, bool tb, int m, int n, int k, const float* a, int lda,
+                        const float* b, int ldb, float* c, int ldc) {
+        sgemm(101, ta ? 112 : 111, tb ? 112 : 111, m, n, k, 1.0f, a, lda, b, ldb, 0.0f, c, ldc);
+    };
+    detail::start_threads(out.sgemm);
+    out.detail =
+        std::string("Accelerate: cblas_sgemm (AMX)") +
+        (set_threading ? ", BLASSetThreading: 1 thread = single-threaded, more = Accelerate decides"
+                       : ", no BLASSetThreading (thread count not controlled)");
+    return true;
+#else
+    (void)out;
+    return false;
+#endif
 }
 
 } // namespace reference_blas
