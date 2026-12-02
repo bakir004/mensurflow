@@ -16,8 +16,11 @@
 #include "backends/cpu/threads.hpp"
 #include "mensurflow/mensurflow.hpp"
 
+#include "reference/loss_extended.hpp"
+
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace cpu = mensurflow::cpu;
@@ -34,11 +37,14 @@ std::string shape(std::int64_t rows, std::int64_t cols) {
 template <class Run>
 void sweep(bench::Table& table, const bench::Config& config, const std::string& label,
            const std::vector<int>& thread_counts, double work, const float* out,
-           std::size_t out_floats, Run&& run) {
+           std::size_t out_floats, Run&& run, bool settle = false) {
     cpu::set_max_threads(1);
     run();
     const std::vector<float> expected(out, out + out_floats);
     auto observe = [&] { return bench::checksum(out, out_floats); };
+    if (settle) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
     const bench::Sample sequential = bench::measure(config, run, observe);
     table.row(label, "sequential", "1", sequential, work, &sequential);
     for (const int threads : thread_counts) {
@@ -49,6 +55,9 @@ void sweep(bench::Table& table, const bench::Config& config, const std::string& 
         run();
         bench::check_bits(expected.data(), out, out_floats,
                           label + " threads=" + std::to_string(threads));
+        if (settle) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
         const bench::Sample parallel = bench::measure(config, run, observe);
         table.row(label, "parallel", std::to_string(threads), parallel, work, &sequential);
     }
@@ -70,9 +79,83 @@ std::vector<std::int64_t> make_labels(std::int64_t rows, std::int64_t classes) {
     return labels;
 }
 
+int run_extended() {
+    namespace ref = reference::loss_extended;
+    const bench::Config config;
+    const auto threads = bench::thread_counts(cpu::max_threads());
+    bench::print_header("CPU losses and accuracy, F32", config,
+                        {"mean reduction; delta=1, beta=0.5, label smoothing=0.2",
+                         "preallocated kernel outputs; accuracy uses the public API"});
+    bench::Table table("GB/s", 1e9, "vs seq", "");
+    constexpr std::int64_t classes = 32;
+    for (const std::int64_t n : {1024, 32768, 1048576}) {
+        const std::int64_t rows = n / classes;
+        bench::Arrays arrays(static_cast<std::size_t>(n), 2);
+        float* x = arrays[0];
+        float* target = arrays[1];
+        bench::fill_a(x, static_cast<std::size_t>(n));
+        double huber_expected = 0.0, smooth_expected = 0.0, kl_expected = 0.0;
+        for (std::int64_t i = 0; i < n; ++i) {
+            target[i] = static_cast<float>(i % 17) / 16.0f;
+            huber_expected += ref::huber(x[i], target[i], 1.0);
+            smooth_expected += ref::smooth_l1(x[i], target[i], 0.5);
+            kl_expected += ref::kl_div(x[i], target[i], false);
+        }
+
+        float out = 0.0f;
+        const auto measure = [&](const char* name, const std::string& size, double bytes,
+                                 double expected, auto run) {
+            run();
+            bench::check_value(expected, out, 3e-6, name, 1.0);
+            table.section(name);
+            sweep(table, config, size, threads, bytes, &out, 1, run, true);
+        };
+        constexpr int mean = static_cast<int>(mf::Reduction::Mean);
+        const double pair_bytes = n * 8.0 + 4.0;
+        measure("huber_loss", std::to_string(n), pair_bytes, huber_expected / n, [&] {
+            cpu::huber_loss_f32(x, target, &out, n, mean, 1.0f);
+        });
+        measure("smooth_l1_loss", std::to_string(n), pair_bytes, smooth_expected / n, [&] {
+            cpu::smooth_l1_loss_f32(x, target, &out, n, mean, 0.5f);
+        });
+        measure("kl_div", std::to_string(n), pair_bytes, kl_expected / n, [&] {
+            cpu::kl_div_f32(x, target, &out, n, mean, false);
+        });
+
+        const auto labels = make_labels(rows, classes);
+        const auto label_tensor = mf::Tensor::from_vector(labels, {rows});
+        const auto logits = mf::Tensor::from_host(x, {rows, classes}, mf::DType::F32);
+        const auto log_probs = mf::log_softmax(logits, -1).to_vector<float>();
+        double nll_expected = 0.0, entropy_expected = 0.0;
+        std::int64_t correct = 0;
+        for (std::int64_t r = 0; r < rows; ++r) {
+            const float* first = x + r * classes;
+            nll_expected -= log_probs[static_cast<std::size_t>(r * classes + labels[r])];
+            entropy_expected += ref::cross_entropy(std::vector<float>(first, first + classes),
+                                                   labels[r], 0.2);
+            correct += std::max_element(first, first + classes) - first == labels[r];
+        }
+        const auto size = shape(rows, classes);
+        const double class_bytes = n * 4.0 + rows * 8.0 + 4.0;
+        measure("nll_loss", size, rows * 12.0 + 4.0, nll_expected / rows, [&] {
+            cpu::nll_loss_f32(log_probs.data(), labels.data(), &out, rows, classes, mean);
+        });
+        measure("cross_entropy_smoothing", size, class_bytes, entropy_expected / rows, [&] {
+            cpu::cross_entropy_f32(x, labels.data(), &out, rows, classes, mean, 0.2f);
+        });
+        measure("accuracy", size, class_bytes, static_cast<double>(correct) / rows, [&] {
+            out = mf::accuracy(logits, label_tensor).item<float>();
+        });
+    }
+    return 0;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--extended") {
+        return run_extended();
+    }
     const bench::Config config;
     const int maximum_threads = cpu::max_threads();
     const std::vector<int> thread_counts = bench::thread_counts(maximum_threads);

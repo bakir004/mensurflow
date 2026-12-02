@@ -8,6 +8,7 @@
 // (in place), but must not partially overlap one.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace mensurflow::cpu {
@@ -119,5 +120,53 @@ void reciprocal_f32(const float* x, float* out, std::int64_t n);
 
 // out[i] = x[i] limited to [lower, upper]; NaNs pass through.
 void clamp_f32(const float* x, float* out, std::int64_t n, float lower, float upper);
+
+void erf_f32(const float* x, float* out, std::int64_t n);
+void floor_f32(const float* x, float* out, std::int64_t n);
+void ceil_f32(const float* x, float* out, std::int64_t n);
+void round_f32(const float* x, float* out, std::int64_t n);
+void trunc_f32(const float* x, float* out, std::int64_t n);
+void sign_f32(const float* x, float* out, std::int64_t n);
+void log1p_f32(const float* x, float* out, std::int64_t n);
+void expm1_f32(const float* x, float* out, std::int64_t n);
+void log2_f32(const float* x, float* out, std::int64_t n);
+void log10_f32(const float* x, float* out, std::int64_t n);
+void tan_f32(const float* x, float* out, std::int64_t n);
+void sinh_f32(const float* x, float* out, std::int64_t n);
+void cosh_f32(const float* x, float* out, std::int64_t n);
+void asin_f32(const float* x, float* out, std::int64_t n);
+void acos_f32(const float* x, float* out, std::int64_t n);
+void atan_f32(const float* x, float* out, std::int64_t n);
+void asinh_f32(const float* x, float* out, std::int64_t n);
+void acosh_f32(const float* x, float* out, std::int64_t n);
+void atanh_f32(const float* x, float* out, std::int64_t n);
+void hardswish_f32(const float* x, float* out, std::int64_t n);
+void hardsigmoid_f32(const float* x, float* out, std::int64_t n);
+void relu6_f32(const float* x, float* out, std::int64_t n);
+void squared_relu_f32(const float* x, float* out, std::int64_t n);
+void atan2_f32(const float* a, const float* b, float* out, std::int64_t n);
+void remainder_f32(const float* a, const float* b, float* out, std::int64_t n);
+void fmod_f32(const float* a, const float* b, float* out, std::int64_t n);
+void floor_div_f32(const float* a, const float* b, float* out, std::int64_t n);
+void isnan_f32(const float* x, std::uint8_t* out, std::int64_t n);
+void isinf_f32(const float* x, std::uint8_t* out, std::int64_t n);
+void logical_and_bool(const std::uint8_t* a, const std::uint8_t* b,
+                       std::uint8_t* out, std::int64_t n);
+void logical_or_bool(const std::uint8_t* a, const std::uint8_t* b,
+                       std::uint8_t* out, std::int64_t n);
+void logical_xor_bool(const std::uint8_t* a, const std::uint8_t* b,
+                       std::uint8_t* out, std::int64_t n);
+void logical_not_bool(const std::uint8_t* x,
+                       std::uint8_t* out, std::int64_t n);
+void eq_i64(const std::int64_t* a, const std::int64_t* b, std::uint8_t* out, std::int64_t n);
+void hardtanh_f32(const float* x, float* out, std::int64_t n, float lower, float upper);
+void prelu_f32(const float* x, const float* weight, float* out, std::int64_t n,
+               std::int64_t channels, std::int64_t inner);
+void add_n_f32(const float* const* inputs, std::size_t count, float* out, std::int64_t n);
+void bucketize_f32(const float* values, const float* boundaries, std::int64_t* out,
+                   std::int64_t n, std::int64_t boundary_width, bool right);
+void searchsorted_f32(const float* values, const float* boundaries, std::int64_t* out,
+                      std::int64_t n, std::int64_t boundary_width, std::int64_t value_width,
+                      bool right);
 
 } // namespace mensurflow::cpu

@@ -326,9 +326,11 @@ void test_errors() {
         for (auto dtype : {DType::I32, DType::I64, DType::F16, DType::BF16, DType::U8, DType::Bool}) {
             const Tensor unsupported = Tensor::empty(shape, dtype);
             for (const auto& op : comparisons) {
-                test::require_throws<detail::NotImplemented>(
-                    [&] { op.apply(unsupported, unsupported, Execution::CPU); },
-                    std::string(op.name) + " unsupported dtype, including empty");
+                if (op.id != detail::OpId::Eq || dtype != DType::I64) {
+                    test::require_throws<detail::NotImplemented>(
+                        [&] { op.apply(unsupported, unsupported, Execution::CPU); },
+                        std::string(op.name) + " unsupported dtype, including empty");
+                }
                 test::require_throws<std::invalid_argument>(
                     [&] { op.apply(valid, unsupported, Execution::CPU); },
                     std::string(op.name) + " dtype mismatch, including empty");

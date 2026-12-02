@@ -62,11 +62,19 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`scal`, `asum`, `nrm2`, `copy`, `gemv`|OpenMP, float32|—|—|
 |`ger`|OpenMP, rows split across threads|—|—|
 |`pow`, `minimum`, `maximum`|OpenMP, with broadcasting|—|—|
+|`erf`, `floor`, `ceil`, `round`, `trunc`, `sign`|OpenMP, F32 forward with ties to even for rounding|—|—|
+|`log1p`, `expm1`, `log2`, `log10`, `tan`, `sinh`, `cosh`, `asin`, `acos`, `atan`, `atan2`, `asinh`, `acosh`, `atanh`|OpenMP, F32 forward with broadcasting for atan2|—|—|
+|`remainder`, `fmod`, `floor_div`|OpenMP, F32 forward with broadcasting and the sign rules below|—|—|
+|`isnan`, `isinf`|OpenMP, F32 input and Bool output|—|—|
+|`logical_and`, `logical_or`, `logical_xor`, `logical_not`|OpenMP, Bool inputs and output with binary broadcasting|—|—|
+|`add_n`|OpenMP, F32 forward in one pass over identically shaped inputs, summed in argument order|—|—|
+|`bucketize`, `searchsorted`|OpenMP, F32 to I64 binary search with left or right insertion and batched boundaries for searchsorted|—|—|
 |`log`, `rsqrt`, `tanh`, `sin`, `cos`, `reciprocal`, `clamp`|OpenMP, float32|—|—|
 |`leaky_relu`, `elu`, `softplus`|OpenMP, float32, forward only|—|—|
 |`gelu`, `silu`|OpenMP, float32; CPU autograd through `gelu_backward` / `silu_backward` (the `relu`, `sigmoid` and `tanh` nodes also run their backward kernels now instead of a host loop)|—|—|
+|`hardswish`, `hardsigmoid`, `relu6`, `hardtanh`, `prelu`, `squared_relu`|OpenMP, F32 forward with a shared or per-channel slope for PReLU|—|—|
 |`relu`, `sigmoid`, `tanh`, `gelu`, `silu` backward|OpenMP, float32|—|—|
-|`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `where`|OpenMP, with broadcasting; Bool masks|—|—|
+|`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `where`|OpenMP, with broadcasting; Bool masks; `eq` also supports I64 inputs|—|—|
 |`min`, `prod`|OpenMP, float32; full and arbitrary-axis reductions|—|—|
 |`concat`, `pad`|OpenMP, memcpy pieces and vectorized fills; `pad` in constant mode, CPU autograd|—|—|
 |`gather`, `index_select`|CPU, integer indices; CPU autograd through `gather_backward` / `index_select_backward`|—|—|
@@ -103,7 +111,9 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`einsum`|parsed equation lowered to `sum`, `permute` and `gemm_strided_batched` (pairwise, left to right; transposed operands read in place); implicit output; CPU autograd through einsums of the gradient|—|—|
 |`pairwise_squared_distances`|one GEMM writing -2 x y^T, then one pass adding the squared norms and clamping at 0 (`pairwise_distance_finish_*`); 2-D or batched; CPU autograd|—|—|
 |`softmax`, `log_softmax`|OpenMP over lines (one line per thread, so the same bits at every thread count), any axis; stable (max subtracted, double sums); fully masked lines give 0 / -inf; forward/backward and CPU autograd|—|—|
-|`cross_entropy`|OpenMP, fused log-softmax + NLL per row with I64 labels, no softmax stored; none/sum/mean; forward/backward and CPU autograd|—|—|
+|`cross_entropy`|OpenMP, fused log-softmax + NLL per row with I64 labels, optional uniform label smoothing; none/sum/mean; forward/backward and CPU autograd|—|—|
+|`nll_loss`, `huber_loss`, `smooth_l1_loss`, `kl_div`|CPU sequential/parallel forward, F32 with I64 labels for NLL and deterministic none/sum/mean reductions|—|—|
+|`accuracy`|CPU sequential/parallel forward using argmax on F32 logits, I64 equality and mean over the Bool mask|—|—|
 |`mse_loss`, `binary_cross_entropy_with_logits`|OpenMP, none/sum/mean; BCE uses max(x,0) - xt + log1p(exp(-\|x\|)) and a cancellation-free gradient; forward/backward and CPU autograd for input and target|—|—|
 |`attention`|naive: `gemm_strided_batched`, `where` with -inf, `softmax`, `gemm_strided_batched`; Bool mask and causal flag; fully masked queries give zeros; forward only|—|—|
 |`sgd`, `adam`, `adamw`|OpenMP, F32, AVX2 kernels chosen at run time (bit-identical to the portable loop), one fused pass over parameter and state, in place (SGD with momentum and weight decay; Adam with bias correction and L2 decay; AdamW with decoupled decay); PyTorch's formulation; same bits at every thread count; no autograd (the step after backward)|—|—|
@@ -118,6 +128,17 @@ older `axpy`/`matmul` code on the `prs::` API (CUDA, Metal, OpenCL) was removed 
 exists only in git history.
 
 ## CPU elementwise behavior
+
+For F32 division, `remainder(a, b)` follows the sign of the divisor for nonzero results, and
+`fmod(a, b)` follows the sign of the dividend. For example, `remainder(-5, 2)` is 1 and
+`fmod(-5, 2)` is -1. Exact zeros in both keep the dividend's sign. `floor_div(-5, 2)` is -3.
+A zero divisor gives NaN for the remainder operations and ordinary IEEE division for
+`floor_div`. `round` rounds halfway cases to even and preserves signed zeros.
+
+`bucketize(values, boundaries)` uses a shared ascending 1-D boundary tensor.
+`searchsorted(boundaries, values)` also accepts batches with the same leading dimensions.
+Both return I64 insertion indices with the shape of `values`. `right=false` inserts before
+duplicates, `right=true` after them, and a NaN value inserts at the end.
 
 The additional F32 activations, comparisons, `where` and dtype casts provide forward execution
 only. Public calls pack strided/expanded inputs and return fresh contiguous outputs.
@@ -501,6 +522,11 @@ before the kernel runs (0 <= label < C). The binary cross-entropy gradient is co
 (1 - t) - e/(1+e) or e/(1+e) - t with e = exp(-|x|), which keeps sigmoid(x) - t exact where it is
 tiny (PyTorch rounds sigmoid(30) - 1 to 0; this gives -9.36e-14).
 
+Label smoothing mixes the one-hot target with the uniform distribution across all classes.
+Use `cross_entropy(logits, labels, Reduction::Mean, 0.1f)` to apply 10% smoothing in forward and
+backward. `accuracy` gives the fraction of correct predictions using argmax's first-index tie
+rule. It returns NaN for an empty batch.
+
 `attention` is the naive algorithm built from `gemm_strided_batched`, `where` and `softmax`: it
 materializes the [..., Lq, Lk] scores. Masks are Bool tensors that broadcast to the scores (true
 keeps a position); `causal` is top-left aligned like PyTorch's `is_causal`. It is not differentiable
@@ -593,23 +619,23 @@ Implement these after P0 works end to end.
 * \[x] `tanh` — activation used by older networks and recurrent models.
 * \[x] `pow` and `reciprocal`.
 * \[x] `sin` and `cos` — rotary and sinusoidal position encodings.
-* \[ ] `erf` — exact GELU.
-* \[ ] `floor`, `ceil`, `round`, `trunc`, and `sign`.
-* \[ ] `log1p` and `expm1` — accurate near zero.
-* \[ ] `log2` and `log10`.
-* \[ ] `remainder`, `fmod`, and `floor\_div` — document the sign convention for
+* \[x] `erf` — exact GELU.
+* \[x] `floor`, `ceil`, `round`, `trunc`, and `sign`.
+* \[x] `log1p` and `expm1` — accurate near zero.
+* \[x] `log2` and `log10`.
+* \[x] `remainder`, `fmod`, and `floor\_div` — document the sign convention for
 negative inputs.
-* \[ ] `tan`, `sinh`, `cosh`, and inverse trig (`asin`, `acos`, `atan`, `atan2`,
+* \[x] `tan`, `sinh`, `cosh`, and inverse trig (`asin`, `acos`, `atan`, `atan2`,
 `asinh`, `acosh`, `atanh`) — rare in models, but in PyTorch's core set.
-* \[ ] `isnan` and `isinf`.
-* \[ ] `logical\_and`, `logical\_or`, `logical\_xor`, and `logical\_not` on boolean
+* \[x] `isnan` and `isinf`.
+* \[x] `logical\_and`, `logical\_or`, `logical\_xor`, and `logical\_not` on boolean
 masks.
 * \[ ] `bitwise\_and`, `bitwise\_or`, `bitwise\_xor`, `bitwise\_not`, and shifts —
 integer masks and unpacking int4 weights.
 * \[x] `cast` — CPU dtype conversion among F32, I32, F16 and BF16; see [CPU elementwise behavior](#cpu-elementwise-behavior).
 * \[ ] `bitcast` — reinterpret bits without converting values.
-* \[ ] `add\_n` — sum of many same-shaped tensors in one pass.
-* \[ ] `bucketize` / `searchsorted` — map values to bins given sorted boundaries.
+* \[x] `add\_n` — sum of many same-shaped tensors in one pass.
+* \[x] `bucketize` / `searchsorted` — map values to bins given sorted boundaries.
 * \[x] General broadcasting for elementwise operations — NumPy rules for binary arithmetic,
 `pow`, `minimum`, `maximum`, comparisons and `where`.
 
@@ -682,10 +708,10 @@ of a tensor, e.g. KV-cache updates (also `diagonal\_scatter`).
 * \[x] `log\_softmax`, using stable log-sum-exp: computed as (x - max) - log(sum exp(x - max)).
 * \[x] Multiclass cross-entropy **with logits**, with integer class labels: `cross_entropy`, fused
 log-softmax and NLL per row.
-* \[ ] Negative log-likelihood loss on log-probabilities.
-* \[ ] Huber / smooth-L1 loss and KL divergence.
-* \[ ] Label smoothing for cross-entropy.
-* \[ ] Accuracy, composed from `argmax`, comparisons, and reductions.
+* \[x] Negative log-likelihood loss on log-probabilities.
+* \[x] Huber / smooth-L1 loss and KL divergence.
+* \[x] Label smoothing for cross-entropy.
+* \[x] Accuracy, composed from `argmax`, comparisons, and reductions.
 
 Loss APIs should expose `none`, `sum`, and `mean` reduction modes. The initial
 version can choose one mode if it is explicit and tested. Done: every loss takes
@@ -815,9 +841,9 @@ evaluation), with CPU autograd.
 * \[x] `leaky\_relu`, `elu`, and `softplus` — CPU F32 forward; see
   [CPU elementwise behavior](#cpu-elementwise-behavior) for parameters and numeric conventions.
 
-* \[ ] `hardswish`, `hardsigmoid`, and `relu6` / `hardtanh` — mobile CNNs.
-* \[ ] `prelu` — leaky ReLU with a learned slope.
-* \[ ] Squared ReLU, `relu(x)^2` — used in some recent LLMs.
+* \[x] `hardswish`, `hardsigmoid`, and `relu6` / `hardtanh` — mobile CNNs.
+* \[x] `prelu` — leaky ReLU with a learned slope.
+* \[x] Squared ReLU, `relu(x)^2` — used in some recent LLMs.
 * \[ ] `selu`, `celu`, `mish`, `softsign`, `shrink`, and `thresholded\_relu`.
 
 `gelu` and `silu` record autograd through `gelu_backward` / `silu_backward`; `leaky_relu`, `elu` and `softplus` are forward only.

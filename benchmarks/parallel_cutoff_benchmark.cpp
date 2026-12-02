@@ -1,4 +1,4 @@
-    // Measure forced serial/parallel branches of existing kernels at matched thread counts.
+// Measure forced serial/parallel branches of existing kernels at matched thread counts.
 #include "bench.hpp"
 
 #include "backends/cpu/ops/elementwise/cast.hpp"
@@ -30,6 +30,7 @@ class Buffer {
         switch (type) {
         case DType::F32: allocate<float>(n, page_offset); break;
         case DType::I32: allocate<std::int32_t>(n, page_offset); break;
+        case DType::I64: allocate<std::int64_t>(n, page_offset); break;
         case DType::F16:
         case DType::BF16: allocate<std::uint16_t>(n, page_offset); break;
         case DType::Bool: allocate<std::uint8_t>(n, page_offset); break;
@@ -39,7 +40,7 @@ class Buffer {
     template <typename T> T* data() { return static_cast<T*>(data_); }
     void* data() { return data_; }
     static std::size_t max_elements() {
-        return std::min({capacity<float>(), capacity<std::int32_t>(),
+        return std::min({capacity<float>(), capacity<std::int32_t>(), capacity<std::int64_t>(),
                          capacity<std::uint16_t>(), capacity<std::uint8_t>()});
     }
   private:
@@ -56,14 +57,17 @@ class Buffer {
         const auto padding = (page_offset + 4096 - (base & 4095)) & 4095;
         data_ = values.data() + padding / sizeof(T);
     }
-    std::variant<std::vector<float>, std::vector<std::int32_t>,
+    std::variant<std::vector<float>, std::vector<std::int32_t>, std::vector<std::int64_t>,
                  std::vector<std::uint16_t>, std::vector<std::uint8_t>> storage_;
     void* data_ = nullptr;
 };
 
 using FloatKernel = void (*)(const float*, const float*, float*, std::int64_t);
 using ComparisonKernel = void (*)(const float*, const float*, std::uint8_t*, std::int64_t);
-enum class Kind { Float, Comparison, Where, Bias, Cast };
+using MaskKernel = void (*)(const std::uint8_t*, const std::uint8_t*, std::uint8_t*, std::int64_t);
+using SearchKernel = void (*)(const float*, const float*, std::int64_t*, std::int64_t, std::int64_t);
+enum class Kind { Float, Comparison, Where, Bias, Cast, Mask, Search };
+constexpr std::int64_t boundary_count = 64;
 struct Case {
     std::string name;
     ParallelOp op;
@@ -73,6 +77,8 @@ struct Case {
     DType source = DType::F32;
     DType destination = DType::F32;
     std::int64_t features = 0;
+    MaskKernel mask = nullptr;
+    SearchKernel search = nullptr;
 };
 
 template <void (*Unary)(const float*, float*, std::int64_t)>
@@ -99,6 +105,33 @@ void axpy(const float* x, const float* y, float* out, std::int64_t n) {
     cpu::axpy_f32(1.25f, x, y, out, n);
 }
 
+template <void (*Predicate)(const float*, std::uint8_t*, std::int64_t)>
+void predicate(const float* x, const float*, std::uint8_t* out, std::int64_t n) {
+    Predicate(x, out, n);
+}
+void logical_not(const std::uint8_t* x, const std::uint8_t*, std::uint8_t* out, std::int64_t n) {
+    cpu::logical_not_bool(x, out, n);
+}
+void hardtanh(const float* x, const float*, float* out, std::int64_t n) {
+    cpu::hardtanh_f32(x, out, n, -1.0f, 1.0f);
+}
+void prelu(const float* x, const float*, float* out, std::int64_t n) {
+    const float slope = 0.25f;
+    cpu::prelu_f32(x, &slope, out, n, 1, 1);
+}
+void add_n(const float* x, const float* y, float* out, std::int64_t n) {
+    const float* inputs[] = {x, y};
+    cpu::add_n_f32(inputs, 2, out, n);
+}
+void bucketize(const float* x, const float* y, std::int64_t* out, std::int64_t n,
+               std::int64_t width) {
+    cpu::bucketize_f32(x, y, out, n, width, false);
+}
+void searchsorted(const float* x, const float* y, std::int64_t* out, std::int64_t n,
+                  std::int64_t width) {
+    cpu::searchsorted_f32(x, y, out, n, width, 0, false);
+}
+
 std::vector<Case> cases() {
     std::vector<Case> result;
     const auto add = [&](const char* name, ParallelOp op, FloatKernel kernel) {
@@ -111,6 +144,12 @@ std::vector<Case> cases() {
     UNARY(neg); UNARY(abs); UNARY(square); UNARY(relu); UNARY(sqrt); UNARY(exp);
     UNARY(sigmoid); UNARY(log); UNARY(rsqrt); UNARY(tanh); UNARY(sin); UNARY(cos);
     UNARY(reciprocal); UNARY(silu);
+    UNARY(erf); UNARY(floor); UNARY(ceil); UNARY(round); UNARY(trunc); UNARY(sign);
+    UNARY(log1p); UNARY(expm1); UNARY(log2); UNARY(log10);
+    UNARY(tan); UNARY(sinh); UNARY(cosh); UNARY(asin); UNARY(acos); UNARY(atan);
+    UNARY(asinh); UNARY(acosh); UNARY(atanh); BINARY(atan2);
+    BINARY(remainder); BINARY(fmod); BINARY(floor_div);
+    UNARY(hardswish); UNARY(hardsigmoid); UNARY(relu6); UNARY(squared_relu);
 #undef BINARY
 #undef UNARY
     add("leaky_relu", ParallelOp::leaky_relu, leaky_relu);
@@ -120,6 +159,9 @@ std::vector<Case> cases() {
     add("softplus", ParallelOp::softplus, softplus);
     add("clamp", ParallelOp::clamp, clamp);
     add("axpy", ParallelOp::axpy, axpy);
+    add("add_n", ParallelOp::add_n, add_n);
+    add("hardtanh", ParallelOp::hardtanh, hardtanh);
+    add("prelu", ParallelOp::prelu, prelu);
     for (auto features : {1, 64, 256}) {
         Case op{"bias_add_f" + std::to_string(features), ParallelOp::bias_add, Kind::Bias};
         op.features = features;
@@ -130,6 +172,26 @@ std::vector<Case> cases() {
                       DType::F32, DType::Bool})
     COMPARE(eq); COMPARE(ne); COMPARE(lt); COMPARE(le); COMPARE(gt); COMPARE(ge);
 #undef COMPARE
+    result.push_back({"isnan", ParallelOp::isnan, Kind::Comparison, nullptr,
+                      predicate<cpu::isnan_f32>, DType::F32, DType::Bool});
+    result.push_back({"isinf", ParallelOp::isinf, Kind::Comparison, nullptr,
+                      predicate<cpu::isinf_f32>, DType::F32, DType::Bool});
+    const auto add_mask = [&](const char* name, ParallelOp op, MaskKernel kernel) {
+        Case entry{name, op, Kind::Mask, nullptr, nullptr, DType::Bool, DType::Bool};
+        entry.mask = kernel;
+        result.push_back(entry);
+    };
+    add_mask("logical_and", ParallelOp::logical_and, cpu::logical_and_bool);
+    add_mask("logical_or", ParallelOp::logical_or, cpu::logical_or_bool);
+    add_mask("logical_xor", ParallelOp::logical_xor, cpu::logical_xor_bool);
+    add_mask("logical_not", ParallelOp::logical_not, logical_not);
+    const auto add_search = [&](const char* name, ParallelOp op, SearchKernel kernel) {
+        Case entry{name, op, Kind::Search, nullptr, nullptr, DType::F32, DType::I64};
+        entry.search = kernel;
+        result.push_back(entry);
+    };
+    add_search("bucketize", ParallelOp::bucketize, bucketize);
+    add_search("searchsorted", ParallelOp::searchsorted, searchsorted);
     result.push_back({"where", ParallelOp::where, Kind::Where});
     for (DType source : {DType::F32, DType::I32, DType::F16, DType::BF16}) {
         for (DType destination : {DType::F32, DType::I32, DType::F16, DType::BF16}) {
@@ -187,7 +249,11 @@ std::vector<std::int64_t> numbers(const std::string& text) {
 struct Buffers {
     Buffer x, y, out, mask;
     Buffers(const Case& op, std::size_t n)
-        : x(n, op.source, 0), y(op.kind == Kind::Cast ? 0 : n, DType::F32, 1024),
+        : x(n, op.source, 0),
+          y(op.kind == Kind::Cast ? 0 : op.kind == Kind::Search
+                                           ? std::max(n, static_cast<std::size_t>(boundary_count))
+                                           : n,
+            op.kind == Kind::Mask ? DType::Bool : DType::F32, 1024),
           out(n, op.destination, 2048), mask(op.kind == Kind::Where ? n : 0, DType::Bool, 3072) {
         if (op.kind == Kind::Cast) {
             for (std::size_t i = 0; i < n; ++i) {
@@ -196,13 +262,32 @@ struct Buffers {
                     reference::casts::encode(op.source == DType::I32 ? value : value / 4.0L,
                                              op.source));
             }
+        } else if (op.kind == Kind::Mask) {
+            for (std::size_t i = 0; i < n; ++i) {
+                x.data<std::uint8_t>()[i] = i % 5 < 2;
+                y.data<std::uint8_t>()[i] = i % 7 < 3;
+            }
         } else {
             bench::fill_a(x.data<float>(), n);
             bench::fill_b(y.data<float>(), n);
             if (op.op == ParallelOp::sqrt || op.op == ParallelOp::rsqrt ||
-                op.op == ParallelOp::log || op.op == ParallelOp::pow) {
+                op.op == ParallelOp::log || op.op == ParallelOp::pow ||
+                op.op == ParallelOp::log2 || op.op == ParallelOp::log10 ||
+                op.op == ParallelOp::acosh) {
                 for (std::size_t i = 0; i < n; ++i) {
-                    x.data<float>()[i] = std::fabs(x.data<float>()[i]) + 0.25f;
+                    const float offset = op.op == ParallelOp::acosh ? 1.25f : 0.25f;
+                    x.data<float>()[i] = std::fabs(x.data<float>()[i]) + offset;
+                }
+            }
+            if (op.kind == Kind::Search) {
+                for (std::int64_t i = 0; i < boundary_count; ++i) {
+                    y.data<float>()[i] = static_cast<float>(i - 32) / 32.0f;
+                }
+            }
+            if (op.op == ParallelOp::fmod || op.op == ParallelOp::remainder ||
+                op.op == ParallelOp::floor_div) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    y.data<float>()[i] += 0.0625f;
                 }
             }
             if (op.kind == Kind::Where) {
@@ -224,6 +309,11 @@ struct Buffers {
         case Kind::Bias:
             return cpu::bias_add_f32(x.data<float>(), y.data<float>(), out.data<float>(), n,
                                      op.features);
+        case Kind::Mask:
+            return op.mask(x.data<std::uint8_t>(), y.data<std::uint8_t>(), out.data<std::uint8_t>(), n);
+        case Kind::Search:
+            return op.search(x.data<float>(), y.data<float>(), out.data<std::int64_t>(), n,
+                             boundary_count);
         case Kind::Cast:
             return cpu::cast_buffer(x.data(), op.source, out.data(), op.destination, n);
         }
@@ -333,7 +423,8 @@ int run(int argc, char** argv) {
          "bias_add fixes features at1/64/256; non-divisible n is skipped",
          "cast: all16pairs, integer I32 sources and quarter-increment floating sources",
          "independent typed buffers at page offsets0/1024/2048; where mask offset3072",
-         "float input: shared fill_a/fill_b; sqrt/rsqrt/log/pow receive abs(x)+0.25",
+         "float input: shared fill_a/fill_b with valid domains for logs, acosh and divisors",
+         "search uses 64 boundaries; PReLU uses one slope; add_n sums two inputs",
          "serial/parallel outputs are checked bitwise outside timing; no allocation is timed"});
     std::cout << "CUT_HEADER\tcase\tpolicy\tn\tthreads\tserial_median_s\tserial_min_s\tserial_max_s"
                  "\tparallel_median_s\tparallel_min_s\tparallel_max_s\tspeedup\tserial_cpu_wall"
