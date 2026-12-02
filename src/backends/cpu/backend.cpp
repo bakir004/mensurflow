@@ -130,15 +130,16 @@ void gemv_kernel(const OpArgs& args, Stream&) {
 
 // Ops hand matmul [m,k] and [k,n] inputs with any strides (a transposed or sliced view is not copied)
 // and a contiguous [m,n] output. The packed kernel reads them in place; the plain kernels need
-// contiguous memory, so on a CPU without AVX2 the operands are made contiguous here.
+// contiguous memory, so where there is no packed kernel (x86 without AVX2, CPUs other than x86-64
+// and 64-bit ARM) the operands are made contiguous here.
 void matmul_kernel(const OpArgs& args, Stream&) {
     const Tensor& a = args.inputs[0];
     const Tensor& b = args.inputs[1];
     float* c = data<float>(args.outputs[0]);
     const std::int64_t m = a.size(0), k = a.size(1), n = b.size(1);
     if (cpu::packed_gemm_supported()) {
-        // The AVX2 + FMA packed kernel; it runs on one thread when the build has no OpenMP and for
-        // products too small to split.
+        // The packed kernel (AVX2 or AVX-512 on x86-64, NEON on 64-bit ARM); it runs on one thread
+        // when the build has no OpenMP and for products too small to split.
         const auto kernel =
             use_parallel ? cpu::matmul_f32_packed_parallel_strided : cpu::matmul_f32_packed_strided;
         const Strides& sa = a.strides();
@@ -167,8 +168,8 @@ void matmul_kernel(const OpArgs& args, Stream&) {
 }
 
 // The portable matmul's tile sizes (rows, depth, cols of MatmulBlocking) are tunable: one region,
-// three axes. The AVX2 packed kernel is not yet, and the sequential build has no tiles, so those have
-// nothing to search.
+// three axes. The packed kernel is not yet (so on 64-bit ARM, which now runs it too, there is
+// nothing to search), and the sequential build has no tiles.
 TunableKernel matmul_tunable() {
     TunableKernel t;
     t.name = "matmul";

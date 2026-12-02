@@ -17,6 +17,8 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
+          # Apple silicon (ARM64): the only CI machine that runs the NEON matmul kernel.
+          - macos-latest
 
     steps:
       - name: Check out repository

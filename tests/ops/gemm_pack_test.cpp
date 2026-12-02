@@ -55,7 +55,7 @@ int main() {
         const std::int64_t ncs[] = {1, 7, 8, 9, 16, 17, 23, 24, 25, 48, 100};
         const std::int64_t kcs[] = {1, 3, 4, 5, 7, 8, 9, 16, 17, 100};
 
-        for (std::int64_t mr : {6, 4, 12}) {
+        for (std::int64_t mr : {6, 4, 12, 8}) {
             for (std::int64_t mc : mcs) {
                 for (std::int64_t kc : kcs) {
                     const std::int64_t lda = kc + 5; // strided: rows are longer than the block
@@ -73,7 +73,7 @@ int main() {
             }
         }
 
-        for (std::int64_t nr : {16, 24, 8}) {
+        for (std::int64_t nr : {16, 24, 8, 32, 12}) {
             for (std::int64_t nc : ncs) {
                 for (std::int64_t kc : kcs) {
                     const std::int64_t ldb = nc + 3;
@@ -107,7 +107,7 @@ int main() {
         const std::int64_t strides[][2] = {{0, 1}, {1, 0}, {2, 3},  {3, 2},
                                            {7, 1}, {1, 7}, {1, 40}, {40, 1}};
         for (const auto& st : strides) {
-            for (std::int64_t mr : {6, 4, 12}) {
+            for (std::int64_t mr : {6, 4, 12, 8}) {
                 for (std::int64_t mc : mcs) {
                     for (std::int64_t kc : kcs) {
                         const std::int64_t rsa =
@@ -129,7 +129,7 @@ int main() {
                     }
                 }
             }
-            for (std::int64_t nr : {16, 24, 8}) {
+            for (std::int64_t nr : {16, 24, 8, 32, 12}) {
                 for (std::int64_t nc : ncs) {
                     for (std::int64_t kc : kcs) {
                         const std::int64_t rsb = st[1] == 1 ? (st[0] == 1 ? 1 : nc + 3) : st[0];

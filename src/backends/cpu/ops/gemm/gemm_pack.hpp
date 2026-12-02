@@ -183,9 +183,9 @@ MENSURFLOW_TARGET_AVX2 inline void pack_a_panel6_avx2(const float* a, std::int64
     }
 }
 
-
 // One full panel of NV * 8 columns of B: 4 depth steps at a time, NV vectors per step, loads first
-// and stores after (4 * NV <= 12 registers in flight).
+// and stores after (4 * NV registers in flight: 12 for NV = 3; 16 for NV = 4, the 32-column panel
+// of the AVX-512 kernel, which fills all 16 AVX2 registers).
 template <int NV>
 MENSURFLOW_TARGET_AVX2 inline void pack_b_panel_avx2(const float* b, std::int64_t ldb,
                                                      std::int64_t kc, float* dst) {
@@ -408,7 +408,8 @@ inline void pack_b(std::int64_t nr, const float* b, std::int64_t rsb, std::int64
                    std::int64_t kc, std::int64_t nc, float* dst, std::int64_t run = pack_b_run,
                    std::int64_t ahead = 0) {
 #ifdef MENSURFLOW_PACK_AVX2
-    if (nr == 8 || nr == 16 || nr == 24) {
+    // 32: the AVX-512 kernel's panel; on such a CPU these AVX2 packers run as well.
+    if (nr == 8 || nr == 16 || nr == 24 || nr == 32) {
         const bool rows = csb == 1; // a depth step is a contiguous run of columns: plain copy
         const bool transposed = !rows && rsb == 1; // columns are contiguous along the depth
         if (rows && run > 1) {
@@ -417,8 +418,10 @@ inline void pack_b(std::int64_t nr, const float* b, std::int64_t rsb, std::int64
                 pack_b_rows_avx2<1>(b, rsb, kc, full, run, dst, ahead);
             } else if (nr == 16) {
                 pack_b_rows_avx2<2>(b, rsb, kc, full, run, dst, ahead);
-            } else {
+            } else if (nr == 24) {
                 pack_b_rows_avx2<3>(b, rsb, kc, full, run, dst, ahead);
+            } else {
+                pack_b_rows_avx2<4>(b, rsb, kc, full, run, dst, ahead);
             }
             if (full * nr < nc) { // a last, partial panel: scalar with zero padding
                 pack_b_scalar(nr, b + full * nr, rsb, 1, kc, nc - full * nr, dst + full * kc * nr);
@@ -435,21 +438,28 @@ inline void pack_b(std::int64_t nr, const float* b, std::int64_t rsb, std::int64
                         pack_b_panel_avx2<1>(b + j, rsb, kc, dst);
                     } else if (nr == 16) {
                         pack_b_panel_avx2<2>(b + j, rsb, kc, dst);
-                    } else {
+                    } else if (nr == 24) {
                         pack_b_panel_avx2<3>(b + j, rsb, kc, dst);
+                    } else {
+                        pack_b_panel_avx2<4>(b + j, rsb, kc, dst);
                     }
                 } else if (nr == 8) {
                     pack_b_trans_panel_avx2<1>(b + j * csb, csb, kc, dst);
                 } else if (nr == 16) {
                     pack_b_trans_panel_avx2<2>(b + j * csb, csb, kc, dst);
-                } else {
+                } else if (nr == 24) {
                     pack_b_trans_panel_avx2<3>(b + j * csb, csb, kc, dst);
+                } else {
+                    pack_b_trans_panel_avx2<4>(b + j * csb, csb, kc, dst);
                 }
                 dst += kc * nr;
             }
             return;
         }
     }
+#else
+    (void)run; // only the AVX2 packers copy several panels per pass or prefetch
+    (void)ahead;
 #endif
     pack_b_scalar(nr, b, rsb, csb, kc, nc, dst);
 }

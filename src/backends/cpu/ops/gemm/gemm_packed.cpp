@@ -18,6 +18,7 @@
 #include "backends/cpu/threads.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
@@ -31,14 +32,58 @@
 #include <stdexcept>
 #include <vector>
 
+// The packed GEMM is built for two instruction sets. x86-64: the 6 x 16 AVX2 kernel, or the 12 x 32
+// AVX-512 kernel where the CPU has it (both chosen at run time; a CPU without AVX2 uses the plain
+// loops). 64-bit ARM: the 8 x 12 NEON kernel. Everything else uses the plain loops. The blocking,
+// packing and threading code is the same for all kernels; only the micro-kernel, the AVX2 packers and
+// a few AVX2 special paths (one row, narrow outputs) differ.
 #if defined(__x86_64__) || defined(_M_X64)
 #define MENSURFLOW_PACKED_GEMM 1
+#define MENSURFLOW_GEMM_X86 1
 #include <immintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
 #include <cpuid.h>
 #endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define MENSURFLOW_PACKED_GEMM 1
+#define MENSURFLOW_GEMM_NEON 1
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <fstream>
+#include <string>
+#endif
+#endif
+
+// Prefetches: into L1 (read), into L2 (read), and into L1 with intent to write (PREFETCHW on x86;
+// every AVX2 CPU has it).
+#if defined(MENSURFLOW_GEMM_X86)
+#define MENSURFLOW_PREFETCH_L1(p) _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0)
+#define MENSURFLOW_PREFETCH_L2(p) _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T1)
+#if defined(_MSC_VER) && !defined(__clang__)
+#define MENSURFLOW_PREFETCH_WRITE(p) _m_prefetchw(p)
+#else
+#define MENSURFLOW_PREFETCH_WRITE(p) __builtin_prefetch((p), 1, 3)
+#endif
+#elif defined(_MSC_VER) && !defined(__clang__) // MSVC for ARM64
+#define MENSURFLOW_PREFETCH_L1(p) __prefetch(p)
+#define MENSURFLOW_PREFETCH_L2(p) __prefetch(p)
+#define MENSURFLOW_PREFETCH_WRITE(p) __prefetch(p)
+#else
+#define MENSURFLOW_PREFETCH_L1(p) __builtin_prefetch((p), 0, 3)
+#define MENSURFLOW_PREFETCH_L2(p) __builtin_prefetch((p), 0, 2)
+#define MENSURFLOW_PREFETCH_WRITE(p) __builtin_prefetch((p), 1, 3)
+#endif
+
+#if defined(MENSURFLOW_GEMM_X86)
+#include "backends/cpu/ops/gemm/gemm_kernel_avx512.hpp"
+#elif defined(MENSURFLOW_GEMM_NEON)
+#include "backends/cpu/ops/gemm/gemm_kernel_neon.hpp"
 #endif
 
 namespace mensurflow::cpu {
@@ -105,7 +150,7 @@ void matmul_strided_fallback(const float* a, std::int64_t rsa, std::int64_t csa,
 
 namespace {
 
-constexpr std::int64_t MR6 = 6;
+[[maybe_unused]] constexpr std::int64_t MR6 = 6; // the AVX2 kernels (x86 only)
 constexpr std::int64_t NR6 = 16;
 
 // Multiply-adds a thread needs before it is worth using (see matmul_f32_packed_parallel). 512K with
@@ -145,11 +190,12 @@ constexpr std::int64_t private_b_pack_ahead = 8;
 constexpr double max_macs_for_groups = 512.0 * 1024.0 * 1024.0;
 
 // How many depth steps ahead the optional in-loop prefetch looks (one B line per step).
-constexpr std::int64_t prefetch_steps = 8;
+[[maybe_unused]] constexpr std::int64_t prefetch_steps = 8; // AVX2 kernels only
 
 // Size in bytes of the level-1 data, level-2 or level-3 cache from CPUID (Intel leaf 4, AMD leaf
 // 0x8000001D), or 0 when
 // it cannot be read.
+#if defined(MENSURFLOW_GEMM_X86)
 std::int64_t cache_bytes(int wanted_level) {
     int regs[4] = {0, 0, 0, 0};
     const auto cpuid = [&regs](int leaf, int sub) {
@@ -201,6 +247,93 @@ std::int64_t cache_bytes(int wanted_level) {
     }
     return 0;
 }
+#elif defined(__APPLE__)
+// macOS: sysctl. On Apple silicon the caches of the performance cores (perflevel0) are the ones
+// asked for: a team that fills the machine is paced by them. The M-series have no L3 for the cores
+// (the system-level cache is not reported), so level 3 is 0.
+std::int64_t cache_bytes(int wanted_level) {
+    const auto read = [](const char* name) -> std::int64_t {
+        std::int64_t value = 0;
+        std::size_t size = sizeof(value);
+        return sysctlbyname(name, &value, &size, nullptr, 0) == 0 ? value : 0;
+    };
+    static const std::int64_t sizes[3] = {
+        read("hw.perflevel0.l1dcachesize") > 0 ? read("hw.perflevel0.l1dcachesize")
+                                               : read("hw.l1dcachesize"),
+        read("hw.perflevel0.l2cachesize") > 0 ? read("hw.perflevel0.l2cachesize")
+                                              : read("hw.l2cachesize"),
+        read("hw.l3cachesize")};
+    return wanted_level >= 1 && wanted_level <= 3 ? sizes[wanted_level - 1] : 0;
+}
+#elif defined(__linux__)
+// Linux: the cache descriptions of CPU 0 in sysfs (size like "64K" or "1M").
+std::int64_t cache_bytes(int wanted_level) {
+    static const auto sizes = [] {
+        std::array<std::int64_t, 3> found = {0, 0, 0};
+        for (int index = 0; index < 8; ++index) {
+            const std::string dir =
+                "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(index) + "/";
+            std::ifstream level_file(dir + "level");
+            std::ifstream type_file(dir + "type");
+            std::ifstream size_file(dir + "size");
+            int level = 0;
+            std::string type;
+            std::string size;
+            if (!(level_file >> level) || !(type_file >> type) || !(size_file >> size) ||
+                level < 1 || level > 3 || type == "Instruction" || size.empty()) {
+                continue;
+            }
+            std::int64_t bytes = std::atoll(size.c_str());
+            if (size.back() == 'K') {
+                bytes *= 1024;
+            } else if (size.back() == 'M') {
+                bytes *= 1024 * 1024;
+            }
+            found[static_cast<std::size_t>(level - 1)] = bytes;
+        }
+        return found;
+    }();
+    return wanted_level >= 1 && wanted_level <= 3 ? sizes[static_cast<std::size_t>(wanted_level - 1)]
+                                                  : 0;
+}
+#else
+std::int64_t cache_bytes(int) { return 0; } // unknown: the defaults for a 256 KB L2 are used
+#endif
+
+#if defined(MENSURFLOW_GEMM_X86)
+bool cpu_supports_avx512() {
+#if defined(_MSC_VER)
+    int info[4];
+    __cpuid(info, 0);
+    if (info[0] < 7) {
+        return false;
+    }
+    __cpuid(info, 1);
+    if ((info[2] & (1 << 27)) == 0) { // OSXSAVE
+        return false;
+    }
+    // The OS saves the XMM, YMM, opmask and both halves of the ZMM registers.
+    if ((_xgetbv(0) & 0xe6) != 0xe6) {
+        return false;
+    }
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 16)) != 0; // AVX512F
+#else
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f");
+#endif
+}
+
+// Whether this CPU runs the AVX-512 kernel by default (PackedGemmBlocking::shape 12).
+// MENSURFLOW_GEMM_NO_AVX512=1 in the environment keeps the AVX2 kernel, to compare the two.
+bool use_avx512_kernel() {
+    static const bool use = [] {
+        const char* off = std::getenv("MENSURFLOW_GEMM_NO_AVX512");
+        return cpu_supports_avx512() && !(off != nullptr && off[0] == '1');
+    }();
+    return use;
+}
+#endif
 
 // Default block sizes, chosen from the cache sizes.
 //   L2 of 512 KB or more (measured on a Ryzen 9 5900X, 512 KB L2, 32 MB L3): KC = 1024, MC = 240,
@@ -236,8 +369,24 @@ PackedGemmBlocking initial_blocking() {
             blocking.nc = std::min<std::int64_t>(std::max<std::int64_t>(nc, 4080), 8160);
         }
     }
+    // The other kernels (not measured, see their headers): the 5900X's panel sizes carried over.
+    std::int64_t nr = 16;
+#if defined(MENSURFLOW_GEMM_X86)
+    if (use_avx512_kernel()) {
+        // 12 x 32: KC = 384 and MC = 480 give the A panel (18 KB), B panel (48 KB) and A block
+        // (720 KB) of the 6 x 16 kernel with KC = 768 and MC = 240. The 768 is set below for 6 x 16.
+        blocking.shape = 12;
+        nr = detail::avx512_nr;
+        if (blocking.kc == 1024) {
+            blocking.kc = 384;
+            blocking.mc = 480;
+        }
+    }
+#elif defined(MENSURFLOW_GEMM_NEON)
+    nr = detail::neon_nr; // 8 x 12, with the 6 x 16 block sizes (MC 240 is 30 panels of 8)
+#endif
     const std::int64_t l1d = cache_bytes(1);
-    blocking.loop_order = (l1d > 0 && blocking.kc * 16 * 4 > l1d) ? 1 : 0;
+    blocking.loop_order = (l1d > 0 && blocking.kc * nr * 4 >= l1d) ? 1 : 0;
     blocking.pin = physical_core_count() > 0 ? 1 : 0;
     // Strategy 4: one parallel region, the next step packed while this one is multiplied (double
     // buffered). With it, KC = 768 instead of 1024: same speed when calls come back to back, and it
@@ -280,26 +429,21 @@ PackedGemmBlocking& blocking_state() {
     return state;
 }
 
-// Prefetch with intent to write (PREFETCHW): the line arrives in a state that can be written without a
-// second request. Every AVX2 CPU has the instruction.
-#if defined(_MSC_VER) && !defined(__clang__)
-#define MENSURFLOW_PREFETCH_WRITE(p) _m_prefetchw(p)
-#else
-#define MENSURFLOW_PREFETCH_WRITE(p) __builtin_prefetch((p), 1, 3)
-#endif
-
-// Prefetches the 6 rows of a 6 x 16 tile of C (each row is 64 bytes, so it can touch 2 lines).
+// Prefetches the 6 rows of a 6 x 16 tile of C (each row is 64 bytes, so it can touch 2 lines). With
+// Write, the lines arrive in a state that can be written without a second request (PREFETCHW).
 template <bool Write> inline void prefetch_c_tile(const float* c, std::int64_t ldc) {
     for (int r = 0; r < 6; ++r) {
         if constexpr (Write) {
             MENSURFLOW_PREFETCH_WRITE(c + r * ldc);
             MENSURFLOW_PREFETCH_WRITE(c + r * ldc + 15);
         } else {
-            _mm_prefetch(reinterpret_cast<const char*>(c + r * ldc), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(c + r * ldc + 15), _MM_HINT_T0);
+            MENSURFLOW_PREFETCH_L1(c + r * ldc);
+            MENSURFLOW_PREFETCH_L1(c + r * ldc + 15);
         }
     }
 }
+
+#if defined(MENSURFLOW_GEMM_X86) // the AVX2 micro-kernels
 
 // C[6,16] (row stride ldc) = or += sum over p < kc of pa[p*6 + r] * pb[p*16 + j].
 // Prefetch (one prefetch per depth step covers one 64-byte B row):
@@ -730,19 +874,28 @@ MENSURFLOW_TARGET_AVX2 void kernel_6x16_pipe(std::int64_t kc, const float* pa, c
     MENSURFLOW_STORE_6X16()
 }
 
+#endif // MENSURFLOW_GEMM_X86 (the AVX2 micro-kernels)
+
 using KernelFn = void (*)(std::int64_t, const float*, const float*, float*, std::int64_t, bool);
 
-// A micro-kernel and the tile it computes. Every shape has mr * nr == 96, which sizes the scratch
-// tile used for partial tiles at the edges.
+// A micro-kernel and the tile it computes. The largest tile (12 x 32) sizes the scratch tile used
+// for partial tiles at the edges.
 struct Shape {
     std::int64_t mr;
     std::int64_t nr;
     KernelFn kernel;
 };
 
-constexpr std::int64_t max_tile_floats = 96;
+constexpr std::int64_t max_tile_floats = 12 * 32;
 
 Shape select_shape(const PackedGemmBlocking& blocking) {
+#if defined(MENSURFLOW_GEMM_NEON)
+    (void)blocking; // one kernel on ARM, whatever the shape
+    return {detail::neon_mr, detail::neon_nr, &detail::kernel_8x12_neon};
+#else
+    if (blocking.shape == 12 && use_avx512_kernel()) {
+        return {detail::avx512_mr, detail::avx512_nr, &detail::kernel_12x32_avx512};
+    }
     switch (blocking.shape) {
     case 1:
         return {6, 16, &kernel_6x16_unrolled};
@@ -784,6 +937,7 @@ Shape select_shape(const PackedGemmBlocking& blocking) {
             return {6, 16, &kernel_6x16<0>};
         }
     }
+#endif
 }
 
 // 64-byte aligned scratch memory that grows on demand and is kept between calls, so a matmul does
@@ -841,7 +995,9 @@ ScratchBuffer& scratch_b() {
 }
 
 bool cpu_supports_avx2_fma() {
-#if defined(_MSC_VER)
+#if !defined(MENSURFLOW_GEMM_X86)
+    return true; // 64-bit ARM: NEON is part of the architecture
+#elif defined(_MSC_VER)
     int info[4];
     __cpuid(info, 0);
     if (info[0] < 7) {
@@ -877,7 +1033,7 @@ CacheSizes cpu_cache_sizes() { return {cache_bytes(1), cache_bytes(2), cache_byt
 PackedGemmBlocking packed_gemm_blocking() { return blocking_state(); }
 
 bool packed_microkernel_tile(int shape, std::int64_t& mr, std::int64_t& nr) {
-    if (shape < 0 || shape > 11 || !packed_gemm_supported()) {
+    if (shape < 0 || shape > 12 || !packed_gemm_supported()) {
         return false;
     }
     PackedGemmBlocking blocking;
@@ -890,7 +1046,7 @@ bool packed_microkernel_tile(int shape, std::int64_t& mr, std::int64_t& nr) {
 
 bool run_packed_microkernel(int shape, std::int64_t kc, const float* pa, const float* pb, float* c,
                             std::int64_t ldc, bool accumulate) {
-    if (shape < 0 || shape > 11 || !packed_gemm_supported()) {
+    if (shape < 0 || shape > 12 || !packed_gemm_supported()) {
         return false;
     }
     PackedGemmBlocking blocking;
@@ -903,7 +1059,7 @@ void set_packed_gemm_blocking(PackedGemmBlocking blocking) {
     if (blocking.mc <= 0 || blocking.kc <= 0 || blocking.nc <= 0 ||
         blocking.tiles_per_thread <= 0 || blocking.prefetch < 0 || blocking.prefetch > 6 ||
         blocking.prefetch_block < 0 || blocking.prefetch_block > 4 || blocking.shape < 0 ||
-        blocking.shape > 11 || blocking.scalar_pack < 0 || blocking.scalar_pack > 1 ||
+        blocking.shape > 12 || blocking.scalar_pack < 0 || blocking.scalar_pack > 1 ||
         blocking.parallel < 0 || blocking.parallel > 5 || blocking.loop_order < 0 ||
         blocking.loop_order > 1 || blocking.profile < 0 || blocking.profile > 1 ||
         blocking.pool < 0 || blocking.pool > 1 || blocking.private_b < 0 ||
@@ -913,7 +1069,7 @@ void set_packed_gemm_blocking(PackedGemmBlocking blocking) {
         blocking.b_chunk < 0 || blocking.pin < 0 || blocking.pin > 3) {
         throw std::invalid_argument(
             "packed gemm blocking: mc, kc, nc and tiles_per_thread must be "
-            "positive, prefetch 0-6, prefetch_block 0-4, shape 0-11, scalar_pack 0-1, parallel "
+            "positive, prefetch 0-6, prefetch_block 0-4, shape 0-12, scalar_pack 0-1, parallel "
             "0-5, loop_order 0-1, profile 0-1, pin 0-3");
     }
     blocking_state() = blocking;
@@ -1044,7 +1200,7 @@ inline void compute_block(const Shape& shape, std::int64_t kc, const float* pa, 
                     if (next_a && a_next != nullptr) {
                         const std::int64_t end = std::min(a_lines, (t + 1) * share);
                         for (std::int64_t line = t * share; line < end; ++line) {
-                            _mm_prefetch(a_next + line * 64, _MM_HINT_T1);
+                            MENSURFLOW_PREFETCH_L2(a_next + line * 64);
                         }
                     }
                     tile_at(ir, jr);
@@ -1117,6 +1273,8 @@ inline std::int64_t balanced_nc(std::int64_t n, std::int64_t nc_max, std::int64_
     }
     return ((n + blocks - 1) / blocks + nr - 1) / nr * nr;
 }
+
+#if defined(MENSURFLOW_GEMM_X86) // the AVX2 special paths: one row, and narrow outputs (below)
 
 // One row times a matrix: c[0..n) = sum over p of a[p * csa] * B[p, :], with the rows of B contiguous
 // (rsb floats apart). This is a network evaluated on a single sample. The packed kernel would fill
@@ -1241,7 +1399,11 @@ MENSURFLOW_TARGET_AVX2 void row_times_packed(const float* a, std::int64_t csa, c
     }
 }
 
+#endif // MENSURFLOW_GEMM_X86 (one row)
+
 } // namespace
+
+#if defined(MENSURFLOW_GEMM_X86)
 
 // ---- Narrow outputs ------------------------------------------------------------------------------
 //
@@ -1382,6 +1544,22 @@ MENSURFLOW_TARGET_AVX2 static void gemm_narrow(const float* a, std::int64_t rsa,
     }
 }
 
+constexpr bool avx2_paths = true;
+
+#else // not x86: the one-row and narrow-output products go through the packed kernel
+
+constexpr bool avx2_paths = false;
+
+static bool narrow_output(std::int64_t, std::int64_t, std::int64_t, std::int64_t) { return false; }
+static void gemm_narrow(const float*, std::int64_t, const float*, std::int64_t, std::int64_t,
+                        float*, std::int64_t, std::int64_t, std::int64_t, std::int64_t) {}
+static void row_times_matrix(const float*, std::int64_t, const float*, std::int64_t, float*,
+                             std::int64_t, std::int64_t) {}
+static void row_times_packed(const float*, std::int64_t, const float*, std::int64_t, std::int64_t,
+                             std::int64_t, std::int64_t, float*, std::int64_t, std::int64_t) {}
+
+#endif // MENSURFLOW_GEMM_X86
+
 // The single-thread product. `pre` (optional) is B already packed by pack_b_f32 with depth blocks
 // of pre_kc; b, rsb and csb are then not used.
 static void gemm_single(const float* a, std::int64_t rsa, std::int64_t csa, const float* b,
@@ -1401,7 +1579,7 @@ static void gemm_single(const float* a, std::int64_t rsa, std::int64_t csa, cons
         matmul_strided_fallback(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, false);
         return;
     }
-    if (pre == nullptr && m == 1 && csb == 1) {
+    if (avx2_paths && pre == nullptr && m == 1 && csb == 1) {
         row_times_matrix(a, csa, b, rsb, c, n, k);
         return;
     }
@@ -1427,7 +1605,7 @@ static void gemm_single(const float* a, std::int64_t rsa, std::int64_t csa, cons
     const std::int64_t mc_max = std::min(MC, round_up(m, MR));
     const std::int64_t nc_max = std::min(NC, round_up(n, NR));
     const std::int64_t n_padded = round_up(n, NR);
-    if (pre != nullptr && m == 1 && NR == 16) {
+    if (avx2_paths && pre != nullptr && m == 1 && NR == 16) {
         row_times_packed(a, csa, pre, KC, n_padded, 0, n_padded / NR, c, n, k);
         return;
     }
@@ -1542,7 +1720,7 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
         gemm_single(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, pre, pre_kc);
         return;
     }
-    if (pre == nullptr && m == 1 && csb == 1) {
+    if (avx2_paths && pre == nullptr && m == 1 && csb == 1) {
         // One row (see row_times_matrix): each thread computes its own run of columns. At least 256
         // columns per thread; on the pool, or on this thread alone when the pool is taken.
         const std::int64_t team = std::min<std::int64_t>(threads, n / 256);
@@ -1606,7 +1784,7 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
     const std::int64_t kc_max = std::min(KC, k);
     const std::int64_t nc_max = std::min(NC, round_up(n, NR));
     const std::int64_t n_padded = round_up(n, NR);
-    if (pre != nullptr && m == 1 && NR == 16) {
+    if (avx2_paths && pre != nullptr && m == 1 && NR == 16) {
         // One row times a prepacked B (see row_times_packed): the threads share out the panels.
         const std::int64_t panels = n_padded / NR;
         const std::int64_t team = std::min<std::int64_t>(threads, panels / 16);
@@ -2521,7 +2699,7 @@ static void gemm_prepacked_impl(const float* a, std::int64_t rsa, std::int64_t c
     gemm_parallel(a, rsa, csa, nullptr, 0, 0, c, ldc, m, n, k, pre, kc);
 }
 
-#else // not x86-64: no AVX2 kernel, use the plain loop
+#else // neither x86-64 nor 64-bit ARM: no packed kernel, use the plain loop
 
 bool packed_gemm_supported() { return false; }
 

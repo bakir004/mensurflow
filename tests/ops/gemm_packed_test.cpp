@@ -170,8 +170,13 @@ void check_strided(StridedKernel kernel, const std::string& name, int kind_a, in
 
 int main() {
     return test::run("gemm_packed_test", [] {
-        std::cout << "AVX2 packed kernel: "
-                  << (cpu::packed_gemm_supported() ? "yes" : "no (fallback)") << '\n';
+        std::int64_t mr = 0;
+        std::int64_t nr = 0;
+        const bool tile = cpu::packed_microkernel_tile(
+            static_cast<int>(cpu::packed_gemm_blocking().shape), mr, nr);
+        std::cout << "packed kernel: "
+                  << (tile ? std::to_string(mr) + "x" + std::to_string(nr) : "no (fallback)")
+                  << '\n';
         const std::int64_t shapes[][3] = {
             {1, 1, 1},      {1, 17, 3},     {5, 15, 7},    {6, 16, 1},     {6, 16, 256},
             {7, 17, 257},   {12, 32, 512},  {13, 33, 255}, {167, 31, 20},  {168, 16, 20},
@@ -189,8 +194,14 @@ int main() {
 
         // Every micro-kernel shape, with the default block sizes and with tiny ones, so partial
         // tiles and every block boundary (rows, depth, columns) are crossed on small matrices.
-        const char* shape_names[] = {"6x16", "6x16 unrolled", "4x24", "12x8", "6x16 reuse x2", "6x16 reuse x4", "6x16 pipelined", "6x16 pipelined x2", "6x16 reuse x2 fenced", "6x16 reuse x4 fenced", "6x16 pipelined x2 fenced", "6x16 pipelined x4 fenced"};
-        for (int shape = 0; shape < 12; ++shape) {
+        const char* shape_names[] = {"6x16", "6x16 unrolled", "4x24", "12x8", "6x16 reuse x2", "6x16 reuse x4", "6x16 pipelined", "6x16 pipelined x2", "6x16 reuse x2 fenced", "6x16 reuse x4 fenced", "6x16 pipelined x2 fenced", "6x16 pipelined x4 fenced", "12x32 AVX-512 (6x16 without AVX-512)"};
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const int shape_count = 1; // every shape is the 8x12 NEON kernel
+        shape_names[0] = "8x12 NEON";
+#else
+        const int shape_count = 13;
+#endif
+        for (int shape = 0; shape < shape_count; ++shape) {
             for (int tiny = 0; tiny < 2; ++tiny) {
                 cpu::PackedGemmBlocking blocking = original;
                 blocking.shape = shape;

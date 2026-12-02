@@ -1380,6 +1380,74 @@ Sources: [Llama 3 paper](https://arxiv.org/pdf/2407.21783),
 The GPT-2 vocabulary (50257) and the Llama 2 / Mistral vocabulary (32000) are from memory and were
 not checked against a source.
 
+### 30. Kernels for AVX-512 and ARM (NEON), not yet measured
+
+Until now the optimized path existed only for x86-64 with AVX2. On an ARM Mac (the team's M3 Pro),
+one `#if defined(__x86_64__)` left out the whole packed GEMM, so `matmul` ran the plain i-k-j loops
+of `blas.cpp`. Packing, blocking, threading, private B and the work split are plain C++, so now
+only the micro-kernel and the AVX2 special paths depend on the instruction set:
+
+| Kernel | Where | Chosen | Tile | Registers |
+|---|---|---|---|---|
+| `kernel_6x16` (unchanged) | x86-64 with AVX2 + FMA | run time (CPUID) | 6 x 16 | 12 accumulators + 2 B + 1 A of 16 |
+| `kernel_12x32_avx512` (`gemm_kernel_avx512.hpp`) | x86-64 with AVX-512F | run time, `shape = 12` is set by `initial_blocking` | 12 x 32 | 24 + 2 + 1 of 32 |
+| `kernel_8x12_neon` (`gemm_kernel_neon.hpp`) | 64-bit ARM | compile time (NEON is always there) | 8 x 12 | 24 + 3 + 2 of 32, A used by lane (FMLA by element) |
+
+None of the machines we have can run the new ones (the 5900X and the laptops have no AVX-512, and
+no one has run the new code on the M3 Pro), so their design takes over what was measured here:
+
+- **Block sizes.** For 12 x 32, KC = 384 and MC = 480. That gives the same A panel (18 KB),
+  B panel (48 KB) and A block (720 KB) as the 6 x 16 kernel with the measured KC = 768 and
+  MC = 240. NEON keeps MC = 240 and KC = 768. Its panels are 24 KB and 36 KB, inside the 64-128 KB
+  L1 of these cores.
+- **Prefetch.** The AVX-512 kernel prefetches its C tile with write intent before the depth loop.
+  This is prefetch 5, the measured default (section 21).
+- **Loop order.** Loop order 1 (hold the A panel) when a B panel does not fit in L1. The rule is
+  now computed from the selected kernel's panel width, not a fixed 16.
+- **Shared code.** Everything else is shared unchanged: thread pool, pinning (none on macOS, which
+  has no API for it), private B, static items, tile fit, independent rows.
+
+What the new paths do not have yet:
+
+- **ARM packing.** The packers on ARM are the scalar reference (B rows of 12 copy as contiguous
+  runs; A is a strided transpose).
+- **ARM special paths.** The AVX2 one-row and narrow-output paths are x86 only. On ARM those
+  products go through the packed kernel.
+- **AVX-512 A packing.** With 12 rows, A packing uses the scalar path, because only the 6-row A
+  packer is vectorized. B packing uses the AVX2 packers, which now also take 32-column panels.
+- **Apple core types.** The M3 Pro's performance and efficiency cores get equal shares of the
+  work, so the work-stealing of static items is all that balances them.
+
+Cache sizes on ARM come from `sysctl` on macOS (the performance cores' `hw.perflevel0.*`) and
+from sysfs on Linux. `MENSURFLOW_GEMM_NO_AVX512=1` keeps the AVX2 kernel on an AVX-512 CPU, so the
+two can be compared there.
+
+**Checks done:**
+
+- Both kernels were checked against a float64 reference on this machine, with the intrinsics
+  emulated in plain C++: depths 1-333, store and accumulate.
+- The packer test now covers 32- and 12-column B panels (AVX2 and scalar) and 8-row A panels.
+- `gemm_packed.cpp` and both GEMM tests compile without warnings for `aarch64-macos` and
+  `aarch64-linux-gnu` (Zig's clang).
+- In the generated code the NEON inner loop is 3 B loads, 1 paired A load and 24 `fmla`. The
+  AVX-512 one (clang and MSVC) is 2 loads, 12 broadcasts and 24 `vfmadd231ps` on `zmm0-23`, with
+  no spills.
+- The macOS CI job (`macos-latest` is Apple silicon) runs `gemm_packed_test` on the NEON kernel.
+
+**On the 5900X nothing changes:** CPUID reports no AVX-512, so the same 6 x 16 kernel and block
+sizes are chosen.
+
+Measured on the 5900X (2026-12-02):
+
+- **Setup.** The 25 shapes of `gemm_shapes_openblas_benchmark` at 1 and 12 threads. The builds from
+  before and after this change ran alternately (old, new, old, new), 3 rounds each, and each was
+  scored by its best of the two runs.
+- **Result.** New / old is 1.000 (geometric mean) on one thread and 1.001 on 12. Every shape is
+  between 0.97 and 1.04, within the noise of this machine. OpenBLAS in the same runs varied by
+  0.98-1.19.
+- **Against OpenBLAS.** The new build is 2.06x and 2.11x OpenBLAS in its two runs, the old one
+  2.08x and 2.10x. Both are ahead on 25 of 25 shapes.
+
 ## Where we stand against OpenBLAS (Ryzen 9 5900X, latest run, default settings)
 
 `matmul_openblas_benchmark 128 256 512 1024 2048 4096 8192`, OpenBLAS 0.3.34, after section 25
@@ -1499,6 +1567,7 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | Repeat the reference comparison on a quiet machine, on other hardware, and with oneDNN, BLIS and LIBXSMM | Section 27 is one noisy run on one two-chiplet processor. Before any claim outside this machine: repeat runs, an EPYC and an Intel machine, the square-matrix table with MKL and AOCL-BLIS, and the libraries a framework actually calls for these shapes (oneDNN) |
 | 2 to 5 rows | 2 to 5 rows fill only part of the 6 rows of the tile (4 x 512 x 784: 31 GFLOP/s on one thread). A multi-row version of `row_times_matrix` would help. Narrow outputs (n below 16) are done (section 28), except with an A that is not contiguous along the depth |
 | Thread count for small products | Now 256K multiply-adds per thread, at most half the B panels below 4M, one chiplet split from 4M, caller pinned from 12M. These limits were set on a handful of shapes each; cubes of 96-200 and depths of 8-32 are still uneven (160 x 160 x 160: 286-378 on 12 threads, 315 on 4) |
+| Time the NEON and AVX-512 kernels (section 30) | Neither has run on real hardware for speed. On the M3 Pro: `gemm_shapes_openblas_benchmark` against Accelerate (not wired in yet), then a block-size sweep. Then vectorized ARM packers, a weighted split for performance and efficiency cores, and NEON versions of the one-row and narrow paths. AVX-512 needs a rented machine (Zen 4/5 or a Xeon), a 12-row A packer, and a comparison against `MENSURFLOW_GEMM_NO_AVX512=1` |
 | Fuse alpha and beta into the kernel (probably another time) | `gemm` applies alpha and beta as separate elementwise passes over C (`mul`, `scal`, `add`, each a full read and write plus a temporary). Fusing them into the micro-kernel's C update (scale the accumulators by alpha, add beta times the old C when storing) would remove those passes and temporaries. Estimated cost of the passes at n = 2048 (not measured): about 4 ms on top of a 16 ms product with both alpha and beta, about 1 ms with alpha only, and several times the product when k is small. It only matters for `gemm` calls with alpha other than 1 or beta other than 0; `matmul` and the backward pass are unaffected. Decided to postpone until such calls are on a hot path; measure `gemm` against `matmul` first |
 
 ## Files
@@ -1506,6 +1575,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | File | Role |
 |---|---|
 | `src/backends/cpu/ops/gemm/gemm_packed.hpp`, `.cpp` | The kernel, packing, threading, CPU detection and block sizes |
+| `src/backends/cpu/ops/gemm/gemm_kernel_avx512.hpp` | The 12 x 32 AVX-512 micro-kernel (section 30) |
+| `src/backends/cpu/ops/gemm/gemm_kernel_neon.hpp` | The 8 x 12 NEON micro-kernel for 64-bit ARM (section 30) |
 | `src/backends/cpu/backend.cpp` | Selects the packed kernel for `matmul` |
 | `src/backends/cpu/ops/gemm/gemm_pack.hpp` | Scalar and AVX2 packing, including the strided layouts |
 | `src/ops/blas.cpp`, `src/backends/cpu/backend.cpp` | `matmul` passes strided CPU views on without a copy |

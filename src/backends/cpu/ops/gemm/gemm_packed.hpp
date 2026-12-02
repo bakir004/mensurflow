@@ -1,7 +1,8 @@
-// Single-threaded packed GEMM for float32 (the Goto/BLIS design): C is built from 6 x 16 register
-// tiles, and A and B are first copied into contiguous panels so the tile kernel streams through
-// memory in order. Uses AVX2 + FMA, chosen at run time; on a CPU without them (or a non-x86 build)
-// it falls back to matmul_f32_sequential, so callers need no check of their own.
+// Single-threaded packed GEMM for float32 (the Goto/BLIS design): C is built from register tiles
+// (6 x 16 with AVX2, 12 x 32 with AVX-512, 8 x 12 with NEON), and A and B are first copied into
+// contiguous panels so the tile kernel streams through memory in order. On x86-64 the kernel is
+// chosen at run time; on a CPU without AVX2 + FMA, and on builds that are neither x86-64 nor 64-bit
+// ARM, it falls back to matmul_f32_sequential, so callers need no check of their own.
 //
 // matmul_f32_packed is the single-thread version; matmul_f32_packed_parallel splits the work over threads
 // (several strategies, see PackedGemmBlocking::parallel).
@@ -11,7 +12,9 @@
 
 namespace mensurflow::cpu {
 
-// True when this CPU and OS can run the AVX2 + FMA kernel.
+// True when the packed kernel runs here: an x86-64 CPU and OS with AVX2 + FMA, or 64-bit ARM. Other
+// x86 code (pooling, exp, the optimizers) uses it as its AVX2 test; that code is compiled for x86
+// only, so on ARM it never runs.
 bool packed_gemm_supported();
 
 // Cache-block sizes of the packed kernels: an MC x KC block of A is meant to stay in L2, a KC x NC
@@ -34,7 +37,10 @@ struct PackedGemmBlocking {
                                        // 6x16 loop variants: 4/5 unrolled x2/x4, 6 broadcasts
                                        // pipelined a row ahead, 7 pipelined x2, 8/9 unrolled x2/x4
                                        // with a compiler fence, 10/11 pipelined x2/x4 with the fence
-                                       // (docs/MATMUL_OPTIMIZATION.md section 20)
+                                       // (docs/MATMUL_OPTIMIZATION.md section 20); 12 the 12x32
+                                       // AVX-512 kernel, the default on CPUs that have AVX-512 (on
+                                       // others 12 runs shape 0). On 64-bit ARM every shape is the
+                                       // 8x12 NEON kernel.
     std::int64_t scalar_pack = 0;      // 1 = use the scalar packers (to measure the AVX2 ones against)
     // Parallel version only:
     std::int64_t parallel = 0;   // strategy: 0 two parallel loops per step (shared packed A and B),
