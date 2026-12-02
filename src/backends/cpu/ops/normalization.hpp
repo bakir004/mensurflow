@@ -1,4 +1,4 @@
-// CPU layer_norm, rms_norm and batch_norm, forward and backward, float32.
+// CPU layer_norm, rms_norm, batch_norm and group_norm, forward and backward, float32.
 //
 // Layer and RMS norm see the input as `rows` independent lines of `width` contiguous elements.
 // Batch norm sees it as [n, c, s]: n samples, c channels, s contiguous spatial elements per
@@ -41,5 +41,26 @@ void batch_norm_backward_f32(const float* x, const float* dy, const float* w,
                              const float* running_mean, const float* running_var, float* dx,
                              float* dw, float* db, std::int64_t n, std::int64_t c, std::int64_t s,
                              bool training, float eps);
+
+// Group normalization of x = [n, c, s] (s contiguous spatial elements per channel) with `groups`
+// groups of c / groups consecutive channels: each (sample, group) is one contiguous line of
+// c / groups * s elements, normalized with its own mean and biased variance, then scaled and
+// shifted per channel. w and b have c entries and may be null (scale 1, shift 0). Instance
+// normalization is groups == c. The sequential and parallel versions give the same bits.
+void group_norm_f32_sequential(const float* x, const float* w, const float* b, float* y,
+                               std::int64_t n, std::int64_t c, std::int64_t s, std::int64_t groups,
+                               float eps);
+void group_norm_f32_parallel(const float* x, const float* w, const float* b, float* y,
+                             std::int64_t n, std::int64_t c, std::int64_t s, std::int64_t groups,
+                             float eps);
+
+// dx per line; dw and db (c entries each, either may be null when not wanted) sum over the samples
+// in sample order. The statistics are recomputed from x.
+void group_norm_backward_f32_sequential(const float* x, const float* dy, const float* w, float* dx,
+                                        float* dw, float* db, std::int64_t n, std::int64_t c,
+                                        std::int64_t s, std::int64_t groups, float eps);
+void group_norm_backward_f32_parallel(const float* x, const float* dy, const float* w, float* dx,
+                                      float* dw, float* db, std::int64_t n, std::int64_t c,
+                                      std::int64_t s, std::int64_t groups, float eps);
 
 } // namespace mensurflow::cpu

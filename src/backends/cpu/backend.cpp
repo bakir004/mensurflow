@@ -12,8 +12,10 @@
 #include "backends/cpu/ops/gemm/gemm_batched.hpp"
 #include "backends/cpu/ops/gemm/gemm_packed.hpp"
 #include "backends/cpu/ops/indexing/indexing.hpp"
+#include "backends/cpu/ops/indexing/scatter.hpp"
 #include "backends/cpu/ops/loss/loss.hpp"
 #include "backends/cpu/ops/movement/movement.hpp"
+#include "backends/cpu/ops/movement/shape.hpp"
 #include "backends/cpu/ops/normalization.hpp"
 #include "backends/cpu/ops/optimizer.hpp"
 #include "backends/cpu/ops/random/random.hpp"
@@ -831,6 +833,229 @@ void moment_backward_kernel(const OpArgs& args, Stream&) {
            x.shape().data(), x.dim(), args.axis, args.correction);
 }
 
+// ---- Shape, indexing and scatter (2026-11-20 plan) ----------------------------------------
+// Each of these kernels has a sequential and a parallel version; the build picks one, like conv2d.
+
+template <typename Fn> Fn pick(Fn sequential, Fn parallel) {
+    return use_parallel ? parallel : sequential;
+}
+
+// Ops hand sum_to_shape a contiguous input and an output viewed with the input's rank.
+void sum_to_shape_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& out = args.outputs[0];
+    pick(cpu::sum_to_shape_f32_sequential, cpu::sum_to_shape_f32_parallel)(
+        data<float>(x), data<float>(out), x.shape().data(), out.shape().data(), x.dim());
+}
+
+// flip, roll, repeat and reflect/replicate pad: x and out are viewed by the op as
+// [mapped dimensions..., inner] and the second input holds the maps of the mapped dimensions one
+// after another (out.size(d) entries for dimension d).
+void remap_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& out = args.outputs[0];
+    const int ndim = x.dim() - 1;
+    std::vector<const std::int64_t*> maps(static_cast<std::size_t>(ndim));
+    const std::int64_t* next = data<std::int64_t>(args.inputs[1]);
+    for (int d = 0; d < ndim; ++d) {
+        maps[static_cast<std::size_t>(d)] = next;
+        next += out.size(d);
+    }
+    cpu::Remap remap;
+    remap.ndim = ndim;
+    remap.in_shape = x.shape().data();
+    remap.out_shape = out.shape().data();
+    remap.maps = maps.data();
+    remap.inner = x.size(ndim);
+    pick(cpu::remap_f32_sequential, cpu::remap_f32_parallel)(data<float>(x), data<float>(out),
+                                                             remap);
+}
+
+template <bool Upper> void triangle_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const std::int64_t rows = x.size(-2);
+    const std::int64_t cols = x.size(-1);
+    const std::int64_t batch = rows * cols == 0 ? 0 : x.numel() / (rows * cols);
+    pick(cpu::triangle_f32_sequential, cpu::triangle_f32_parallel)(
+        data<float>(x), data<float>(args.outputs[0]), batch, rows, cols, args.diagonal, Upper);
+}
+
+// Inputs x and src (contiguous), or src alone for an output that starts as zeros (the gradient of
+// a view); src goes into the view of the output at args.view_offset with args.view_strides.
+void scatter_view_kernel(const OpArgs& args, Stream&) {
+    const Tensor& src = args.inputs.back();
+    const Tensor& out = args.outputs[0];
+    const float* x = args.inputs.size() > 1 ? data<float>(args.inputs[0]) : nullptr;
+    pick(cpu::scatter_view_f32_sequential, cpu::scatter_view_f32_parallel)(
+        x, data<float>(src), data<float>(out), out.numel(), args.view_offset, src.shape().data(),
+        args.view_strides.data(), src.dim());
+}
+
+void arange_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    if (out.dtype() == DType::I64) {
+        pick(cpu::arange_i64_sequential, cpu::arange_i64_parallel)(
+            data<std::int64_t>(out), out.numel(), static_cast<std::int64_t>(args.range_start),
+            static_cast<std::int64_t>(args.range_step));
+    } else {
+        pick(cpu::arange_f32_sequential, cpu::arange_f32_parallel)(
+            data<float>(out), out.numel(), args.range_start, args.range_step);
+    }
+}
+
+// Inputs: the gradient [outer, count, inner] and the 1-D indices; the output is x-shaped.
+void index_select_backward_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    const Lines l = lines_around(out, args.axis);
+    pick(cpu::index_add_f32_sequential, cpu::index_add_f32_parallel)(
+        data<float>(args.inputs[0]), data<std::int64_t>(args.inputs[1]), data<float>(out), l.outer,
+        l.length, args.inputs[1].numel(), l.inner);
+}
+
+// gather backward: inputs gradient (the index's shape) and index; the output is x-shaped zeros
+// with the gradient added at the gathered positions.
+void gather_backward_kernel(const OpArgs& args, Stream&) {
+    const Tensor& index = args.inputs[1];
+    const Tensor& out = args.outputs[0];
+    cpu::ScatterShape s;
+    s.ndim = out.dim();
+    s.axis = args.axis;
+    s.index_shape = index.shape().data();
+    s.out_shape = out.shape().data();
+    s.src_shape = index.shape().data();
+    pick(cpu::scatter_f32_sequential,
+         cpu::scatter_f32_parallel)(nullptr, data<std::int64_t>(index), data<float>(args.inputs[0]),
+                                    data<float>(out), s, cpu::ScatterReduce::Sum, true);
+}
+
+// Inputs x, index and src (contiguous); args.reduction is a cpu::ScatterReduce.
+void scatter_kernel(const OpArgs& args, Stream&) {
+    const Tensor& index = args.inputs[1];
+    const Tensor& src = args.inputs[2];
+    const Tensor& out = args.outputs[0];
+    cpu::ScatterShape s;
+    s.ndim = out.dim();
+    s.axis = args.axis;
+    s.index_shape = index.shape().data();
+    s.out_shape = out.shape().data();
+    s.src_shape = src.shape().data();
+    pick(cpu::scatter_f32_sequential, cpu::scatter_f32_parallel)(
+        data<float>(args.inputs[0]), data<std::int64_t>(index), data<float>(src), data<float>(out),
+        s, static_cast<cpu::ScatterReduce>(args.reduction), args.include_self);
+}
+
+// Inputs: x viewed as [rows, inner], the target row of each value row, values [count, inner].
+void index_put_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& rows_of = args.inputs[1];
+    pick(cpu::index_put_f32_sequential, cpu::index_put_f32_parallel)(
+        data<float>(x), data<std::int64_t>(rows_of), data<float>(args.inputs[2]),
+        data<float>(args.outputs[0]), x.size(0), rows_of.numel(), x.size(1), args.accumulate);
+}
+
+// Registered for Bool masks and for float32 (nonzero's selection); the output is the I64 block
+// offsets (see cpu::count_selected_*).
+void count_selected_kernel(const OpArgs& args, Stream&) {
+    const Tensor& mask = args.inputs[0];
+    std::int64_t* offsets = data<std::int64_t>(args.outputs[0]);
+    if (mask.dtype() == DType::F32) {
+        pick(cpu::count_selected_f32_sequential,
+             cpu::count_selected_f32_parallel)(data<float>(mask), mask.numel(), offsets);
+    } else {
+        pick(cpu::count_selected_u8_sequential,
+             cpu::count_selected_u8_parallel)(data<std::uint8_t>(mask), mask.numel(), offsets);
+    }
+}
+
+// Inputs x, mask (same shape) and the block offsets.
+void masked_select_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    pick(cpu::masked_select_f32_sequential, cpu::masked_select_f32_parallel)(
+        data<float>(x), data<std::uint8_t>(args.inputs[1]), data<std::int64_t>(args.inputs[2]),
+        data<float>(args.outputs[0]), x.numel());
+}
+
+// Inputs x, mask (same shape), source and the block offsets.
+void masked_scatter_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    pick(cpu::masked_scatter_f32_sequential, cpu::masked_scatter_f32_parallel)(
+        data<float>(x), data<std::uint8_t>(args.inputs[1]), data<float>(args.inputs[2]),
+        data<std::int64_t>(args.inputs[3]), data<float>(args.outputs[0]), x.numel());
+}
+
+// Inputs x (Bool or float32) and its block offsets; the output is [count, x.dim()] I64.
+void nonzero_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const std::int64_t* offsets = data<std::int64_t>(args.inputs[1]);
+    std::int64_t* out = data<std::int64_t>(args.outputs[0]);
+    if (x.dtype() == DType::F32) {
+        pick(cpu::nonzero_f32_sequential,
+             cpu::nonzero_f32_parallel)(data<float>(x), x.shape().data(), x.dim(), offsets, out);
+    } else {
+        pick(cpu::nonzero_u8_sequential, cpu::nonzero_u8_parallel)(
+            data<std::uint8_t>(x), x.shape().data(), x.dim(), offsets, out);
+    }
+}
+
+void hardmax_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Lines l = lines_around(x, args.axis);
+    pick(cpu::hardmax_f32_sequential, cpu::hardmax_f32_parallel)(
+        data<float>(x), data<float>(args.outputs[0]), l.outer, l.length, l.inner);
+}
+
+void randperm_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    pick(cpu::randperm_i64_sequential, cpu::randperm_i64_parallel)(data<std::int64_t>(out),
+                                                                   out.numel(), args.seed);
+}
+
+// Output: a float32 scalar, the p-norm of the input (p = args.norm_type).
+void gradient_norm_kernel(const OpArgs& args, Stream&) {
+    const Tensor& g = args.inputs[0];
+    *data<float>(args.outputs[0]) =
+        pick(cpu::gradient_norm_f32_sequential,
+             cpu::gradient_norm_f32_parallel)(data<float>(g), g.numel(), args.norm_type);
+}
+
+void gradient_scale_kernel(const OpArgs& args, Stream&) {
+    const Tensor& g = args.inputs[0];
+    pick(cpu::gradient_scale_f32_sequential, cpu::gradient_scale_f32_parallel)(
+        data<float>(g), data<float>(args.outputs[0]), g.numel(), args.alpha);
+}
+
+// Group norm sees x as [n, c, s]. Optional weight and bias come as the second and third inputs
+// when the op has them; an empty (0-element) tensor stands for "none".
+const float* optional_data(const OpArgs& args, std::size_t i) {
+    return args.inputs.size() > i && args.inputs[i].numel() > 0 ? data<float>(args.inputs[i])
+                                                                : nullptr;
+}
+
+void group_norm_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const std::int64_t n = x.size(0);
+    const std::int64_t c = x.size(1);
+    const std::int64_t s = n * c == 0 ? 0 : x.numel() / (n * c);
+    pick(cpu::group_norm_f32_sequential, cpu::group_norm_f32_parallel)(
+        data<float>(x), optional_data(args, 1), optional_data(args, 2),
+        data<float>(args.outputs[0]), n, c, s, args.groups, args.epsilon);
+}
+
+// Inputs x, the output gradient and the (optional) weight; outputs dx, dw and db (each of dw and
+// db may be empty when not wanted).
+void group_norm_backward_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const std::int64_t n = x.size(0);
+    const std::int64_t c = x.size(1);
+    const std::int64_t s = n * c == 0 ? 0 : x.numel() / (n * c);
+    auto output = [&](std::size_t i) {
+        return args.outputs[i].numel() > 0 ? data<float>(args.outputs[i]) : nullptr;
+    };
+    pick(cpu::group_norm_backward_f32_sequential, cpu::group_norm_backward_f32_parallel)(
+        data<float>(x), data<float>(args.inputs[1]), optional_data(args, 2),
+        data<float>(args.outputs[0]), output(1), output(2), n, c, s, args.groups, args.epsilon);
+}
+
 class CpuBackend final : public Backend {
   public:
     DeviceType type() const override { return DeviceType::CPU; }
@@ -973,6 +1198,37 @@ class CpuBackend final : public Backend {
         add(OpId::BatchNorm, batch_norm_kernel);
         add(OpId::BatchNormBackward, batch_norm_backward_kernel);
         register_reduction_conv_kernels(dispatcher);
+
+        add(OpId::SumToShape, sum_to_shape_kernel);
+        add(OpId::GatherBackward, gather_backward_kernel);
+        add(OpId::IndexSelectBackward, index_select_backward_kernel);
+        for (OpId op :
+             {OpId::Flip, OpId::Roll, OpId::Repeat, OpId::PadReflect, OpId::PadReplicate}) {
+            add(op, remap_kernel);
+        }
+        add(OpId::Tril, triangle_kernel<false>);
+        add(OpId::Triu, triangle_kernel<true>);
+        for (OpId op : {OpId::SelectScatter, OpId::SliceScatter, OpId::DiagonalScatter}) {
+            add(op, scatter_view_kernel);
+        }
+        add(OpId::Arange, arange_kernel);
+        dispatcher.register_kernel({OpId::Arange, DeviceType::CPU, DType::I64}, arange_kernel);
+        add(OpId::Scatter, scatter_kernel);
+        add(OpId::ScatterReduce, scatter_kernel);
+        add(OpId::IndexPut, index_put_kernel);
+        add(OpId::CountSelected, count_selected_kernel);
+        dispatcher.register_kernel({OpId::CountSelected, DeviceType::CPU, DType::Bool},
+                                   count_selected_kernel);
+        add(OpId::MaskedSelect, masked_select_kernel);
+        add(OpId::MaskedScatter, masked_scatter_kernel);
+        add(OpId::Nonzero, nonzero_kernel);
+        dispatcher.register_kernel({OpId::Nonzero, DeviceType::CPU, DType::Bool}, nonzero_kernel);
+        add(OpId::Hardmax, hardmax_kernel);
+        dispatcher.register_kernel({OpId::Randperm, DeviceType::CPU, DType::I64}, randperm_kernel);
+        add(OpId::GradientNorm, gradient_norm_kernel);
+        add(OpId::GradientScale, gradient_scale_kernel);
+        add(OpId::GroupNorm, group_norm_kernel);
+        add(OpId::GroupNormBackward, group_norm_backward_kernel);
     }
 
   private:

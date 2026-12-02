@@ -273,6 +273,60 @@ const char* op_name(OpId op) {
         return "segment_reduce_backward";
     case OpId::PairwiseDistanceFinish:
         return "pairwise_distance_finish";
+    case OpId::SumToShape:
+        return "sum_to_shape";
+    case OpId::GatherBackward:
+        return "gather_backward";
+    case OpId::IndexSelectBackward:
+        return "index_select_backward";
+    case OpId::Flip:
+        return "flip";
+    case OpId::Roll:
+        return "roll";
+    case OpId::Repeat:
+        return "repeat";
+    case OpId::PadReflect:
+        return "pad_reflect";
+    case OpId::PadReplicate:
+        return "pad_replicate";
+    case OpId::Tril:
+        return "tril";
+    case OpId::Triu:
+        return "triu";
+    case OpId::SelectScatter:
+        return "select_scatter";
+    case OpId::SliceScatter:
+        return "slice_scatter";
+    case OpId::DiagonalScatter:
+        return "diagonal_scatter";
+    case OpId::Arange:
+        return "arange";
+    case OpId::Scatter:
+        return "scatter";
+    case OpId::ScatterReduce:
+        return "scatter_reduce";
+    case OpId::IndexPut:
+        return "index_put";
+    case OpId::CountSelected:
+        return "count_selected";
+    case OpId::MaskedSelect:
+        return "masked_select";
+    case OpId::MaskedScatter:
+        return "masked_scatter";
+    case OpId::Nonzero:
+        return "nonzero";
+    case OpId::Hardmax:
+        return "hardmax";
+    case OpId::Randperm:
+        return "randperm";
+    case OpId::GradientNorm:
+        return "gradient_norm";
+    case OpId::GradientScale:
+        return "gradient_scale";
+    case OpId::GroupNorm:
+        return "group_norm";
+    case OpId::GroupNormBackward:
+        return "group_norm_backward";
     }
     throw std::invalid_argument("invalid OpId");
 }
@@ -378,7 +432,8 @@ void run_on(OpId op, const OpArgs& args, Device target, Device data_device) {
 } // namespace
 
 void dispatch(OpId op, const OpArgs& args, Execution execution) {
-    const bool factory = op == OpId::Uniform || op == OpId::Normal || op == OpId::Bernoulli;
+    const bool factory = op == OpId::Uniform || op == OpId::Normal || op == OpId::Bernoulli ||
+                         op == OpId::Arange || op == OpId::Randperm;
     if (args.inputs.empty() && (!factory || args.outputs.empty())) {
         throw std::invalid_argument(std::string(op_name(op)) + ": no input tensors");
     }

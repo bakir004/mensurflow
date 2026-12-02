@@ -8,8 +8,10 @@
 #include "backends/cpu/ops/optimizer.hpp"
 
 #include "backends/cpu/ops/gemm/gemm_packed.hpp"
+#include "backends/cpu/parallel.hpp"
 #include "backends/cpu/threads.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 
@@ -233,6 +235,114 @@ void adam_f32(float* p, const float* g, float* m, float* v, std::int64_t n, floa
     } else {
         adam_portable<false>(p, g, m, v, n, c);
     }
+}
+
+// ------------------------------------------------------------------ gradient clipping
+
+namespace {
+
+constexpr std::int64_t norm_block = 1 << 14;
+
+// Sums of squares (p = 2) or absolute values (p = 1) over [begin, end): eight float lanes over
+// stretches of 1024 elements (so a lane adds at most 128 terms in float, and the compiler can
+// keep the lanes in vector registers), each stretch added to a double total.
+template <bool Squares> double lane_sum(const float* g, std::int64_t begin, std::int64_t end) {
+    constexpr std::int64_t lanes = 8;
+    constexpr std::int64_t stretch = 1024;
+    double total = 0.0;
+    for (std::int64_t s = begin; s < end; s += stretch) {
+        const std::int64_t e = std::min(end, s + stretch);
+        float acc[lanes] = {};
+        std::int64_t i = s;
+        for (; i + lanes <= e; i += lanes) {
+            for (std::int64_t k = 0; k < lanes; ++k) {
+                const float v = g[i + k];
+                acc[k] += Squares ? v * v : std::fabs(v);
+            }
+        }
+        for (; i < e; ++i) {
+            const float v = g[i];
+            acc[0] += Squares ? v * v : std::fabs(v);
+        }
+        for (std::int64_t k = 0; k < lanes; ++k) {
+            total += static_cast<double>(acc[k]);
+        }
+    }
+    return total;
+}
+
+// The p-th power sum of |g| over [begin, end), or the largest |g| for p = infinity.
+double power_sum(const float* g, std::int64_t begin, std::int64_t end, double p) {
+    double sum = 0.0;
+    if (std::isinf(p)) {
+        for (std::int64_t i = begin; i < end; ++i) {
+            const double v = std::fabs(static_cast<double>(g[i]));
+            sum = v > sum || std::isnan(v) ? (std::isnan(sum) ? sum : v) : sum;
+        }
+    } else if (p == 2.0) {
+        sum = lane_sum<true>(g, begin, end);
+    } else if (p == 1.0) {
+        sum = lane_sum<false>(g, begin, end);
+    } else {
+        for (std::int64_t i = begin; i < end; ++i) {
+            sum += std::pow(std::fabs(static_cast<double>(g[i])), p);
+        }
+    }
+    return sum;
+}
+
+float gradient_norm(bool parallel, const float* g, std::int64_t n, double p) {
+    const bool infinity = std::isinf(p);
+    auto map = [&](std::int64_t begin, std::int64_t end) { return power_sum(g, begin, end, p); };
+    auto combine = [infinity](double a, double b) {
+        if (!infinity) {
+            return a + b;
+        }
+        return std::isnan(a) || b > a || std::isnan(b) ? (std::isnan(a) ? a : b) : a;
+    };
+    double total = 0.0;
+    if (parallel) {
+        total = parallel_reduce(n, norm_block, 0.0, map, combine, 2);
+    } else {
+        for (std::int64_t begin = 0; begin < n; begin += norm_block) {
+            total = combine(total, map(begin, std::min(n, begin + norm_block)));
+        }
+    }
+    if (infinity || p == 1.0) {
+        return static_cast<float>(total);
+    }
+    return static_cast<float>(p == 2.0 ? std::sqrt(total) : std::pow(total, 1.0 / p));
+}
+
+void gradient_scale(bool parallel, const float* g, float* out, std::int64_t n, float scale) {
+    auto body = [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t i = begin; i < end; ++i) {
+            out[i] = g[i] * scale;
+        }
+    };
+    if (parallel) {
+        parallel_for(n, parallel_threshold, body);
+    } else if (n > 0) {
+        body(0, n);
+    }
+}
+
+} // namespace
+
+float gradient_norm_f32_sequential(const float* g, std::int64_t n, double norm_type) {
+    return gradient_norm(false, g, n, norm_type);
+}
+
+float gradient_norm_f32_parallel(const float* g, std::int64_t n, double norm_type) {
+    return gradient_norm(true, g, n, norm_type);
+}
+
+void gradient_scale_f32_sequential(const float* g, float* out, std::int64_t n, float scale) {
+    gradient_scale(false, g, out, n, scale);
+}
+
+void gradient_scale_f32_parallel(const float* g, float* out, std::int64_t n, float scale) {
+    gradient_scale(true, g, out, n, scale);
 }
 
 } // namespace mensurflow::cpu

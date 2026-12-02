@@ -1,4 +1,5 @@
-// Validation, dispatch and gradient recording for seeded RNG and dropout.
+// Validation, dispatch and gradient recording for seeded RNG and dropout, randperm, and the
+// Xavier / He initializers built on uniform and normal.
 #include "mensurflow/ops/random.hpp"
 
 #include "core/autograd.hpp"
@@ -64,6 +65,117 @@ Tensor bernoulli(Shape shape, float probability, std::uint64_t seed, std::uint64
     require_probability(probability, "bernoulli");
     return random_op(detail::OpId::Bernoulli, std::move(shape), probability, 0.0f, seed, offset,
                      execution);
+}
+
+Tensor randperm(std::int64_t n, std::uint64_t seed, Execution execution) {
+    if (n < 0) {
+        throw std::invalid_argument("randperm: n must be non-negative, got " + std::to_string(n));
+    }
+    Tensor out = Tensor::empty({n}, DType::I64);
+    detail::OpArgs args{{}, {out}};
+    args.seed = seed;
+    detail::dispatch(detail::OpId::Randperm, args, execution);
+    return out;
+}
+
+Fans fans(const Shape& shape) {
+    validate_shape(shape);
+    if (shape.size() < 2) {
+        throw std::invalid_argument("fans: the fan of a tensor of rank " +
+                                    std::to_string(shape.size()) +
+                                    " is not defined (needs rank 2 or more)");
+    }
+    std::int64_t receptive = 1;
+    for (std::size_t d = 2; d < shape.size(); ++d) {
+        receptive *= shape[d];
+    }
+    return {shape[1] * receptive, shape[0] * receptive};
+}
+
+namespace {
+
+// The gain in double, so the initializers round their scale only once.
+double gain_of(Nonlinearity nonlinearity, float param) {
+    switch (nonlinearity) {
+    case Nonlinearity::Linear:
+    case Nonlinearity::Sigmoid:
+        return 1.0;
+    case Nonlinearity::Tanh:
+        return 5.0 / 3.0;
+    case Nonlinearity::Relu:
+        return std::sqrt(2.0);
+    case Nonlinearity::LeakyRelu:
+        if (!std::isfinite(param)) {
+            throw std::invalid_argument("calculate_gain: the negative slope must be finite");
+        }
+        return std::sqrt(2.0 / (1.0 + static_cast<double>(param) * param));
+    case Nonlinearity::Selu:
+        return 0.75;
+    }
+    throw std::invalid_argument("calculate_gain: invalid nonlinearity");
+}
+
+} // namespace
+
+float calculate_gain(Nonlinearity nonlinearity, float param) {
+    return static_cast<float>(gain_of(nonlinearity, param));
+}
+
+namespace {
+
+// Uniform in [-bound, bound) or normal with standard deviation `spread`; a shape without elements
+// has nothing to draw (its fan may be zero).
+Tensor initialize(Shape shape, bool uniform_values, double spread, std::uint64_t seed,
+                  std::uint64_t offset, Execution execution, const char* op) {
+    if (!std::isfinite(spread) || spread < 0.0) {
+        throw std::invalid_argument(std::string(op) + ": the gain must be finite and >= 0");
+    }
+    if (numel(shape) == 0) {
+        return Tensor::empty(std::move(shape), DType::F32);
+    }
+    const auto s = static_cast<float>(spread);
+    return uniform_values ? uniform(std::move(shape), -s, s, seed, offset, execution)
+                          : normal(std::move(shape), 0.0f, s, seed, offset, execution);
+}
+
+double xavier_spread(const Shape& shape, float gain, double numerator) {
+    const Fans f = fans(shape);
+    const std::int64_t total = f.in + f.out;
+    return total == 0 ? 0.0 : gain * std::sqrt(numerator / static_cast<double>(total));
+}
+
+double kaiming_spread(const Shape& shape, float a, FanMode mode, Nonlinearity nonlinearity,
+                      double numerator) {
+    const Fans f = fans(shape);
+    const std::int64_t fan = mode == FanMode::FanIn ? f.in : f.out;
+    return fan == 0 ? 0.0
+                    : gain_of(nonlinearity, a) * std::sqrt(numerator / static_cast<double>(fan));
+}
+
+} // namespace
+
+Tensor xavier_uniform(Shape shape, float gain, std::uint64_t seed, std::uint64_t offset,
+                      Execution execution) {
+    const double bound = xavier_spread(shape, gain, 6.0);
+    return initialize(std::move(shape), true, bound, seed, offset, execution, "xavier_uniform");
+}
+
+Tensor xavier_normal(Shape shape, float gain, std::uint64_t seed, std::uint64_t offset,
+                     Execution execution) {
+    const double stddev = xavier_spread(shape, gain, 2.0);
+    return initialize(std::move(shape), false, stddev, seed, offset, execution, "xavier_normal");
+}
+
+Tensor kaiming_uniform(Shape shape, float a, FanMode mode, Nonlinearity nonlinearity,
+                       std::uint64_t seed, std::uint64_t offset, Execution execution) {
+    const double bound = kaiming_spread(shape, a, mode, nonlinearity, 3.0);
+    return initialize(std::move(shape), true, bound, seed, offset, execution, "kaiming_uniform");
+}
+
+Tensor kaiming_normal(Shape shape, float a, FanMode mode, Nonlinearity nonlinearity,
+                      std::uint64_t seed, std::uint64_t offset, Execution execution) {
+    const double stddev = kaiming_spread(shape, a, mode, nonlinearity, 1.0);
+    return initialize(std::move(shape), false, stddev, seed, offset, execution, "kaiming_normal");
 }
 
 DropoutResult dropout(const Tensor& x, float probability, bool training, std::uint64_t seed,

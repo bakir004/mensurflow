@@ -75,6 +75,25 @@ class Tensor {
     // Insert a size-1 dimension at position d, e.g. [3] -> unsqueeze(1) -> [3, 1].
     Tensor unsqueeze(int d) const;
 
+    // Remove dimension d if its size is 1, e.g. [3, 1, 4] -> squeeze(1) -> [3, 4]; a dimension of
+    // another size is left as it is (as torch.squeeze). Negative d counts from the end.
+    Tensor squeeze(int d) const;
+
+    // Remove every dimension of size 1: [1, 3, 1] -> [3]; a tensor of only such dimensions becomes
+    // a 0-d scalar.
+    Tensor squeeze() const;
+
+    // The slice at `index` of dimension d, with that dimension removed, like x[:, index]:
+    // [3, 4].select(1, 2) has shape [3]. Negative d and index count from the end; an index out of
+    // range throws invalid_argument.
+    Tensor select(int d, std::int64_t index) const;
+
+    // The diagonal of dimensions d0 and d1 (which must differ), as the last dimension of a view
+    // whose other dimensions are the remaining ones in order, like torch.diagonal. offset > 0
+    // selects a diagonal above the main one, offset < 0 one below; a diagonal that misses the
+    // matrix is empty.
+    Tensor diagonal(std::int64_t offset = 0, int d0 = 0, int d1 = 1) const;
+
     // Same elements in a new shape; one dimension may be -1 (inferred). Requires a contiguous
     // tensor, since otherwise the new shape cannot be expressed with strides alone.
     Tensor view(Shape shape) const;

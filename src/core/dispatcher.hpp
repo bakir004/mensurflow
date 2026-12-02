@@ -152,7 +152,34 @@ enum class OpId {
     UpsampleBilinear2dBackward,
     SegmentReduce,
     SegmentReduceBackward,
-    PairwiseDistanceFinish
+    PairwiseDistanceFinish,
+    SumToShape,
+    GatherBackward,
+    IndexSelectBackward,
+    Flip,
+    Roll,
+    Repeat,
+    PadReflect,
+    PadReplicate,
+    Tril,
+    Triu,
+    SelectScatter,
+    SliceScatter,
+    DiagonalScatter,
+    Arange,
+    Scatter,
+    ScatterReduce,
+    IndexPut,
+    CountSelected,
+    MaskedSelect,
+    MaskedScatter,
+    Nonzero,
+    Hardmax,
+    Randperm,
+    GradientNorm,
+    GradientScale,
+    GroupNorm,
+    GroupNormBackward
 };
 
 const char* op_name(OpId op);
@@ -219,9 +246,8 @@ struct OpArgs {
     // Counter-based random generation: offset counts output elements, not threads.
     std::uint64_t seed = 0;
     std::uint64_t offset = 0;
-    bool training = true;  // Dropout: eval mode is the identity.
-    int reduction = 0;     // Losses: 0 none, 1 sum, 2 mean (the order of mensurflow::Reduction).
-    // Convolution with dilation or groups: {dilation_h, dilation_w} and the group count.
+    // Convolution with dilation or groups: {dilation_h, dilation_w} and the group count (also
+    // group_norm's number of channel groups).
     std::vector<std::int64_t> dilation{};
     std::int64_t groups = 1;
     double order = 2.0;         // norm / normalize: p (infinity for the max norm)
@@ -229,6 +255,21 @@ struct OpArgs {
     bool reverse = false;       // cumsum: suffix sums (the backward pass)
     bool align_corners = false; // bilinear upsampling
     int segment_op = 0;         // segment reductions: 0 sum, 1 max, 2 min, 3 prod
+    bool training = true; // Dropout: eval mode is the identity.
+    // Losses: 0 none, 1 sum, 2 mean (the order of mensurflow::Reduction). scatter_reduce: the
+    // cpu::ScatterReduce value.
+    int reduction = 0;
+    bool include_self = true; // scatter_reduce: whether x takes part in the reduction.
+    bool accumulate = false;  // index_put: add the values instead of overwriting.
+    // tril / triu: the diagonal that bounds the kept triangle (0 the main one, > 0 above it).
+    std::int64_t diagonal = 0;
+    // select_scatter, slice_scatter, diagonal_scatter: where src goes in the output, as a strided
+    // view of it (first element and strides, in elements; the view has src's shape).
+    std::int64_t view_offset = 0;
+    std::vector<std::int64_t> view_strides{};
+    double range_start = 0.0; // arange: the first value and the step, in double.
+    double range_step = 1.0;
+    double norm_type = 2.0;  // clip_grad_norm: the p of the p-norm (infinity allowed).
     TuningConfig tuning{}; // Set by dispatch() from the active tuner; only tunable kernels read it.
 };
 

@@ -65,8 +65,10 @@ add_library(mensurflow
     src/backends/cpu/ops/elementwise/elementwise.cpp
     src/backends/cpu/ops/elementwise/cast.cpp
     src/backends/cpu/ops/indexing/indexing.cpp
+    src/backends/cpu/ops/indexing/scatter.cpp
     src/backends/cpu/ops/loss/loss.cpp
     src/backends/cpu/ops/movement/movement.cpp
+    src/backends/cpu/ops/movement/shape.cpp
     src/backends/cpu/ops/random/random.cpp
     src/backends/cpu/ops/reduction/reduction.cpp
     src/backends/cpu/ops/softmax/softmax.cpp
@@ -163,6 +165,7 @@ mensurflow_add_test(device_test tests/core/device_test.cpp)
 mensurflow_add_test(shape_test tests/core/shape_test.cpp)
 mensurflow_add_test(tensor_test tests/core/tensor_test.cpp)
 mensurflow_add_test(view_test tests/core/view_test.cpp)
+mensurflow_add_test(autograd_test tests/core/autograd_test.cpp)
 mensurflow_add_test(device_selection_test tests/core/device_selection_test.cpp)
 mensurflow_add_test(dispatcher_test tests/core/dispatcher_test.cpp)
 mensurflow_add_test(tuning_test tests/core/tuning_test.cpp)
@@ -207,6 +210,9 @@ mensurflow_add_test(pool_upsample_test tests/ops/pool_upsample_test.cpp)
 mensurflow_add_test(conv_grouped_test tests/ops/conv_grouped_test.cpp)
 mensurflow_add_test(segment_test tests/ops/segment_test.cpp)
 mensurflow_add_test(einsum_test tests/ops/einsum_test.cpp)
+mensurflow_add_test(shape_ops_test tests/ops/shape_ops_test.cpp)
+mensurflow_add_test(scatter_masked_test tests/ops/scatter_masked_test.cpp)
+mensurflow_add_test(training_ops_test tests/ops/training_ops_test.cpp)
 
 # Benchmarks are not tests: run them by hand, e.g. ./elementwise_benchmark.
 # The shared harness every benchmark uses (timing, checks, header, table): benchmarks/bench.hpp.
@@ -327,6 +333,7 @@ mensurflow_add_benchmark(random_indexing_benchmark benchmarks/random_indexing_be
 mensurflow_add_benchmark(softmax_loss_benchmark benchmarks/softmax_loss_benchmark.cpp)
 mensurflow_add_benchmark(axis_ops_benchmark benchmarks/blas/axis_ops_benchmark.cpp)
 mensurflow_add_benchmark(conv_extra_benchmark benchmarks/conv/conv_extra_benchmark.cpp)
+mensurflow_add_benchmark(shape_indexing_benchmark benchmarks/shape_indexing_benchmark.cpp)
 
 # LibTorch from a CPU PyTorch wheel is an optional native reference, not a core dependency.
 # Configure a separate build directory with Torch's CMake prefix when enabling this target.

@@ -1,9 +1,15 @@
-// Validation and dispatch for one-hot labels and embedding lookup/scatter-add.
+// Validation, dispatch and autograd for one-hot labels, embedding lookup/scatter-add, arange, the
+// scatter family, index_put, the *_scatter ops, boolean masks, nonzero and hardmax.
 #include "mensurflow/ops/indexing.hpp"
 
+#include "backends/cpu/ops/indexing/scatter.hpp"
 #include "core/autograd.hpp"
 #include "core/dispatcher.hpp"
+#include "mensurflow/ops/elementwise.hpp"
+#include "mensurflow/ops/movement.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -70,8 +76,8 @@ Tensor embedding(const Tensor& weight, const Tensor& indices, Execution executio
     Shape shape = indices.shape();
     shape.push_back(weight.size(1));
     Tensor out = Tensor::empty(shape, weight.dtype(), weight.device());
-    detail::dispatch(detail::OpId::Embedding,
-                     {{weight.contiguous(), indices.contiguous()}, {out}}, execution);
+    detail::dispatch(detail::OpId::Embedding, {{weight.contiguous(), indices.contiguous()}, {out}},
+                     execution);
     if (weight.requires_grad() && detail::autograd::enabled()) {
         // Tensor copies share storage. Save independent IDs so edits after forward cannot move
         // gradients into different rows when backward eventually runs.
@@ -107,6 +113,605 @@ Tensor embedding_backward(const Tensor& gradient, const Tensor& indices,
     Tensor out = Tensor::empty({num_embeddings, gradient.size(-1)}, DType::F32, gradient.device());
     detail::dispatch(detail::OpId::EmbeddingBackward,
                      {{gradient.contiguous(), indices.contiguous()}, {out}}, execution);
+    return out;
+}
+
+// ---- arange ----------------------------------------------------------------------------------
+
+Tensor arange(double start, double end, double step, DType dtype, Execution execution) {
+    if (!std::isfinite(start) || !std::isfinite(end) || !std::isfinite(step)) {
+        throw std::invalid_argument("arange: start, end and step must be finite");
+    }
+    if (step == 0.0) {
+        throw std::invalid_argument("arange: step must be nonzero");
+    }
+    if ((end - start) * step < 0.0) {
+        throw std::invalid_argument("arange: step " + std::to_string(step) +
+                                    " does not lead from " + std::to_string(start) + " to " +
+                                    std::to_string(end));
+    }
+    if (dtype != DType::F32 && dtype != DType::I64) {
+        throw std::invalid_argument(std::string("arange: dtype must be f32 or i64, got ") +
+                                    dtype_name(dtype));
+    }
+    if (dtype == DType::I64 &&
+        (std::trunc(start) != start || std::trunc(end) != end || std::trunc(step) != step)) {
+        throw std::invalid_argument("arange: i64 needs integral start, end and step");
+    }
+    const double count = std::ceil((end - start) / step);
+    if (count > 9.0e15) {
+        throw std::invalid_argument("arange: too many elements");
+    }
+    Tensor out = Tensor::empty({static_cast<std::int64_t>(count)}, dtype);
+    detail::OpArgs args{{}, {out}};
+    args.range_start = start;
+    args.range_step = step;
+    detail::dispatch(detail::OpId::Arange, args, execution);
+    return out;
+}
+
+Tensor arange(double end, DType dtype, Execution execution) {
+    return arange(0.0, end, 1.0, dtype, execution);
+}
+
+// ---- scatter family --------------------------------------------------------------------------
+
+namespace {
+
+void require_values(const Tensor& t, const Tensor& like, const char* op, const char* what) {
+    if (!t.defined()) {
+        throw std::invalid_argument(std::string(op) + ": undefined " + what);
+    }
+    if (t.dtype() != DType::F32) {
+        throw std::invalid_argument(std::string(op) + ": " + what + " must be F32, got " +
+                                    dtype_name(t.dtype()));
+    }
+    if (t.device() != like.device()) {
+        throw std::invalid_argument(std::string(op) + ": tensors must be on the same device");
+    }
+}
+
+int checked_axis(int axis, int ndim, const char* op) {
+    const int out = axis < 0 ? axis + ndim : axis;
+    if (ndim == 0 || out < 0 || out >= ndim) {
+        throw std::invalid_argument(std::string(op) + ": axis " + std::to_string(axis) +
+                                    " is out of range for a " + std::to_string(ndim) + "-d tensor");
+    }
+    return out;
+}
+
+Tensor copy_of(const Tensor& t) {
+    Tensor copy = Tensor::empty(t.shape(), t.dtype(), t.device());
+    copy.copy_from(t);
+    return copy;
+}
+
+// A float32 0/1 tensor of a Bool mask.
+Tensor as_float(const Tensor& mask) {
+    const Tensor one = Tensor::ones({}, DType::F32, mask.device());
+    const Tensor zero = Tensor::zeros({}, DType::F32, mask.device());
+    return where(mask, one, zero);
+}
+
+// The gradient of src for a scatter whose index covers only the leading part of src: the gathered
+// gradient, padded with zeros to src's shape.
+Tensor src_gradient(const Tensor& gathered, const Shape& src_shape) {
+    if (gathered.shape() == src_shape) {
+        return gathered;
+    }
+    std::vector<std::int64_t> padding;
+    for (std::size_t d = src_shape.size(); d-- > 0;) {
+        padding.insert(padding.end(), {0, src_shape[d] - gathered.size(static_cast<int>(d))});
+    }
+    return pad(gathered, padding);
+}
+
+// Validates a scatter (index rank and sizes, index values) and returns the normalized axis.
+int check_scatter(const Tensor& x, int axis, const Tensor& index, const Tensor& src,
+                  const char* op) {
+    require_values(x, x, op, "input");
+    require_indices(index, op);
+    require_values(src, x, op, "src");
+    if (index.device() != x.device()) {
+        throw std::invalid_argument(std::string(op) + ": tensors must be on the same device");
+    }
+    const int dim = checked_axis(axis, x.dim(), op);
+    if (index.dim() != x.dim() || src.dim() != x.dim()) {
+        throw std::invalid_argument(std::string(op) + ": input " + to_string(x.shape()) +
+                                    ", index " + to_string(index.shape()) + " and src " +
+                                    to_string(src.shape()) + " must have the same rank");
+    }
+    for (int d = 0; d < x.dim(); ++d) {
+        if (index.size(d) > src.size(d) || (d != dim && index.size(d) > x.size(d))) {
+            throw std::invalid_argument(std::string(op) + ": index " + to_string(index.shape()) +
+                                        " is larger than src " + to_string(src.shape()) +
+                                        " or input " + to_string(x.shape()) + " in dimension " +
+                                        std::to_string(d));
+        }
+    }
+    validate_indices(index, x.size(dim), op);
+    return dim;
+}
+
+Tensor run_scatter(detail::OpId op, const Tensor& x, int dim, const Tensor& index,
+                   const Tensor& src, cpu::ScatterReduce reduce, bool include_self,
+                   Execution execution) {
+    Tensor out = Tensor::empty(x.shape(), x.dtype(), x.device());
+    if (out.numel() == 0) {
+        return out;
+    }
+    detail::OpArgs args{{x.contiguous(), index.contiguous(), src.contiguous()}, {out}};
+    args.axis = dim;
+    args.reduction = static_cast<int>(reduce);
+    args.include_self = include_self;
+    detail::dispatch(op, args, execution);
+    return out;
+}
+
+} // namespace
+
+Tensor scatter(const Tensor& x, int axis, const Tensor& index, const Tensor& src,
+               Execution execution) {
+    const int dim = check_scatter(x, axis, index, src, "scatter");
+    Tensor out = run_scatter(detail::OpId::Scatter, x, dim, index, src, cpu::ScatterReduce::Assign,
+                             true, execution);
+    if (detail::autograd::enabled() && (x.requires_grad() || src.requires_grad())) {
+        const Tensor saved = copy_of(index);
+        detail::AutogradAccess::record(
+            out, {x, src}, [x, src, saved, dim, execution](const Tensor& g) {
+                detail::autograd::NoGradGuard guard;
+                if (x.requires_grad()) { // the written elements no longer depend on x
+                    detail::autograd::propagate(x, scatter(g, dim, saved, 0.0f, execution));
+                }
+                if (src.requires_grad()) {
+                    detail::autograd::propagate(src,
+                                                src_gradient(gather(g, saved, dim), src.shape()));
+                }
+            });
+    }
+    return out;
+}
+
+Tensor scatter(const Tensor& x, int axis, const Tensor& index, float value, Execution execution) {
+    require_values(x, x, "scatter", "input");
+    require_indices(index, "scatter");
+    return scatter(x, axis, index, Tensor::full(index.shape(), value, DType::F32, x.device()),
+                   execution);
+}
+
+Tensor scatter_reduce(const Tensor& x, int axis, const Tensor& index, const Tensor& src,
+                      ScatterReduction reduce, bool include_self, Execution execution) {
+    const int dim = check_scatter(x, axis, index, src, "scatter_reduce");
+    const cpu::ScatterReduce kernel_reduce = [reduce] {
+        switch (reduce) {
+        case ScatterReduction::Sum:
+            return cpu::ScatterReduce::Sum;
+        case ScatterReduction::Prod:
+            return cpu::ScatterReduce::Prod;
+        case ScatterReduction::Mean:
+            return cpu::ScatterReduce::Mean;
+        case ScatterReduction::Amax:
+            return cpu::ScatterReduce::Amax;
+        case ScatterReduction::Amin:
+            return cpu::ScatterReduce::Amin;
+        }
+        throw std::invalid_argument("scatter_reduce: invalid reduction");
+    }();
+    const bool needs_grad =
+        detail::autograd::enabled() && (x.requires_grad() || src.requires_grad());
+    if (needs_grad && reduce == ScatterReduction::Prod) {
+        throw std::invalid_argument("scatter_reduce: prod is not differentiable");
+    }
+    Tensor out = run_scatter(detail::OpId::ScatterReduce, x, dim, index, src, kernel_reduce,
+                             include_self, execution);
+    if (!needs_grad) {
+        return out;
+    }
+    const Tensor saved = copy_of(index);
+    // The result read by the Amax / Amin gradient: a view of the output with its own autograd
+    // state, so the node does not hold the output it belongs to (a reference cycle).
+    const Tensor result = out.view(out.shape());
+    detail::AutogradAccess::record(
+        out, {x, src},
+        [x, src, saved, result, dim, reduce, include_self, execution](const Tensor& g) {
+            detail::autograd::NoGradGuard guard;
+            const Device device = g.device();
+            const Tensor zero = Tensor::zeros({}, DType::F32, device);
+            const Tensor index_ones = Tensor::ones(saved.shape(), DType::F32, device);
+            // How many contributions each element of the result combines (x counts with
+            // include_self).
+            auto contributions = [&](const Tensor& self_weight, const Tensor& src_weight) {
+                return scatter_reduce(self_weight, dim, saved, src_weight, ScatterReduction::Sum,
+                                      true, execution);
+            };
+            const Tensor touched =
+                ne(contributions(Tensor::zeros(x.shape(), DType::F32, device), index_ones), zero);
+            Tensor grad_x, grad_src_dense; // grad_src_dense has the index's shape
+            if (reduce == ScatterReduction::Sum) {
+                grad_x = include_self ? g : where(touched, zero, g);
+                grad_src_dense = gather(g, saved, dim);
+            } else if (reduce == ScatterReduction::Mean) {
+                const Tensor self =
+                    Tensor::full(x.shape(), include_self ? 1.0 : 0.0, DType::F32, device);
+                const Tensor count =
+                    maximum(contributions(self, index_ones), Tensor::ones({}, DType::F32, device));
+                const Tensor share = div(g, count);
+                grad_x = include_self ? share : where(touched, zero, g);
+                grad_src_dense = gather(share, saved, dim);
+            } else { // Amax, Amin: split evenly between the contributions equal to the result
+                Tensor src_part = src; // the src elements the index reads, in the index's shape
+                for (int d = 0; d < src.dim(); ++d) {
+                    src_part = src_part.slice(d, 0, saved.size(d));
+                }
+                const Tensor src_equal = as_float(eq(src_part, gather(result, saved, dim)));
+                const Tensor self_equal = include_self
+                                              ? as_float(eq(x, result))
+                                              : Tensor::zeros(x.shape(), DType::F32, device);
+                const Tensor count = maximum(contributions(self_equal, src_equal),
+                                             Tensor::ones({}, DType::F32, device));
+                const Tensor share = div(g, count);
+                grad_x = include_self ? mul(share, self_equal) : where(touched, zero, g);
+                grad_src_dense = mul(gather(share, saved, dim), src_equal);
+            }
+            if (x.requires_grad()) {
+                detail::autograd::propagate(x, grad_x);
+            }
+            if (src.requires_grad()) {
+                detail::autograd::propagate(src, src_gradient(grad_src_dense, src.shape()));
+            }
+        });
+    return out;
+}
+
+} // namespace mensurflow
+
+namespace mensurflow {
+
+// ---- index_put -------------------------------------------------------------------------------
+
+Tensor index_put(const Tensor& x, const std::vector<Tensor>& indices, const Tensor& values,
+                 bool accumulate, Execution execution) {
+    const char* op = "index_put";
+    require_values(x, x, op, "input");
+    require_values(values, x, op, "values");
+    if (indices.empty() || indices.size() > static_cast<std::size_t>(x.dim())) {
+        throw std::invalid_argument("index_put: needs 1 to " + std::to_string(x.dim()) +
+                                    " index tensors, got " + std::to_string(indices.size()));
+    }
+    Shape batch;
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        require_indices(indices[i], op);
+        if (indices[i].device() != x.device()) {
+            throw std::invalid_argument("index_put: tensors must be on the same device");
+        }
+        try {
+            batch = i == 0 ? indices[i].shape() : broadcast_shapes(batch, indices[i].shape());
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("index_put: indices do not broadcast: ") +
+                                        e.what());
+        }
+    }
+    const std::size_t k = indices.size();
+    const std::int64_t count = numel(batch);
+    // The target row of each position of the batch in x seen as [prod of the first k sizes, rest].
+    std::vector<std::int64_t> rows(static_cast<std::size_t>(count), 0);
+    std::int64_t row_count = 1;
+    for (std::size_t d = 0; d < k; ++d) {
+        const std::int64_t size = x.size(static_cast<int>(d));
+        row_count *= size;
+        const auto values_d = indices[d].expand(batch).contiguous().to_vector<std::int64_t>();
+        for (std::size_t b = 0; b < values_d.size(); ++b) {
+            if (values_d[b] < 0 || values_d[b] >= size) {
+                throw std::invalid_argument("index_put: index " + std::to_string(values_d[b]) +
+                                            " is out of range [0, " + std::to_string(size) +
+                                            ") for dimension " + std::to_string(d));
+            }
+            rows[b] = rows[b] * size + values_d[b];
+        }
+    }
+    Shape rest(x.shape().begin() + static_cast<std::ptrdiff_t>(k), x.shape().end());
+    const std::int64_t inner = numel(rest);
+    Shape value_shape = batch;
+    value_shape.insert(value_shape.end(), rest.begin(), rest.end());
+    try {
+        if (broadcast_shapes(values.shape(), value_shape) != value_shape) {
+            throw std::invalid_argument("too large");
+        }
+    } catch (const std::invalid_argument&) {
+        throw std::invalid_argument("index_put: values " + to_string(values.shape()) +
+                                    " do not broadcast to " + to_string(value_shape));
+    }
+    const Tensor row_tensor = Tensor::from_vector(rows, {count}, x.device());
+    Tensor out = Tensor::empty(x.shape(), x.dtype(), x.device());
+    if (out.numel() > 0) {
+        const detail::autograd::NoGradGuard guard;
+        detail::OpArgs args{{x.contiguous().view({row_count, inner}), row_tensor,
+                             values.expand(value_shape).contiguous().view({count, inner})},
+                            {out.view({row_count, inner})}};
+        args.accumulate = accumulate;
+        detail::dispatch(detail::OpId::IndexPut, args, execution);
+    }
+    if (detail::autograd::enabled() && (x.requires_grad() || values.requires_grad())) {
+        std::vector<Tensor> saved;
+        for (const Tensor& index : indices) {
+            saved.push_back(copy_of(index));
+        }
+        detail::AutogradAccess::record(
+            out, {x, values},
+            [x, values, saved, row_tensor, row_count, inner, value_shape, accumulate,
+             execution](const Tensor& g) {
+                detail::autograd::NoGradGuard guard;
+                if (x.requires_grad()) { // overwritten elements no longer depend on x
+                    detail::autograd::propagate(
+                        x, accumulate
+                               ? g
+                               : index_put(g, saved, Tensor::zeros({}, DType::F32, g.device()),
+                                           false, execution));
+                }
+                if (values.requires_grad()) {
+                    const Tensor rows_of_g = index_select(g.contiguous().view({row_count, inner}),
+                                                          row_tensor, 0, execution);
+                    detail::autograd::propagate(values, sum_to_shape(rows_of_g.view(value_shape),
+                                                                     values.shape(), execution));
+                }
+            });
+    }
+    return out;
+}
+
+// ---- writes into a view: slice_scatter, select_scatter, diagonal_scatter --------------------
+
+namespace {
+
+// out = x with src written into `view` of x, where view is the same view of x.contiguous() (so its
+// offset and strides place it in a contiguous tensor of x's shape).
+Tensor scatter_into_view(detail::OpId op, const Tensor& xc, const Tensor& view, const Tensor& src,
+                         Execution execution) {
+    const char* name = detail::op_name(op);
+    require_values(src, xc, name, "src");
+    if (src.shape() != view.shape()) {
+        throw std::invalid_argument(std::string(name) + ": src " + to_string(src.shape()) +
+                                    " must have the shape of the view " + to_string(view.shape()));
+    }
+    Tensor out = Tensor::empty(xc.shape(), xc.dtype(), xc.device());
+    if (out.numel() == 0) {
+        return out;
+    }
+    detail::OpArgs args{{xc, src.contiguous()}, {out}};
+    args.view_offset = view.offset() - xc.offset();
+    args.view_strides = view.strides();
+    detail::dispatch(op, args, execution);
+    return out;
+}
+
+// Records the gradients of a view write: x gets the gradient with the view zeroed, src the
+// gradient read through the view. `view_of` makes the same view of any tensor of x's shape.
+template <class ViewOf>
+void record_view_write(Tensor& out, const Tensor& x, const Tensor& src, ViewOf view_of,
+                       detail::OpId op, Execution execution) {
+    if (!detail::autograd::enabled() || !(x.requires_grad() || src.requires_grad())) {
+        return;
+    }
+    detail::AutogradAccess::record(
+        out, {x, src}, [x, src, view_of, op, execution](const Tensor& g) {
+            detail::autograd::NoGradGuard guard;
+            const Tensor gc = g.contiguous();
+            const Tensor view = view_of(gc);
+            if (x.requires_grad()) {
+                detail::autograd::propagate(
+                    x, scatter_into_view(op, gc, view,
+                                         Tensor::zeros(view.shape(), DType::F32, g.device()),
+                                         execution));
+            }
+            if (src.requires_grad()) {
+                detail::autograd::propagate(src, view.contiguous());
+            }
+        });
+}
+
+} // namespace
+
+Tensor slice_scatter(const Tensor& x, const Tensor& src, int axis, std::int64_t start,
+                     std::int64_t end, std::int64_t step, Execution execution) {
+    require_values(x, x, "slice_scatter", "input");
+    const int dim = checked_axis(axis, x.dim(), "slice_scatter");
+    if (step < 1) {
+        throw std::invalid_argument("slice_scatter: step must be >= 1");
+    }
+    const auto view_of = [dim, start, end, step](const Tensor& t) {
+        return t.slice(dim, start, end, step);
+    };
+    Tensor out;
+    {
+        const detail::autograd::NoGradGuard guard;
+        const Tensor xc = x.contiguous();
+        out = scatter_into_view(detail::OpId::SliceScatter, xc, view_of(xc), src, execution);
+    }
+    record_view_write(out, x, src, view_of, detail::OpId::SliceScatter, execution);
+    return out;
+}
+
+Tensor select_scatter(const Tensor& x, const Tensor& src, int axis, std::int64_t index,
+                      Execution execution) {
+    require_values(x, x, "select_scatter", "input");
+    const int dim = checked_axis(axis, x.dim(), "select_scatter");
+    const auto view_of = [dim, index](const Tensor& t) { return t.select(dim, index); };
+    Tensor out;
+    {
+        const detail::autograd::NoGradGuard guard;
+        const Tensor xc = x.contiguous();
+        out = scatter_into_view(detail::OpId::SelectScatter, xc, view_of(xc), src, execution);
+    }
+    record_view_write(out, x, src, view_of, detail::OpId::SelectScatter, execution);
+    return out;
+}
+
+Tensor diagonal_scatter(const Tensor& x, const Tensor& src, std::int64_t offset, int d0, int d1,
+                        Execution execution) {
+    require_values(x, x, "diagonal_scatter", "input");
+    if (x.dim() < 2) {
+        throw std::invalid_argument("diagonal_scatter: needs a tensor of rank 2 or more");
+    }
+    const auto view_of = [offset, d0, d1](const Tensor& t) { return t.diagonal(offset, d0, d1); };
+    Tensor out;
+    {
+        const detail::autograd::NoGradGuard guard;
+        const Tensor xc = x.contiguous();
+        out = scatter_into_view(detail::OpId::DiagonalScatter, xc, view_of(xc), src, execution);
+    }
+    record_view_write(out, x, src, view_of, detail::OpId::DiagonalScatter, execution);
+    return out;
+}
+
+// ---- boolean masks and nonzero ---------------------------------------------------------------
+
+namespace {
+
+void require_mask(const Tensor& mask, const Tensor& like, const char* op) {
+    if (!mask.defined()) {
+        throw std::invalid_argument(std::string(op) + ": undefined mask");
+    }
+    if (mask.dtype() != DType::Bool) {
+        throw std::invalid_argument(std::string(op) + ": mask must have Bool dtype");
+    }
+    if (mask.device() != like.device()) {
+        throw std::invalid_argument(std::string(op) + ": tensors must be on the same device");
+    }
+}
+
+Tensor packed_to(const Tensor& t, const Shape& shape) {
+    return t.shape() == shape && t.is_contiguous() ? t : t.expand(shape).contiguous();
+}
+
+// The first pass of the dynamic-size ops: the I64 block offsets of the selected elements of the
+// contiguous `selection` (Bool, or float32 for nonzero), whose last entry is the total.
+Tensor selected_offsets(const Tensor& selection, Execution execution) {
+    Tensor offsets =
+        Tensor::empty({cpu::mask_blocks(selection.numel()) + 1}, DType::I64, selection.device());
+    detail::dispatch(detail::OpId::CountSelected, {{selection}, {offsets}}, execution);
+    return offsets;
+}
+
+std::int64_t total_of(const Tensor& offsets) {
+    return offsets.slice(0, offsets.numel() - 1, offsets.numel()).item<std::int64_t>();
+}
+
+} // namespace
+
+Tensor masked_select(const Tensor& x, const Tensor& mask, Execution execution) {
+    require_values(x, x, "masked_select", "input");
+    require_mask(mask, x, "masked_select");
+    Shape shape;
+    try {
+        shape = broadcast_shapes(x.shape(), mask.shape());
+    } catch (const std::invalid_argument& e) {
+        throw std::invalid_argument(std::string("masked_select: ") + e.what());
+    }
+    const Tensor packed_mask = packed_to(mask, shape);
+    Tensor out;
+    if (numel(shape) == 0) {
+        out = Tensor::empty({0}, x.dtype(), x.device());
+    } else {
+        const detail::autograd::NoGradGuard guard;
+        const Tensor offsets = selected_offsets(packed_mask, execution);
+        out = Tensor::empty({total_of(offsets)}, x.dtype(), x.device());
+        detail::dispatch(detail::OpId::MaskedSelect,
+                         {{packed_to(x, shape), packed_mask, offsets}, {out}}, execution);
+    }
+    if (detail::autograd::enabled() && x.requires_grad()) {
+        const Tensor saved_mask = copy_of(packed_mask);
+        detail::AutogradAccess::record(out, {x}, [x, saved_mask, execution](const Tensor& g) {
+            detail::autograd::NoGradGuard guard;
+            const Tensor dense =
+                masked_scatter(Tensor::zeros(saved_mask.shape(), DType::F32, g.device()),
+                               saved_mask, g, execution);
+            detail::autograd::propagate(x, detail::autograd::reduce_gradient(dense, x.shape()));
+        });
+    }
+    return out;
+}
+
+Tensor masked_scatter(const Tensor& x, const Tensor& mask, const Tensor& source,
+                      Execution execution) {
+    require_values(x, x, "masked_scatter", "input");
+    require_mask(mask, x, "masked_scatter");
+    require_values(source, x, "masked_scatter", "source");
+    try {
+        if (broadcast_shapes(mask.shape(), x.shape()) != x.shape()) {
+            throw std::invalid_argument("too large");
+        }
+    } catch (const std::invalid_argument&) {
+        throw std::invalid_argument("masked_scatter: mask " + to_string(mask.shape()) +
+                                    " does not broadcast to the input " + to_string(x.shape()));
+    }
+    const Tensor packed_mask = packed_to(mask, x.shape());
+    Tensor out = Tensor::empty(x.shape(), x.dtype(), x.device());
+    std::int64_t selected = 0;
+    if (out.numel() > 0) {
+        const detail::autograd::NoGradGuard guard;
+        const Tensor offsets = selected_offsets(packed_mask, execution);
+        selected = total_of(offsets);
+        if (source.numel() < selected) {
+            throw std::invalid_argument("masked_scatter: the mask selects " +
+                                        std::to_string(selected) + " elements, but source has " +
+                                        std::to_string(source.numel()));
+        }
+        detail::dispatch(detail::OpId::MaskedScatter,
+                         {{x.contiguous(), packed_mask, source.contiguous(), offsets}, {out}},
+                         execution);
+    }
+    if (detail::autograd::enabled() && (x.requires_grad() || source.requires_grad())) {
+        const Tensor saved_mask = copy_of(packed_mask);
+        detail::AutogradAccess::record(
+            out, {x, source}, [x, source, saved_mask, selected, execution](const Tensor& g) {
+                detail::autograd::NoGradGuard guard;
+                if (x.requires_grad()) {
+                    detail::autograd::propagate(
+                        x,
+                        where(saved_mask, Tensor::zeros({}, DType::F32, g.device()), g, execution));
+                }
+                if (source.requires_grad()) {
+                    const Tensor used = masked_select(g, saved_mask, execution);
+                    const Tensor flat = pad(used, {0, source.numel() - selected});
+                    detail::autograd::propagate(source, flat.view(source.shape()));
+                }
+            });
+    }
+    return out;
+}
+
+Tensor nonzero(const Tensor& x, Execution execution) {
+    if (!x.defined()) {
+        throw std::invalid_argument("nonzero: undefined tensor");
+    }
+    if (x.dtype() != DType::F32 && x.dtype() != DType::Bool) {
+        throw std::invalid_argument(std::string("nonzero: input must be F32 or Bool, got ") +
+                                    dtype_name(x.dtype()));
+    }
+    if (x.numel() == 0) {
+        return Tensor::empty({0, x.dim()}, DType::I64, x.device());
+    }
+    const Tensor packed = x.contiguous();
+    const Tensor offsets = selected_offsets(packed, execution);
+    Tensor out = Tensor::empty({total_of(offsets), x.dim()}, DType::I64, x.device());
+    if (out.numel() > 0) {
+        detail::dispatch(detail::OpId::Nonzero, {{packed, offsets}, {out}}, execution);
+    }
+    return out;
+}
+
+Tensor hardmax(const Tensor& x, int axis, Execution execution) {
+    require_values(x, x, "hardmax", "input");
+    const int dim = checked_axis(axis, x.dim(), "hardmax");
+    if (x.size(dim) == 0) {
+        throw std::invalid_argument("hardmax: axis " + std::to_string(axis) + " is empty");
+    }
+    Tensor out = Tensor::empty(x.shape(), x.dtype(), x.device());
+    if (out.numel() > 0) {
+        detail::OpArgs args{{x.contiguous()}, {out}};
+        args.axis = dim;
+        detail::dispatch(detail::OpId::Hardmax, args, execution);
+    }
     return out;
 }
 

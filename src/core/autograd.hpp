@@ -43,7 +43,16 @@ class NoGradGuard {
 
 void propagate(const Tensor& tensor, const Tensor& gradient);
 void backward(const Tensor& output);
+
+// The gradient summed down to target_shape (sum_to_shape), or the gradient itself when the shapes
+// already agree.
 Tensor reduce_gradient(const Tensor& gradient, const Shape& target_shape);
+
+// The gradient of a view that selects elements without repeating any (select, slice, diagonal) for
+// the tensor it views: zeros of parent_shape with the view's gradient written where the view
+// reads. view_offset and view_strides place the view in a contiguous tensor of parent_shape.
+Tensor view_gradient(const Tensor& gradient, const Shape& parent_shape, std::int64_t view_offset,
+                     const Strides& view_strides);
 
 } // namespace autograd
 } // namespace mensurflow::detail

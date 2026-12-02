@@ -402,28 +402,116 @@ Tensor Tensor::slice(int d, std::int64_t start, std::int64_t end, std::int64_t s
     Strides strides = strides_;
     shape[axis] = (end - start + step - 1) / step; // ceil((end - start) / step)
     strides[axis] *= step;
+    // The same view of a contiguous tensor of this shape places the gradient in the parent.
     const Shape parent_shape = shape_;
+    Strides logical = contiguous_strides(shape_);
+    const std::int64_t logical_offset = start * logical[axis];
+    logical[axis] *= step;
     return record_view(
         make_view(offset_ + start * strides_[axis], std::move(shape), std::move(strides)), *this,
-        [parent_shape, axis, start, step](const Tensor& gradient) {
-            const auto upstream = gradient.to_vector<float>();
-            std::vector<float> out(static_cast<std::size_t>(mensurflow::numel(parent_shape)), 0.0f);
-            std::int64_t inner = 1;
-            for (std::size_t d = static_cast<std::size_t>(axis) + 1; d < parent_shape.size(); ++d) {
-                inner *= parent_shape[d];
-            }
-            const std::int64_t selected = gradient.size(axis);
-            for (std::size_t i = 0; i < upstream.size(); ++i) {
-                const auto flat = static_cast<std::int64_t>(i);
-                const auto outer = flat / inner / selected;
-                const auto along_axis = start + (flat / inner % selected) * step;
-                const auto target =
-                    (outer * parent_shape[static_cast<std::size_t>(axis)] + along_axis) * inner +
-                    flat % inner;
-                out[static_cast<std::size_t>(target)] = upstream[i];
-            }
-            return Tensor::from_vector(out, parent_shape, gradient.device());
+        [parent_shape, logical_offset, logical](const Tensor& gradient) {
+            return detail::autograd::view_gradient(gradient, parent_shape, logical_offset, logical);
         });
+}
+
+Tensor Tensor::squeeze(int d) const {
+    const int axis = normalize_dim(d, dim());
+    if (shape_[axis] != 1) {
+        return record_view(make_view(offset_, shape_, strides_), *this,
+                           [](const Tensor& gradient) { return gradient; });
+    }
+    Shape shape = shape_;
+    Strides strides = strides_;
+    shape.erase(shape.begin() + axis);
+    strides.erase(strides.begin() + axis);
+    const Shape parent_shape = shape_;
+    return record_view(make_view(offset_, std::move(shape), std::move(strides)), *this,
+                       [parent_shape](const Tensor& gradient) {
+                           return gradient.contiguous().view(parent_shape);
+                       });
+}
+
+Tensor Tensor::squeeze() const {
+    require_defined();
+    Shape shape;
+    Strides strides;
+    for (std::size_t d = 0; d < shape_.size(); ++d) {
+        if (shape_[d] != 1) {
+            shape.push_back(shape_[d]);
+            strides.push_back(strides_[d]);
+        }
+    }
+    const Shape parent_shape = shape_;
+    return record_view(make_view(offset_, std::move(shape), std::move(strides)), *this,
+                       [parent_shape](const Tensor& gradient) {
+                           return gradient.contiguous().view(parent_shape);
+                       });
+}
+
+Tensor Tensor::select(int d, std::int64_t index) const {
+    const int axis = normalize_dim(d, dim());
+    const std::int64_t size = shape_[axis];
+    const std::int64_t i = index < 0 ? index + size : index;
+    if (i < 0 || i >= size) {
+        throw std::invalid_argument("select: index " + std::to_string(index) +
+                                    " is out of range for dimension " + std::to_string(axis) +
+                                    " of size " + std::to_string(size));
+    }
+    Shape shape = shape_;
+    Strides strides = strides_;
+    shape.erase(shape.begin() + axis);
+    strides.erase(strides.begin() + axis);
+    const Shape parent_shape = shape_;
+    Strides logical = contiguous_strides(shape_);
+    const std::int64_t logical_offset = i * logical[axis];
+    logical.erase(logical.begin() + axis);
+    return record_view(
+        make_view(offset_ + i * strides_[axis], std::move(shape), std::move(strides)), *this,
+        [parent_shape, logical_offset, logical](const Tensor& gradient) {
+            return detail::autograd::view_gradient(gradient, parent_shape, logical_offset, logical);
+        });
+}
+
+Tensor Tensor::diagonal(std::int64_t offset, int d0, int d1) const {
+    const int a = normalize_dim(d0, dim());
+    const int b = normalize_dim(d1, dim());
+    if (a == b) {
+        throw std::invalid_argument("diagonal: the two dimensions must differ, got " +
+                                    std::to_string(d0) + " and " + std::to_string(d1));
+    }
+    // The diagonal starts at (0, offset) above the main one and at (-offset, 0) below it.
+    const std::int64_t row0 = offset < 0 ? -offset : 0;
+    const std::int64_t col0 = offset > 0 ? offset : 0;
+    const std::int64_t length =
+        std::max<std::int64_t>(0, std::min(shape_[a] - row0, shape_[b] - col0));
+    auto diagonal_view = [&](const Strides& from, std::int64_t& start) {
+        start = length > 0 ? row0 * from[a] + col0 * from[b] : 0;
+        Strides out;
+        for (int d = 0; d < dim(); ++d) {
+            if (d != a && d != b) {
+                out.push_back(from[d]);
+            }
+        }
+        out.push_back(from[a] + from[b]);
+        return out;
+    };
+    Shape shape;
+    for (int d = 0; d < dim(); ++d) {
+        if (d != a && d != b) {
+            shape.push_back(shape_[d]);
+        }
+    }
+    shape.push_back(length);
+    std::int64_t start = 0;
+    Strides strides = diagonal_view(strides_, start);
+    std::int64_t logical_offset = 0;
+    const Strides logical = diagonal_view(contiguous_strides(shape_), logical_offset);
+    const Shape parent_shape = shape_;
+    return record_view(make_view(offset_ + start, std::move(shape), std::move(strides)), *this,
+                       [parent_shape, logical_offset, logical](const Tensor& gradient) {
+                           return detail::autograd::view_gradient(gradient, parent_shape,
+                                                                  logical_offset, logical);
+                       });
 }
 
 Tensor Tensor::expand(const Shape& shape) const {
