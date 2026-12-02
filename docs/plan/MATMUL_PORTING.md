@@ -54,6 +54,43 @@ from making the matmul slower on someone else's machine.
    each change with its A/B numbers, and the command that reproduces the A/B. Asja reruns that
    command on the 5900X before merging. A change that makes the 5900X slower is not merged.
 
+## Running it overnight
+
+**Before you leave it running:**
+
+- **Antivirus.** Turn off Avast (or another antivirus) shields with "until the computer restarts".
+  Its file scanning slows the builds and makes the timings noisy, and the shutdown at the end
+  turns it back on. Leave Windows Defender on, but add the repository folder as an exclusion.
+- **Sleep.** Plug the laptop in and set sleep to "never" while plugged in. If the lid will be
+  closed, set closing the lid to "do nothing". A sleeping machine stops the job, and Claude
+  cannot wake it. On the Mac, run `caffeinate -dims` in a second terminal.
+- **Updates.** Pause Windows Update for a day. An update restart in the night kills the run.
+- **Other programs.** Close the browser, games, chat apps and sync clients (OneDrive, Dropbox).
+- **Permissions.** Claude Code stops and waits whenever it asks for a permission, so an
+  unanswered prompt at 1 a.m. wastes the night. Before leaving, approve the build, test, benchmark
+  and git commands it will run ("always allow"), or start it in a mode that does not ask for
+  those.
+- **Backup shutdown.** If Claude runs out of usage or gets stuck, it cannot shut the machine down.
+  Schedule a shutdown yourself, for example 7 hours later:
+  - Windows: `shutdown /s /t 25200` (cancel with `shutdown /a`);
+  - Linux: `sudo shutdown -h +420`;
+  - Mac: `sudo shutdown -h +420`.
+
+**Add this to the end of your prompt:**
+
+```text
+This runs unattended overnight. Do not ask me anything; where a choice is needed, take the
+safer option and write down why. Save your work as you go: commit to the perf/ branch after
+each finished step. When everything is done (or if you cannot continue), write the result file,
+commit, push the branch (git push -u origin <branch>; never main), and then shut the computer
+down as the very last command:
+  Windows: shutdown /s /t 60
+  Linux:   systemctl poweroff
+  macOS:   osascript -e 'tell application "System Events" to shut down'
+```
+
+The macOS command needs no password. `sudo shutdown` would wait for one that nobody types.
+
 ## Bakir: Apple M3 Pro (ARM, NEON). Most important
 
 The NEON kernel has only been checked by CI. This is the first real run.
