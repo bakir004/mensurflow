@@ -429,6 +429,35 @@ PackedGemmBlocking& blocking_state() {
     return state;
 }
 
+// The auto-tuner's settings for the call running on this thread (PackedGemmCall; all 0 = none).
+// Every read of the blocking happens on the calling thread, before the team starts: the workers use
+// the copy the caller made, so they never see another call's settings.
+thread_local PackedGemmCall t_call{};
+
+// The blocking of this call: the global settings with the call's block sizes on top.
+PackedGemmBlocking call_blocking() {
+    PackedGemmBlocking blocking = blocking_state();
+    if (t_call.kc > 0) {
+        blocking.kc = t_call.kc;
+    }
+    if (t_call.mc > 0) {
+        blocking.mc = t_call.mc;
+    }
+    if (t_call.nc > 0) {
+        blocking.nc = t_call.nc;
+    }
+    return blocking;
+}
+
+// Sets the settings for one call and clears them again when the call ends (also on an exception).
+struct CallSettings {
+    explicit CallSettings(const PackedGemmCall& call) : saved(t_call) { t_call = call; }
+    ~CallSettings() { t_call = saved; }
+    CallSettings(const CallSettings&) = delete;
+    CallSettings& operator=(const CallSettings&) = delete;
+    PackedGemmCall saved;
+};
+
 // Prefetches the 6 rows of a 6 x 16 tile of C (each row is 64 bytes, so it can touch 2 lines). With
 // Write, the lines arrive in a state that can be written without a second request (PREFETCHW).
 template <bool Write> inline void prefetch_c_tile(const float* c, std::int64_t ldc) {
@@ -1594,10 +1623,11 @@ static void gemm_single(const float* a, std::int64_t rsa, std::int64_t csa, cons
     const bool scalar_pack = blocking_state().scalar_pack != 0;
     const std::int64_t loop_order = blocking_state().loop_order;
     const std::int64_t prefetch_block = blocking_state().prefetch_block;
-    // Block sizes are rounded down to whole tiles (at least one).
-    const std::int64_t MC = std::max(MR, blocking_state().mc / MR * MR);
-    const std::int64_t KC = pre != nullptr ? pre_kc : blocking_state().kc;
-    const std::int64_t NC = balanced_nc(n, std::max(NR, blocking_state().nc / NR * NR), NR);
+    // Block sizes (this call's, see PackedGemmCall) are rounded down to whole tiles (at least one).
+    const PackedGemmBlocking sizes = call_blocking();
+    const std::int64_t MC = std::max(MR, sizes.mc / MR * MR);
+    const std::int64_t KC = pre != nullptr ? pre_kc : sizes.kc;
+    const std::int64_t NC = balanced_nc(n, std::max(NR, sizes.nc / NR * NR), NR);
     const auto round_up = [](std::int64_t value, std::int64_t multiple) {
         return (value + multiple - 1) / multiple * multiple;
     };
@@ -1702,7 +1732,7 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
     // in those gaps. Measured on 24 against 12 threads: 12544 x 64 x 147 914 -> 1040 GFLOP/s,
     // 784 x 512 x 16 460 -> 530, 768 x 3072 x 64 925 -> 978, 1024 x 1024 x 96 +3%; but
     // 3136 x 64 x 256 -9%, 512 x 512 x 128 -5%, 256 x 256 x 128 -21% (section 28).
-    const std::int64_t threads_wanted = threads;
+    std::int64_t threads_wanted = threads;
     const bool short_depth = m >= smt_min_rows && k <= smt_max_depth;
     if (physical_cores > 0 && macs < min_macs_for_smt && !short_depth) {
         threads = std::min<std::int64_t>(threads, physical_cores);
@@ -1713,6 +1743,12 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
     if (macs < min_macs_to_pin) {
         threads =
             std::min<std::int64_t>(threads, std::max<std::int64_t>(2, (n + NR6 - 1) / NR6 / 2));
+    }
+    // A team size from the auto-tuner (PackedGemmCall) replaces every rule above, and also the extra
+    // threads that independent rows take for short depths below.
+    if (t_call.threads > 0) {
+        threads = std::min<std::int64_t>(t_call.threads, max_threads());
+        threads_wanted = threads;
     }
     const bool worth = threads > 1 && macs > static_cast<double>(parallel_work_threshold);
     if (!worth || !packed_gemm_supported()) {
@@ -1740,7 +1776,7 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
         return;
     }
 
-    const PackedGemmBlocking settings = blocking_state();
+    const PackedGemmBlocking settings = call_blocking(); // with this call's block sizes
     const Shape shape = select_shape(settings);
     if (pre == nullptr && narrow_output(m, n, k, csa)) {
         // A narrow output (see gemm_narrow): the threads take whole 16-row runs of C each.
@@ -2659,6 +2695,23 @@ void matmul_f32_packed_parallel_strided(const float* a, std::int64_t rsa, std::i
     gemm_parallel(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, nullptr, 0);
 }
 
+void matmul_f32_packed_strided_tuned(const float* a, std::int64_t rsa, std::int64_t csa,
+                                     const float* b, std::int64_t rsb, std::int64_t csb, float* c,
+                                     std::int64_t ldc, std::int64_t m, std::int64_t n,
+                                     std::int64_t k, const PackedGemmCall& call) {
+    const CallSettings settings(call);
+    gemm_single(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, nullptr, 0);
+}
+
+void matmul_f32_packed_parallel_strided_tuned(const float* a, std::int64_t rsa, std::int64_t csa,
+                                              const float* b, std::int64_t rsb, std::int64_t csb,
+                                              float* c, std::int64_t ldc, std::int64_t m,
+                                              std::int64_t n, std::int64_t k,
+                                              const PackedGemmCall& call) {
+    const CallSettings settings(call);
+    gemm_parallel(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, nullptr, 0);
+}
+
 // B packed for pack_b_f32: for each depth step of KC rows, the panels of all n columns one after
 // the other (the layout the micro-kernel reads). Returns nullptr on a CPU without the packed kernel;
 // the caller then keeps a plain copy.
@@ -2745,6 +2798,22 @@ void matmul_f32_packed_parallel_strided(const float* a, std::int64_t rsa, std::i
         return;
     }
     matmul_strided_fallback(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, true);
+}
+
+// No packed kernel: the per-call settings have nothing to set.
+void matmul_f32_packed_strided_tuned(const float* a, std::int64_t rsa, std::int64_t csa,
+                                     const float* b, std::int64_t rsb, std::int64_t csb, float* c,
+                                     std::int64_t ldc, std::int64_t m, std::int64_t n,
+                                     std::int64_t k, const PackedGemmCall&) {
+    matmul_f32_packed_strided(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k);
+}
+
+void matmul_f32_packed_parallel_strided_tuned(const float* a, std::int64_t rsa, std::int64_t csa,
+                                              const float* b, std::int64_t rsb, std::int64_t csb,
+                                              float* c, std::int64_t ldc, std::int64_t m,
+                                              std::int64_t n, std::int64_t k,
+                                              const PackedGemmCall&) {
+    matmul_f32_packed_parallel_strided(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k);
 }
 
 static float* prepack_b_impl(const float*, std::int64_t, std::int64_t, std::int64_t, std::int64_t,

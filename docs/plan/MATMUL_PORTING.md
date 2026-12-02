@@ -13,6 +13,50 @@ This file has one prompt per person. Paste yours into Claude Code at the root of
 on an up-to-date `main`. The rules below are part of every prompt. They are what keeps each tuning
 from making the matmul slower on someone else's machine.
 
+## The auto-tuner does the searching
+
+Nobody sweeps settings by hand. Bakir's auto-tuner (`mf::Tuner`, `docs/AUTOTUNING.md`) can now
+tune the packed matmul. For each call, keyed on m, n, k and the thread count, it searches:
+
+- `team`: the number of threads. 0 means the built-in rules; any other value replaces all of them,
+  including the extra threads used for short depths.
+- `kc`, `mc`, `nc`: the block sizes.
+
+One command runs it on the 25 network shapes and writes a results file:
+
+```text
+gemm_shapes_tune_benchmark threads=<physical cores>,<hardware threads> file=<results file>
+```
+
+It needs no OpenBLAS. Each line it prints shows the default and the tuned GFLOP/s, the speedup and
+the winning settings.
+
+Compare your file with the 5900X's: `docs/benchmarks/tuning/asja-ryzen9-5900x-2026-12-02.txt`, and
+`docs/MATMUL_OPTIMIZATION.md` section 31. There, large products stayed at the defaults (1.00-1.03x).
+The gains (up to 1.48x) were small products given more threads than the rules allow. A pattern
+that also shows up on the 5900X is a general fix; tell Asja instead of gating it to your CPU.
+
+Two things to know:
+
+- **Layouts share a result.** The tuner keys a call on m, n, k and the thread count only. Products
+  marked `*` reused the result of an earlier shape with the same m, n, k but a different layout.
+- **Check a large gain again.** Rerun any gain above 1.3x with `retune=1` (or alternate it in the
+  shapes benchmark) before believing it. One 1.73x on the 5900X looked like a slow default
+  measurement.
+
+The results file is the main thing each person sends back. Patterns across the 25 shapes show
+which default is wrong for that kind of CPU, for example "KC 256 wins on 20 of 25 shapes" or "the
+team should be the physical cores for every product under 100M multiply-adds". Such a pattern
+becomes a default behind a CPU condition (rule 2). It is checked with an alternated A/B of the shapes
+benchmark (`gemm_shapes_openblas_benchmark` has `kc= mc= nc=` and the other blocking settings as
+options).
+
+What the tuner does not search, and still needs hand work:
+
+- the on/off paths (`private=`, `static=`, `finerows=`, `indep=`, `narrow=`, `tilefit=` in the
+  shapes benchmark);
+- new code: packers, kernels, how work is split between threads.
+
 ## Rules (all prompts)
 
 1. **Branch.** Work on a branch named `perf/<name>-<cpu>`, for example `perf/bakir-m3pro`. Make it
@@ -45,11 +89,15 @@ from making the matmul slower on someone else's machine.
    - Write a result file `docs/benchmarks/<name>-<cpu>-<date>.md`, following `TEMPLATE.md`. It
      holds the machine details, the exact commands, the raw tables, and what you changed with
      before/after numbers.
+   - Commit the tuner's results file as `docs/benchmarks/tuning/<name>-<cpu>-<date>.txt`, and put
+     the table `gemm_shapes_tune_benchmark` printed into the result file. Run the tuner before
+     you change any code, so its file describes the defaults as they are on `main`.
    - Do not edit `docs/MATMUL_OPTIMIZATION.md`. Asja merges the findings there, which avoids
      conflicts between branches.
-6. **Read before measuring.** Start from `docs/MATMUL_OPTIMIZATION.md` sections 16-30 and
-   "Open items", and `docs/BENCHMARKING.md`. Block sizes, tile shapes and prefetch were already
-   swept on the 5900X; do not repeat what is written there, only check whether it holds on your CPU.
+6. **Read before measuring.** Start from `docs/MATMUL_OPTIMIZATION.md` sections 16-31 and
+   "Open items", `docs/BENCHMARKING.md`, and "The auto-tuner does the searching" above. Tile
+   shapes and prefetch were settled on the 5900X and are not to be redone. Let the tuner search the
+   block sizes and thread counts; do not sweep them by hand.
 7. **The pull request must say:** the CPU, the build (compiler, OS), the baseline against OpenBLAS,
    each change with its A/B numbers, and the command that reproduces the A/B. Asja reruns that
    command on the 5900X before merging. A change that makes the 5900X slower is not merged.
@@ -114,18 +162,25 @@ the packed GEMM driver builds on 64-bit ARM with an 8x12 NEON kernel
    /System/Library/Frameworks/Accelerate.framework/Accelerate, cblas_sgemm; a load_accelerate
    like load_mkl, option accelerate=0/1 in the shapes benchmark). Accelerate uses the AMX units,
    so expect it to be far ahead; we need the number anyway.
-4. Tune, one thing at a time, each as an alternated A/B with the shapes benchmark:
-   a. block sizes: kc= mc= nc= options (KC 256-1024, MC 120-480);
-   b. threads: 5 (performance cores only) vs 11; if 11 is slower than 5 on large products, the
-      efficiency cores are holding the team back -> try a split that gives them less work
-      (static_items / work stealing in gemm_parallel), gated by MENSURFLOW_GEMM_NEON;
+4. Run the auto-tuner on the 25 shapes, before changing any code:
+   gemm_shapes_tune_benchmark threads=5,11 file=docs/benchmarks/tuning/bakir-m3pro-<date>.txt
+   (the CPU matmul's tunable kernel is yours: src/backends/cpu/backend.cpp, matmul_tunable, now
+   with the packed region team/kc/mc/nc). Summarize the winning settings: which kc / mc / nc win
+   on most shapes, and which team (5 = performance cores only, 11 = all, or fewer) wins where.
+5. Turn what the tuner found into ARM defaults, each checked by an alternated A/B with the shapes
+   benchmark (its kc= mc= nc= options), gated by MENSURFLOW_GEMM_NEON in initial_blocking():
+   a. block sizes, if one set wins on most shapes;
+   b. threads: if the tuner keeps choosing 5 (or fewer) over 11 on large products, the efficiency
+      cores are holding the team back -> try a split that gives them less work (static_items /
+      work stealing in gemm_parallel), ARM only;
    c. NEON packers for A (8-row panels) and B (12-column panels) in gemm_pack.hpp under
       #if defined(__aarch64__) (today they are the scalar reference); check with gemm_pack_test
       and gemm_pack_benchmark;
    d. only if time remains: a NEON version of the one-row path (m == 1) and of narrow outputs
       (n < 16), which on ARM currently go through the packed kernel.
-   Every change must be ARM-only (the rules: x86 must compile to exactly the same code).
-5. Write docs/benchmarks/bakir-m3pro-<date>.md with all tables and open a pull request with the
+   Every change must be ARM-only (the rules: x86 must compile to exactly the same code). After
+   the changes, run the tuner again into a second file (retune=1) to see how much is left.
+6. Write docs/benchmarks/bakir-m3pro-<date>.md with all tables and open a pull request with the
    results and the reproduce commands.
 ```
 
@@ -147,16 +202,23 @@ docs/MATMUL_OPTIMIZATION.md, especially sections 16-28 and "Open items".
 2. Run fma_peak_benchmark (per-core and whole-chip peak). Then the baselines:
    gemm_shapes_openblas_benchmark threads=1,6,12 rounds=3 and matmul_openblas_benchmark (square
    sizes). Report our GFLOP/s as % of the measured peak, and our / OpenBLAS per shape.
-3. Check the settings that depend on core count and chiplets, each as an alternated A/B:
-   a. block sizes (kc= mc= nc= tiles=); the 5900X chose MC 240, KC 768, NC from the L3;
-   b. SMT: 6 vs 12 threads on large and on short-depth products (the smt_* limits in
-      gemm_packed.cpp were set on 12 cores);
-   c. the small-product thread limits (min_macs_per_thread, min_macs_to_pin, the "half the B
-      panels" rule) on small shapes (shape=128,128,128, shape=64,512,784, ...);
-   d. private_b / static / finerows / indep options on the shapes where we are weakest here.
-4. Any change that helps must be gated so it cannot apply on the 5900X, for example "a single L3
-   domain and at most 8 physical cores". Aldin's Ryzen 5 6600H is the same class (6 cores, one
-   L3): note in the pull request which of your findings he should confirm on his machine.
+3. Run the auto-tuner on the 25 shapes, before changing any code:
+   gemm_shapes_tune_benchmark threads=6,12 file=docs/benchmarks/tuning/vedad-ryzen5-5500-<date>.txt
+   It searches the team size and kc / mc / nc per shape. Read it for the settings that depend on
+   core count and chiplets (the 5900X chose MC 240, KC 768, NC from the L3):
+   a. block sizes: does one set win on most shapes?
+   b. SMT: where does a team of 12 beat 6, and the reverse (the smt_* limits in gemm_packed.cpp
+      were set on 12 cores)?
+   c. small products: does the tuner pick a different team than the rules (min_macs_per_thread,
+      min_macs_to_pin, the "half the B panels" rule)? The 25 shapes have few small products: run
+      the tuner a second time on small ones, for example
+      shape=128,128,128,160,160,160,96,96,96,64,512,784,16,512,784 (same file).
+4. Turn patterns into defaults: each one an alternated A/B with gemm_shapes_openblas_benchmark,
+   gated so it cannot apply on the 5900X, for example "a single L3 domain and at most 8 physical
+   cores". By hand (the tuner does not search these): private= / static= / finerows= / indep=
+   on the shapes where we are weakest here. Aldin's Ryzen 5 6600H is the same class (6 cores, one
+   L3): note in the pull request which findings he should confirm, and compare your tuner file
+   with his.
 5. Write docs/benchmarks/vedad-ryzen5-5500-<date>.md and open a pull request with the results and
    the reproduce commands.
 ```
@@ -182,18 +244,24 @@ initial_blocking() in src/backends/cpu/ops/gemm/gemm_packed.cpp uses BLIS's Hasw
 2. On both: fma_peak_benchmark, then gemm_shapes_openblas_benchmark (i5: threads=1,2,4; 6600H:
    threads=1,6,12) and matmul_openblas_benchmark. On the i5, let the laptop cool down between
    runs; a 15 W chip throttles (docs/BENCHMARKING.md).
-3. i5-6300U (small L2), each as an alternated A/B:
-   a. sweep kc= mc= nc= tiles= with the shapes benchmark and gemm_tune_benchmark; the question is
-      whether the Haswell values or something else is best with a 256 KB L2;
-   b. 2 vs 4 threads (SMT) on large and short-depth products;
-   c. the thread limits for small products (min_macs_per_thread etc.), which were set on 12 cores.
-   Gate every change on "L2 below 512 KB" (and, if it is about thread counts, on few cores), so
-   the 5900X cannot be affected. Asja's i7-10510U (256 KB L2, 4 cores) is in the same class and
-   can confirm.
-4. Ryzen 5 6600H on Linux: these are the first Linux timings. Check that pinning works
-   (gemm_thread_benchmark, pin= option) and repeat step 3 b-c. It is the same class as Vedad's
-   Ryzen 5 5500 (6 cores, one L3): compare with his pull request if it exists.
-5. Write docs/benchmarks/aldin-i5-6300u-<date>.md and aldin-ryzen5-6600h-<date>.md and open a pull
+3. On both, before changing any code, run the auto-tuner on the 25 shapes:
+   gemm_shapes_tune_benchmark threads=2,4 file=docs/benchmarks/tuning/aldin-i5-6300u-<date>.txt
+   gemm_shapes_tune_benchmark threads=6,12 file=docs/benchmarks/tuning/aldin-ryzen5-6600h-<date>.txt
+   It searches the team size and kc / mc / nc per shape.
+4. i5-6300U (small L2): read the tuner file for
+   a. block sizes: are the Haswell values (MC 168, KC 256, NC 4080) what wins with a 256 KB L2,
+      or does another set win on most shapes?
+   b. SMT: where a team of 4 beats 2, and the reverse;
+   c. small products: does the tuner pick a different team than the rules (min_macs_per_thread
+      etc., set on 12 cores)?
+   Turn patterns into defaults, each checked by an alternated A/B with
+   gemm_shapes_openblas_benchmark. Gate every change on "L2 below 512 KB" (and, if it is about
+   thread counts, on few cores), so the 5900X cannot be affected. Asja's i7-10510U (256 KB L2,
+   4 cores) is in the same class and can confirm.
+5. Ryzen 5 6600H on Linux: these are the first Linux timings. Check that pinning works
+   (gemm_thread_benchmark, pin= option) and read its tuner file as in step 4 b-c. It is the same
+   class as Vedad's Ryzen 5 5500 (6 cores, one L3): compare your tuner file with his.
+6. Write docs/benchmarks/aldin-i5-6300u-<date>.md and aldin-ryzen5-6600h-<date>.md and open a pull
    request with the results and the reproduce commands.
 ```
 

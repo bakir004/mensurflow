@@ -1,0 +1,38 @@
+# mensurflow tuning results (format: src/core/tuning.hpp)
+# <op> <device> v<version> <key> -> <settings> | <best> ms (default <ms> ms) <mode>
+# device 'auto': the device for Execution::Auto, gpu=0 or gpu=1 (times include the copies)
+
+machine AMD Ryzen 9 5900X 12-Core Processor
+matmul cpu v2 m=1 n=512 k=784 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=512 mc=48 nc=512 | 0.0152 ms (default 0.0212 ms) tested
+matmul cpu v2 m=16 n=512 k=784 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=1024 mc=48 nc=512 | 0.0265 ms (default 0.0292 ms) tested
+matmul cpu v2 m=64 n=512 k=784 threads=12 -> rows=0 depth=0 cols=0 team=0 kc=1024 mc=48 nc=512 | 0.0676 ms (default 0.0698 ms) tested
+matmul cpu v2 m=256 n=512 k=784 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=1024 mc=144 nc=512 | 0.1964 ms (default 0.2019 ms) tested
+matmul cpu v2 m=64 n=10 k=512 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=384 mc=96 nc=512 | 0.0059 ms (default 0.0088 ms) tested
+matmul cpu v2 m=32 n=4096 k=4096 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=1024 mc=48 nc=4096 | 1.5586 ms (default 1.6620 ms) tested
+matmul cpu v2 m=256 n=4096 k=4096 threads=12 -> rows=0 depth=0 cols=0 team=0 kc=1024 mc=48 nc=4096 | 7.6851 ms (default 7.9278 ms) tested
+matmul cpu v2 m=128 n=768 k=768 threads=12 -> rows=0 depth=0 cols=0 team=0 kc=768 mc=240 nc=8160 | 0.1516 ms (default 0.1516 ms) tested
+matmul cpu v2 m=512 n=3072 k=768 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=768 mc=144 nc=4096 | 2.0347 ms (default 2.0387 ms) tested
+matmul cpu v2 m=512 n=768 k=3072 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=1024 mc=720 nc=1024 | 2.1609 ms (default 2.1714 ms) tested
+matmul cpu v2 m=64 n=32000 k=768 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=768 mc=48 nc=8192 | 3.6650 ms (default 3.6961 ms) tested
+matmul cpu v2 m=3136 n=64 k=576 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=768 mc=144 nc=512 | 0.2103 ms (default 0.2105 ms) tested
+matmul cpu v2 m=784 n=128 k=1152 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=1536 mc=480 nc=512 | 0.2220 ms (default 0.2260 ms) tested
+matmul cpu v2 m=196 n=256 k=2304 threads=12 -> rows=0 depth=0 cols=0 team=0 kc=1536 mc=144 nc=512 | 0.2366 ms (default 0.2408 ms) tested
+matmul cpu v2 m=12544 n=64 k=147 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=256 mc=48 nc=512 | 0.2226 ms (default 0.2497 ms) tested
+matmul cpu v2 m=768 n=3072 k=64 threads=12 -> rows=0 depth=0 cols=0 team=0 kc=128 mc=960 nc=4096 | 0.2913 ms (default 0.2986 ms) tested
+matmul cpu v2 m=4096 n=4096 k=256 threads=12 -> rows=0 depth=0 cols=0 team=12 kc=256 mc=360 nc=4096 | 7.2456 ms (default 7.2948 ms) tested
+matmul cpu v2 m=784 n=512 k=16 threads=12 -> rows=0 depth=0 cols=0 team=0 kc=128 mc=144 nc=512 | 0.0243 ms (default 0.0244 ms) tested
+matmul cpu v2 m=1 n=512 k=784 threads=24 -> rows=0 depth=0 cols=0 team=12 kc=768 mc=48 nc=512 | 0.0153 ms (default 0.0214 ms) tested
+matmul cpu v2 m=16 n=512 k=784 threads=24 -> rows=0 depth=0 cols=0 team=12 kc=1024 mc=48 nc=512 | 0.0263 ms (default 0.0289 ms) tested
+matmul cpu v2 m=64 n=512 k=784 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=1024 mc=96 nc=512 | 0.0675 ms (default 0.0698 ms) tested
+matmul cpu v2 m=256 n=512 k=784 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=1024 mc=96 nc=512 | 0.1961 ms (default 0.2019 ms) tested
+matmul cpu v2 m=64 n=10 k=512 threads=24 -> rows=0 depth=0 cols=0 team=6 kc=512 mc=96 nc=512 | 0.0060 ms (default 0.0089 ms) tested
+matmul cpu v2 m=32 n=4096 k=4096 threads=24 -> rows=0 depth=0 cols=0 team=24 kc=1024 mc=48 nc=4096 | 1.3949 ms (default 1.6695 ms) tested
+matmul cpu v2 m=256 n=4096 k=4096 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=1024 mc=144 nc=4096 | 7.4437 ms (default 8.1546 ms) tested
+matmul cpu v2 m=128 n=768 k=768 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=768 mc=240 nc=8160 | 0.1512 ms (default 0.1512 ms) tested
+matmul cpu v2 m=512 n=768 k=3072 threads=24 -> rows=0 depth=0 cols=0 team=12 kc=1024 mc=144 nc=1024 | 2.1682 ms (default 2.2511 ms) tested
+matmul cpu v2 m=64 n=32000 k=768 threads=24 -> rows=0 depth=0 cols=0 team=24 kc=768 mc=48 nc=8192 | 3.4366 ms (default 3.4389 ms) tested
+matmul cpu v2 m=784 n=128 k=1152 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=1536 mc=48 nc=512 | 0.2217 ms (default 0.2257 ms) tested
+matmul cpu v2 m=196 n=256 k=2304 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=1536 mc=48 nc=512 | 0.2370 ms (default 0.2405 ms) tested
+matmul cpu v2 m=12544 n=64 k=147 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=256 mc=480 nc=512 | 0.2162 ms (default 0.2175 ms) tested
+matmul cpu v2 m=4096 n=4096 k=256 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=256 mc=48 nc=4096 | 7.1288 ms (default 7.2802 ms) tested
+matmul cpu v2 m=512 n=3072 k=768 threads=24 -> rows=0 depth=0 cols=0 team=0 kc=768 mc=720 nc=4096 | 1.9663 ms (default 1.9682 ms) tested

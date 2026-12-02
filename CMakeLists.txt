@@ -312,6 +312,8 @@ if(NOT MENSURFLOW_OPENBLAS STREQUAL "OFF")
 endif()
 
 mensurflow_add_benchmark(gemm_tune_benchmark benchmarks/blas/gemm_tune_benchmark.cpp)
+# The auto-tuner on the 25 network shapes (no OpenBLAS needed): docs/plan/MATMUL_PORTING.md
+mensurflow_add_benchmark(gemm_shapes_tune_benchmark benchmarks/blas/gemm_shapes_tune_benchmark.cpp)
 mensurflow_add_benchmark(gemm_pack_benchmark benchmarks/blas/gemm_pack_benchmark.cpp)
 mensurflow_add_benchmark(gemm_thread_benchmark benchmarks/blas/gemm_thread_benchmark.cpp)
 mensurflow_add_benchmark(thread_pool_benchmark benchmarks/blas/thread_pool_benchmark.cpp)

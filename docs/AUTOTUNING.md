@@ -66,7 +66,8 @@ and `allowed(args, config)` (which points are valid and worth running for this c
 | kernel | regions | arguments | allowed points (512^3) |
 |---|---|---|---|
 | matmul, Metal | simdgroup / tiled / MPS | bm, bn, bk, sg_m, sg_n / bm, bn, bk, tm, tn / none | 222 / 891 / 1 |
-| matmul, CPU without AVX2 | tiles | rows, depth, cols | 80 |
+| matmul, CPU with the packed kernel (AVX2, AVX-512, NEON) | packed | team, kc, mc, nc | 1080 (256 x 4096 x 1024, 24 threads) |
+| matmul, CPU without it (x86 without AVX2, other CPUs) | tiles | rows, depth, cols | 80 |
 
 ### Search methods (`TuneOptions::search`)
 
@@ -140,8 +141,9 @@ Plain text, one result per line, grouped under the machine it was measured on. I
 trimmed by hand; lines starting with `#` are comments.
 
 ```
+machine AMD Ryzen 9 5900X 12-Core Processor
+matmul cpu v2 m=256 n=4096 k=1024 threads=24 -> rows=0 depth=0 cols=0 team=12 kc=768 mc=360 nc=4096 | 1.8749 ms (default 1.9974 ms) tested
 machine Apple M3 Pro | Apple M3 Pro
-matmul cpu v1 m=128 n=4096 k=1024 threads=11 -> rows=16 depth=64 cols=1024 | 8.4586 ms (default 10.4356 ms) tested
 matmul metal v1 m=256 n=4096 k=1024 -> kernel=2 bm=0 bn=0 bk=0 tm=0 tn=0 sg_m=0 sg_n=0 | 0.7838 ms (default 0.8820 ms) tested
 ```
 
@@ -164,9 +166,10 @@ Lines in the older `place ...` format are skipped when the file is read, and mea
 | kernel | arguments |
 |---|---|
 | matmul, Metal | per variant (`kernel` 0 tiled, 1 simdgroup, 2 MPS): tile `bm` x `bn` x `bk` from 8 to 128; `tm` x `tn` per thread 1 to 8 (tiled); `sg_m` x `sg_n` simdgroups 1 to 4 (simdgroup). Allowed: valid configurations, tiles at most about twice the matrix, simdgroup with 1 to 8 accumulator blocks and 64 to 512 threads, tiled with at least 32 threads |
-| matmul, CPU without AVX2 | `rows` 4 / 16 / 64 / whole band, `depth` 32 to 512, `cols` 64 to 2048, cut off at the matrix's own size |
+| matmul, CPU with the packed kernel | `team`: 0 (the built-in thread-count rules), then 1, 2, 4, 8, ..., the core count, half of it and all hardware threads; `kc` 128 to 1536, `mc` 48 to 960, `nc` 512 to 8192, each with the default added and cut off at the matrix's own size (`PackedGemmCall` in `gemm_packed.hpp`). A `team` replaces every thread-count rule for that call |
+| matmul, CPU without it | `rows` 4 / 16 / 64 / whole band, `depth` 32 to 512, `cols` 64 to 2048, cut off at the matrix's own size |
 
-The AVX2 packed CPU kernel is not tunable yet (its `PackedGemmBlocking` would be next).
+Both CPU regions share one parameter list (`rows depth cols team kc mc nc`, version 2); a machine uses one kernel, and the other kernel's parameters are 0. Version 1 results (tiles only) are ignored. On the Ryzen 9 5900X, `tune_mlp` (batch 256, 24 threads) found 1.00x, 1.03x and 1.07x on its three products (the largest chose 12 threads instead of 24), 1.09x for the whole network: the defaults were tuned on this machine, so expect more on others.
 
 ## Making a kernel tunable
 

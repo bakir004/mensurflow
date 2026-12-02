@@ -442,6 +442,47 @@ int main() {
         }
         cpu::set_packed_gemm_blocking(original);
 
+        // Settings for one call (the auto-tuner's PackedGemmCall): team sizes from 1 to more than
+        // there are threads, block sizes smaller than a tile and larger than the matrix, and 0 (the
+        // default) for each, on shapes that take every path. The global blocking must be unchanged
+        // afterwards, so the next call without settings uses the defaults again.
+        {
+            static cpu::PackedGemmCall call;
+            const Kernel tuned_single = [](const float* a, const float* b, float* c,
+                                           std::int64_t m, std::int64_t n, std::int64_t k) {
+                cpu::matmul_f32_packed_strided_tuned(a, k, 1, b, n, 1, c, n, m, n, k, call);
+            };
+            const Kernel tuned_parallel = [](const float* a, const float* b, float* c,
+                                             std::int64_t m, std::int64_t n, std::int64_t k) {
+                cpu::matmul_f32_packed_parallel_strided_tuned(a, k, 1, b, n, 1, c, n, m, n, k,
+                                                              call);
+            };
+            const cpu::PackedGemmCall calls[] = {
+                {0, 0, 0, 0},   {1, 0, 0, 0},   {2, 0, 0, 0},     {3, 0, 0, 0},
+                {64, 0, 0, 0},  {0, 20, 0, 0},  {0, 0, 24, 0},    {0, 0, 0, 48},
+                {4, 7, 5, 3},   {6, 2048, 960, 8192}, {12, 384, 480, 4064}};
+            const std::int64_t tuned_shapes[][3] = {{1, 300, 200},  {64, 10, 512},
+                                                    {200, 300, 100}, {2000, 64, 147},
+                                                    {37, 1000, 300}, {300, 37, 1000}};
+            cpu::set_max_threads(24);
+            for (const auto& settings : calls) {
+                call = settings;
+                const std::string name = "tuned call team=" + std::to_string(call.threads) +
+                                         " kc=" + std::to_string(call.kc) +
+                                         " mc=" + std::to_string(call.mc) +
+                                         " nc=" + std::to_string(call.nc);
+                for (const auto& s : tuned_shapes) {
+                    check_shape(tuned_single, name.c_str(), s[0], s[1], s[2]);
+                    check_shape(tuned_parallel, (name + " parallel").c_str(), s[0], s[1], s[2]);
+                }
+            }
+            cpu::set_max_threads(saved_threads);
+            const cpu::PackedGemmBlocking after = cpu::packed_gemm_blocking();
+            test::require(after.kc == original.kc && after.mc == original.mc &&
+                              after.nc == original.nc,
+                          "a tuned call leaves the global blocking unchanged");
+        }
+
         // Strided operands (transposed, padded, interleaved) and a padded C, with the single-thread
         // and the threaded kernel, with default and tiny block sizes.
         const std::int64_t strided_shapes[][3] = {{1, 1, 1},      {5, 15, 7},     {13, 33, 255},

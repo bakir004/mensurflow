@@ -149,6 +149,28 @@ void matmul_f32_packed_parallel_strided(const float* a, std::int64_t rsa, std::i
                                         std::int64_t ldc, std::int64_t m, std::int64_t n,
                                         std::int64_t k);
 
+// Settings for one call, chosen by the auto-tuner (the CPU matmul's tunable kernel in backend.cpp).
+// 0 keeps what the call would use without them: the thread count from the built-in rules, and the
+// block sizes of packed_gemm_blocking(). A team size set here replaces all the thread-count rules
+// (the per-thread minimum, one thread per core, half the B panels, more threads for short depths).
+// Block sizes are rounded down to whole tiles, as in PackedGemmBlocking.
+struct PackedGemmCall {
+    std::int64_t threads = 0;
+    std::int64_t kc = 0;
+    std::int64_t mc = 0;
+    std::int64_t nc = 0;
+};
+
+void matmul_f32_packed_strided_tuned(const float* a, std::int64_t rsa, std::int64_t csa,
+                                     const float* b, std::int64_t rsb, std::int64_t csb, float* c,
+                                     std::int64_t ldc, std::int64_t m, std::int64_t n,
+                                     std::int64_t k, const PackedGemmCall& call);
+void matmul_f32_packed_parallel_strided_tuned(const float* a, std::int64_t rsa, std::int64_t csa,
+                                              const float* b, std::int64_t rsb, std::int64_t csb,
+                                              float* c, std::int64_t ldc, std::int64_t m,
+                                              std::int64_t n, std::int64_t k,
+                                              const PackedGemmCall& call);
+
 
 // B packed once, for many products with the same B: the weights of a layer that is only evaluated
 // (in training the weights change every step, and packing again each time gains nothing). Every

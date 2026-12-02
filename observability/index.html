@@ -1127,12 +1127,14 @@ function candLabel(settings) {
     if (s.kernel === 1) return `simd ${s.bm}×${s.bn}×${s.bk} sg ${s.sg_m}×${s.sg_n}`;
     return `tiled ${s.bm}×${s.bn}×${s.bk} t ${s.tm}×${s.tn}`;
   }
+  if ("team" in s && !s.depth) return `team ${s.team || "auto"} kc ${s.kc} mc ${s.mc} nc ${s.nc}`;
   if ("rows" in s) return `${s.rows || "band"} × ${s.depth} × ${s.cols}`;
   return (settings || []).map(([k, v]) => `${k}=${v}`).join(" ");
 }
 function candGroup(settings) {
   const s = asObj(settings);
   if ("kernel" in s) return METAL_KERNELS[s.kernel] ?? "kernel " + s.kernel;
+  if ("team" in s && !s.depth) return s.team ? `${s.team} threads` : "auto threads";
   if ("rows" in s) return s.rows ? `${s.rows}-row tiles` : "whole band";
   return settings?.length ? `${settings[0][0]}=${settings[0][1]}` : "";
 }
@@ -1246,7 +1248,7 @@ function argumentValues(call) {
   return Object.entries(values).map(([name, set]) => ({ name, values: [...set].sort((a, b) => a - b) }));
 }
 
-const showValue = (name, v) => (v === 0 && name === "rows" ? "band" : name === "kernel" ? METAL_KERNELS[v] ?? v : v);
+const showValue = (name, v) => (v === 0 && name === "rows" ? "band" : v === 0 && name === "team" ? "auto" : name === "kernel" ? METAL_KERNELS[v] ?? v : v);
 
 function callPanel(c, i) {
   const best = asObj(c.best), def = asObj(c.default);

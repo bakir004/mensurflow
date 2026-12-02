@@ -4,6 +4,7 @@
 // Kernels run on multiple threads when the library is built with OpenMP (see threads.hpp).
 #include "backends/backend.hpp"
 
+#include "backends/cpu/affinity.hpp"
 #include "backends/cpu/ops/blas/blas.hpp"
 #include "backends/cpu/ops/conv/conv2d.hpp"
 #include "backends/cpu/ops/conv/pooling.hpp"
@@ -27,6 +28,7 @@
 #include "core/registry.hpp"
 #include "core/tensor_access.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -128,6 +130,10 @@ void gemv_kernel(const OpArgs& args, Stream&) {
                   a.size(0), a.size(1), args.alpha, args.beta, initial, args.transpose);
 }
 
+// The CPU matmul's tunable settings (see matmul_tunable): the plain loops' rows, depth and cols,
+// then the packed kernel's team, kc, mc and nc. Each machine uses one kernel; the other's are 0.
+constexpr int matmul_params = 7;
+
 // Ops hand matmul [m,k] and [k,n] inputs with any strides (a transposed or sliced view is not copied)
 // and a contiguous [m,n] output. The packed kernel reads them in place; the plain kernels need
 // contiguous memory, so where there is no packed kernel (x86 without AVX2, CPUs other than x86-64
@@ -137,14 +143,26 @@ void matmul_kernel(const OpArgs& args, Stream&) {
     const Tensor& b = args.inputs[1];
     float* c = data<float>(args.outputs[0]);
     const std::int64_t m = a.size(0), k = a.size(1), n = b.size(1);
+    const bool tuned = args.tuning.size == matmul_params;
     if (cpu::packed_gemm_supported()) {
         // The packed kernel (AVX2 or AVX-512 on x86-64, NEON on 64-bit ARM); it runs on one thread
-        // when the build has no OpenMP and for products too small to split.
-        const auto kernel =
-            use_parallel ? cpu::matmul_f32_packed_parallel_strided : cpu::matmul_f32_packed_strided;
+        // when the build has no OpenMP and for products too small to split. The auto-tuner's team
+        // size and block sizes, when it chose some (0: the kernel's own choice).
+        cpu::PackedGemmCall call;
+        if (tuned) {
+            call = {args.tuning.values[3], args.tuning.values[4], args.tuning.values[5],
+                    args.tuning.values[6]};
+            if (call.threads < 0 || call.kc < 0 || call.mc < 0 || call.nc < 0) {
+                // Only possible with a hand-edited results file.
+                throw std::invalid_argument(
+                    "matmul tuning: team, kc, mc and nc must not be negative");
+            }
+        }
         const Strides& sa = a.strides();
         const Strides& sb = b.strides();
-        kernel(data<float>(a), sa[0], sa[1], data<float>(b), sb[0], sb[1], c, n, m, n, k);
+        const auto kernel = use_parallel ? cpu::matmul_f32_packed_parallel_strided_tuned
+                                         : cpu::matmul_f32_packed_strided_tuned;
+        kernel(data<float>(a), sa[0], sa[1], data<float>(b), sb[0], sb[1], c, n, m, n, k, call);
         return;
     }
     const Tensor x = a.is_contiguous() ? a : a.contiguous();
@@ -152,7 +170,7 @@ void matmul_kernel(const OpArgs& args, Stream&) {
     if (use_parallel) {
         // Tile sizes from the auto-tuner when it chose some (see matmul_tunable below).
         const cpu::MatmulBlocking blocking =
-            args.tuning.size == 3
+            tuned
                 ? cpu::MatmulBlocking{args.tuning.values[0], args.tuning.values[1],
                                       args.tuning.values[2]}
                 : cpu::matmul_blocking();
@@ -167,62 +185,107 @@ void matmul_kernel(const OpArgs& args, Stream&) {
     }
 }
 
-// The portable matmul's tile sizes (rows, depth, cols of MatmulBlocking) are tunable: one region,
-// three axes. The packed kernel is not yet (so on 64-bit ARM, which now runs it too, there is
-// nothing to search), and the sequential build has no tiles.
+// The CPU matmul is tunable with whichever kernel this machine runs (one region each):
+//   tiles   the portable loops (no packed kernel): rows, depth, cols of MatmulBlocking;
+//   packed  the packed kernel: team (threads; 0 = the built-in rules), kc, mc, nc (PackedGemmCall).
+// The parameters of the kernel not in use are 0. Version 2: version 1 had only the tiles, and on
+// 64-bit ARM, which used them, the packed kernel now runs instead.
+TuningConfig matmul_defaults() {
+    TuningConfig config;
+    config.size = matmul_params;
+    if (cpu::packed_gemm_supported()) {
+        const cpu::PackedGemmBlocking p = cpu::packed_gemm_blocking();
+        config.values = {0, 0, 0, 0, p.kc, p.mc, p.nc};
+    } else {
+        const cpu::MatmulBlocking b = cpu::matmul_blocking();
+        config.values = {b.rows, b.depth, b.cols, 0, 0, 0, 0};
+    }
+    return config;
+}
+
+// The candidates of an axis, from small to large: `sizes`, plus `current` (the default) when it is
+// not among them, cut after the first value at or above `limit` (a block at least as large as the
+// matrix behaves like the matrix's own size).
+std::vector<std::int64_t> axis_values(std::vector<std::int64_t> sizes, std::int64_t current,
+                                      std::int64_t limit) {
+    if (current > 0 && std::find(sizes.begin(), sizes.end(), current) == sizes.end()) {
+        sizes.push_back(current);
+    }
+    std::sort(sizes.begin(), sizes.end());
+    std::vector<std::int64_t> kept;
+    for (const std::int64_t size : sizes) {
+        kept.push_back(size);
+        if (size >= limit) {
+            break;
+        }
+    }
+    return kept;
+}
+
 TunableKernel matmul_tunable() {
     TunableKernel t;
     t.name = "matmul";
-    t.version = 1;
+    t.version = 2;
     t.key_names = {"m", "n", "k"};
     t.key = [](const OpArgs& args) {
         return std::vector<std::int64_t>{args.inputs[0].size(0), args.inputs[1].size(1),
                                          args.inputs[0].size(1)};
     };
-    t.params = {"rows", "depth", "cols"};
-    t.defaults = [] {
-        const cpu::MatmulBlocking b = cpu::matmul_blocking();
-        TuningConfig config;
-        config.values = {b.rows, b.depth, b.cols};
-        config.size = 3;
-        return config;
-    };
+    t.params = {"rows", "depth", "cols", "team", "kc", "mc", "nc"};
+    t.defaults = matmul_defaults;
     t.space = [](const OpArgs& args) {
         std::vector<SearchRegion> regions;
-        if (cpu::packed_gemm_supported() || !use_parallel) {
-            return regions;
-        }
         const std::int64_t m = args.inputs[0].size(0), k = args.inputs[0].size(1),
                            n = args.inputs[1].size(1);
-        // A size at or above the matrix's own behaves like the matrix's size: keep only the first.
-        auto useful = [](std::initializer_list<std::int64_t> sizes, std::int64_t limit) {
-            std::vector<std::int64_t> kept;
-            for (const std::int64_t size : sizes) {
-                kept.push_back(size);
-                if (size >= limit) {
-                    break;
+        SearchRegion region;
+        region.start = matmul_defaults();
+        if (cpu::packed_gemm_supported()) {
+            // Team sizes: 0 (the built-in rules, which already scale with the product) first, then
+            // powers of two and the core and thread counts, up to all hardware threads.
+            const std::int64_t most = cpu::max_threads();
+            std::vector<std::int64_t> team = {0};
+            if (use_parallel && most > 1) {
+                std::vector<std::int64_t> counts = {1, 2, 4, 8, 16, 32, 64, most};
+                const int cores = cpu::physical_core_count();
+                if (cores > 0) {
+                    counts.push_back(cores);
+                    counts.push_back(cores / 2);
+                }
+                std::sort(counts.begin(), counts.end());
+                counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+                for (const std::int64_t count : counts) {
+                    if (count >= 1 && count <= most) {
+                        team.push_back(count);
+                    }
                 }
             }
-            return kept;
-        };
+            const TuningConfig& d = region.start;
+            region.name = "packed";
+            region.axes = {{3, team},
+                           {4, axis_values({128, 256, 384, 512, 768, 1024, 1536}, d.values[4], k)},
+                           {5, axis_values({48, 96, 144, 240, 360, 480, 720, 960}, d.values[5], m)},
+                           {6, axis_values({512, 1024, 2048, 4096, 8192}, d.values[6], n)}};
+            regions.push_back(region);
+            return regions;
+        }
+        if (!use_parallel) {
+            return regions; // the sequential plain loop has no tiles
+        }
         const std::int64_t band = (m + cpu::max_threads() - 1) / cpu::max_threads();
-        SearchRegion region;
         region.name = "tiles";
-        TuningConfig start;
-        const cpu::MatmulBlocking b = cpu::matmul_blocking();
-        start.values = {b.rows, b.depth, b.cols};
-        start.size = 3;
-        region.start = start;
         // rows: 0 is the thread's whole band, the largest tile, so it goes last on the axis.
-        std::vector<std::int64_t> rows = useful({4, 16, 64}, band);
+        std::vector<std::int64_t> rows = axis_values({4, 16, 64}, 0, band);
         rows.push_back(0);
         region.axes = {{0, rows},
-                       {1, useful({32, 64, 128, 256, 512}, k)},
-                       {2, useful({64, 128, 256, 512, 1024, 2048}, n)}};
+                       {1, axis_values({32, 64, 128, 256, 512}, 0, k)},
+                       {2, axis_values({64, 128, 256, 512, 1024, 2048}, 0, n)}};
         regions.push_back(region);
         return regions;
     };
     t.allowed = [](const OpArgs&, const TuningConfig& c) {
+        if (cpu::packed_gemm_supported()) {
+            return c.values[3] >= 0 && c.values[4] >= 0 && c.values[5] >= 0 && c.values[6] >= 0;
+        }
         return c.values[0] >= 0 && c.values[1] > 0 && c.values[2] > 0;
     };
     return t;

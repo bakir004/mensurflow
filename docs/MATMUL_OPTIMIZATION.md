@@ -1448,6 +1448,79 @@ Measured on the 5900X (2026-12-02):
 - **Against OpenBLAS.** The new build is 2.06x and 2.11x OpenBLAS in its two runs, the old one
   2.08x and 2.10x. Both are ahead on 25 of 25 shapes.
 
+### 31. The packed matmul in the auto-tuner
+
+Bakir's auto-tuner (`mf::Tuner`, `docs/AUTOTUNING.md`) could tune only the plain loops of a CPU
+without the packed kernel. On every machine that runs the packed kernel it had nothing to search.
+That has been every AVX2 machine, and since section 30 also ARM. Now the CPU matmul's tunable
+kernel (`matmul_tunable` in `backend.cpp`, version 2) has a second region, `packed`:
+
+| Setting | Values | Default |
+|---|---|---|
+| `team` | 0, then 1, 2, 4, 8, ..., the core count, half of it, all hardware threads | 0 = the built-in thread-count rules |
+| `kc` | 128 to 1536, cut off at k | `PackedGemmBlocking::kc` |
+| `mc` | 48 to 960, cut off at m | `mc` |
+| `nc` | 512 to 8192, cut off at n | `nc` |
+
+**How the settings reach the kernel.** They travel with the call as `PackedGemmCall`, through
+`matmul_f32_packed_strided_tuned` and `matmul_f32_packed_parallel_strided_tuned`.
+
+- The call stores them in a thread-local for its duration. Every read of the blocking
+  (`call_blocking()`) happens on the calling thread before the team starts, so the workers see
+  only the caller's copy, and concurrent calls never see each other's settings.
+- A team size replaces every thread-count rule, including the extra threads for short depths.
+- A call without settings runs exactly as before.
+
+**Untuned speed is unchanged.** The same alternated A/B as in section 30 gave new / old of 1.000
+on one thread and 0.999 on 12, every shape between 0.97 and 1.04. Tests: `gemm_packed_test` runs
+11 combinations of team and block sizes, from team 1 to 64 and blocks smaller than a tile, on 6
+shapes that take every path. It also checks that the global blocking is unchanged after a tuned
+call. `tuning_test` now tunes on the CPU too; before, it skipped the CPU because the search space
+was empty.
+
+**A new program, `gemm_shapes_tune_benchmark`,** runs the tuner on the 25 shapes. The shape list
+moved to `benchmarks/blas/gemm_shapes.hpp`, shared with `gemm_shapes_openblas_benchmark`. Options:
+
+- `threads=`, `file=`, `retune=1`, `only=`, `shape=m,n,k,...`;
+- `search=exhaustive`;
+- `mintime=` (ms of timing per point).
+
+**The 5900X, 2026-12-02** (`docs/benchmarks/tuning/asja-ryzen9-5900x-2026-12-02.txt`, one run
+at 12 and 24 threads):
+
+| | 12 threads | 24 threads |
+|---|---|---|
+| Geometric mean, tuned / default | 1.05x | 1.09x |
+| Shapes at least 5% faster | 5 of 25 | 9 of 25 |
+
+The large gains are on small or odd products, and mostly come from the team size, which suggests
+the thread-count rules:
+
+| Shape | 12 threads | 24 threads | Tuned settings |
+|---|---|---|---|
+| batch 1, 1 x 512 x 784 | 1.39x | 1.40x | team 12 instead of the 2 the one-row path takes (at least 256 columns per thread) |
+| 10 classes, 64 x 10 x 512 | 1.48x | 1.48x | team 12 or 6 instead of 1 (the narrow path needs `m / 32` threads) |
+| batch 16, 16 x 512 x 784 | 1.10x | 1.10x | team 12, mc 48 |
+| batch 32, 32 x 4096 x 4096 | 1.07x | 1.20x | team 12 / 24, mc 48 |
+| attention scores, 128 x 128 x 64 | 1.00x | 1.15x | team 6 |
+| conv 12544 x 64 x 147 | 1.12x | 1.01x | team 12, kc 256, mc 48 |
+| weight grad 784 x 512 x 16 | 1.00x | 1.73x | unchanged team, mc 960 |
+
+Notes on these results:
+
+- **Not yet checked by A/B.** These are the tuner's own measurements. The 1.73x looks like a
+  noisy default: 314 GFLOP/s at 24 threads, against 526 at 12 and the 530 measured before.
+- **Large products are at the defaults within noise** (1.00-1.03x at 12 threads). The default
+  block sizes stand.
+- **The key ignores the layout.** The tuner keys a call on m, n, k and the thread count only. So
+  the input gradients (B transposed) reuse the result of the plain product with the same m, n, k,
+  marked `*` in the output. The settings are valid for either layout, but may not be the best for
+  the transposed one.
+
+**What the result files are for.** On the team's machines this replaces the hand sweeps of block
+sizes and thread counts (`docs/plan/MATMUL_PORTING.md`). A result that wins on most shapes of one
+kind of CPU becomes a default there, behind a condition that is false on the 5900X.
+
 ## Where we stand against OpenBLAS (Ryzen 9 5900X, latest run, default settings)
 
 `matmul_openblas_benchmark 128 256 512 1024 2048 4096 8192`, OpenBLAS 0.3.34, after section 25
@@ -1568,6 +1641,7 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | 2 to 5 rows | 2 to 5 rows fill only part of the 6 rows of the tile (4 x 512 x 784: 31 GFLOP/s on one thread). A multi-row version of `row_times_matrix` would help. Narrow outputs (n below 16) are done (section 28), except with an A that is not contiguous along the depth |
 | Thread count for small products | Now 256K multiply-adds per thread, at most half the B panels below 4M, one chiplet split from 4M, caller pinned from 12M. These limits were set on a handful of shapes each; cubes of 96-200 and depths of 8-32 are still uneven (160 x 160 x 160: 286-378 on 12 threads, 315 on 4) |
 | Time the NEON and AVX-512 kernels (section 30) | Neither has run on real hardware for speed. On the M3 Pro: `gemm_shapes_openblas_benchmark` against Accelerate (not wired in yet), then a block-size sweep. Then vectorized ARM packers, a weighted split for performance and efficiency cores, and NEON versions of the one-row and narrow paths. AVX-512 needs a rented machine (Zen 4/5 or a Xeon), a 12-row A packer, and a comparison against `MENSURFLOW_GEMM_NO_AVX512=1` |
+| Thread counts for one-row, narrow and small products (section 31) | The tuner found 1.39-1.48x on batch 1 and on the 10-class head with 12 threads instead of the 1-2 the rules give, and 1.10-1.20x on batch 16-32. Check by alternated A/B with `shape=` and a forced team, then loosen the rules (at least 256 columns per thread for one row, `m / 32` for narrow outputs, `min_macs_per_thread`). Recheck the 1.73x of 784 x 512 x 16 on 24 threads, probably a noisy default. Maybe add the layout of the operands to the tuner's key |
 | Fuse alpha and beta into the kernel (probably another time) | `gemm` applies alpha and beta as separate elementwise passes over C (`mul`, `scal`, `add`, each a full read and write plus a temporary). Fusing them into the micro-kernel's C update (scale the accumulators by alpha, add beta times the old C when storing) would remove those passes and temporaries. Estimated cost of the passes at n = 2048 (not measured): about 4 ms on top of a 16 ms product with both alpha and beta, about 1 ms with alpha only, and several times the product when k is small. It only matters for `gemm` calls with alpha other than 1 or beta other than 0; `matmul` and the backward pass are unaffected. Decided to postpone until such calls are on a hot path; measure `gemm` against `matmul` first |
 
 ## Files
@@ -1596,6 +1670,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | `tests/core/thread_pool_test.cpp` | Teams of every size, barriers, sleeping workers, nested and concurrent callers |
 | `benchmarks/blas/reference_blas.hpp` | Loads MKL and AOCL-BLIS at run time for the shapes benchmark (they cannot be linked next to OpenBLAS) |
 | `benchmarks/blas/gemm_shapes_openblas_benchmark.cpp` | 25 neural-network shaped products against OpenBLAS, MKL and AOCL-BLIS; `shape=m,n,k` for any other, `prepack=1` for B packed once, and every blocking setting as an option |
+| `benchmarks/blas/gemm_shapes_tune_benchmark.cpp`, `gemm_shapes.hpp` | The auto-tuner on the 25 shapes (section 31); the shared shape list |
+| `docs/benchmarks/tuning/` | The tuner's results files, one per machine and date |
 | `benchmarks/blas/thread_pool_benchmark.cpp` | What a pool team costs: an empty call, a barrier, a call with fixed work, per team size |
 | `CMakeLists.txt`, `docs/BENCHMARKING.md` | Build options and how to run the comparison |
 
