@@ -82,6 +82,19 @@ enum class ElementwiseOp {
     searchsorted,
     hardtanh,
     prelu,
+    selu,
+    celu,
+    mish,
+    softsign,
+    hardshrink,
+    softshrink,
+    thresholded_relu,
+    bitwise_and,
+    bitwise_or,
+    bitwise_xor,
+    bitwise_not,
+    shift_left,
+    shift_right,
     count
 };
 
@@ -170,7 +183,20 @@ inline constexpr ElementwiseParallelPolicy elementwise_parallel_policies[] = {
     {ElementwiseOp::bucketize, "bucketize", 32768},
     {ElementwiseOp::searchsorted, "searchsorted", 32768},
     {ElementwiseOp::hardtanh, "hardtanh", 32768},
-    {ElementwiseOp::prelu, "prelu", 32768}};
+    {ElementwiseOp::prelu, "prelu", 32768},
+    {ElementwiseOp::selu, "selu", 32768},
+    {ElementwiseOp::celu, "celu", 32768},
+    {ElementwiseOp::mish, "mish", 32768},
+    {ElementwiseOp::softsign, "softsign", 32768},
+    {ElementwiseOp::hardshrink, "hardshrink", 32768},
+    {ElementwiseOp::softshrink, "softshrink", 32768},
+    {ElementwiseOp::thresholded_relu, "thresholded_relu", 32768},
+    {ElementwiseOp::bitwise_and, "bitwise_and", 32768},
+    {ElementwiseOp::bitwise_or, "bitwise_or", 32768},
+    {ElementwiseOp::bitwise_xor, "bitwise_xor", 32768},
+    {ElementwiseOp::bitwise_not, "bitwise_not", 32768},
+    {ElementwiseOp::shift_left, "shift_left", 32768},
+    {ElementwiseOp::shift_right, "shift_right", 32768}};
 
 inline constexpr std::size_t elementwise_op_count = static_cast<std::size_t>(ElementwiseOp::count);
 static_assert(sizeof(elementwise_parallel_policies) / sizeof(ElementwiseParallelPolicy) ==

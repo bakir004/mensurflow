@@ -53,6 +53,21 @@ const Unary unary_ops[] = {
     {"hardsigmoid", cpu::ElementwiseOp::hardsigmoid, mf::hardsigmoid, ref::hardsigmoid},
     {"relu6", cpu::ElementwiseOp::relu6, mf::relu6, ref::relu6},
     {"squared_relu", cpu::ElementwiseOp::squared_relu, mf::squared_relu, ref::squared_relu},
+    {"selu", cpu::ElementwiseOp::selu, mf::selu, ref::selu},
+    {"celu", cpu::ElementwiseOp::celu,
+     [](const Tensor& x, Execution e) { return mf::celu(x, 0.5f, e); },
+     [](double x) { return ref::celu(x, 0.5); }},
+    {"mish", cpu::ElementwiseOp::mish, mf::mish, ref::mish},
+    {"softsign", cpu::ElementwiseOp::softsign, mf::softsign, ref::softsign},
+    {"hardshrink", cpu::ElementwiseOp::hardshrink,
+     [](const Tensor& x, Execution e) { return mf::hardshrink(x, 0.5f, e); },
+     [](double x) { return ref::hardshrink(x, 0.5); }},
+    {"softshrink", cpu::ElementwiseOp::softshrink,
+     [](const Tensor& x, Execution e) { return mf::softshrink(x, 0.5f, e); },
+     [](double x) { return ref::softshrink(x, 0.5); }},
+    {"thresholded_relu", cpu::ElementwiseOp::thresholded_relu,
+     [](const Tensor& x, Execution e) { return mf::thresholded_relu(x, 1.0f, e); },
+     [](double x) { return ref::thresholded_relu(x, 1.0); }},
 };
 
 struct Binary {
@@ -212,6 +227,62 @@ void check_thread_counts(int workers) {
     }
 }
 
+template <typename T>
+void check_integer_bitwise(int workers) {
+    constexpr T lowest = std::numeric_limits<T>::min();
+    constexpr T highest = std::numeric_limits<T>::max();
+    constexpr T width = std::numeric_limits<T>::digits + 1;
+    const auto a = Tensor::from_vector<T>({-1, 6, 3, lowest}, {2, 2}).transpose(0, 1);
+    const auto b = Tensor::from_vector<T>({5, -2}, {2});
+    test::require(mf::bitwise_and(a, b).template to_vector<T>() ==
+                      std::vector<T>({5, 2, 4, lowest}), "integer and broadcast view");
+    test::require(mf::bitwise_or(a, b).template to_vector<T>() ==
+                      std::vector<T>({-1, -1, 7, -2}), "integer or broadcast view");
+    test::require(mf::bitwise_xor(a, b).template to_vector<T>() ==
+                      std::vector<T>({-6, -3, 3, highest - 1}), "integer xor broadcast view");
+    test::require(mf::bitwise_not(a).template to_vector<T>() ==
+                      std::vector<T>({0, -4, -7, highest}), "integer not view");
+
+    const std::vector<T> values = {-5, -5, -5, 1, 1, 7, lowest, -1, 0, highest};
+    const std::vector<T> counts = {0, 1, -1, width - 1, width, 2, 1, highest, 0, 1};
+    const std::vector<T> left = {-5, -10, 0, lowest, 0, 28, 0, 0, 0, -2};
+    const std::vector<T> right = {-5, -3, -1, 0, 0, 1, lowest / 2, -1, 0, highest / 2};
+    constexpr std::int64_t n = 65537;
+    std::vector<T> x(n), count(n), expected_left(n), expected_right(n);
+    for (std::int64_t i = 0; i < n; ++i) {
+        const auto j = static_cast<std::size_t>(i) % values.size();
+        x[i] = values[j];
+        count[i] = counts[j];
+        expected_left[i] = left[j];
+        expected_right[i] = right[j];
+    }
+    const auto input = Tensor::from_vector(x, {n});
+    const auto shift = Tensor::from_vector(count, {n});
+    for (int threads : {1, workers}) {
+        cpu::set_max_threads(threads);
+        test::require(mf::shift_left(input, shift).template to_vector<T>() == expected_left,
+                      "integer left shift reference");
+        test::require(mf::shift_right(input, shift).template to_vector<T>() == expected_right,
+                      "integer right shift reference");
+        test::require(mf::bitwise_xor(input, input).template to_vector<T>() == std::vector<T>(n),
+                      "integer xor across threads");
+    }
+    const auto empty = Tensor::empty({0, 2}, input.dtype());
+    test::require(mf::shift_right(empty, b).shape() == empty.shape(), "empty integer broadcast");
+}
+
+void check_bitwise_bool() {
+    const Byte a_values[] = {0, 0, 2, 2};
+    const Byte b_values[] = {0, 1, 0, 4};
+    const auto a = Tensor::from_host(a_values, {4}, mf::DType::Bool);
+    const auto b = Tensor::from_host(b_values, {4}, mf::DType::Bool);
+    test::require(mask_values(mf::bitwise_and(a, b)) == std::vector<Byte>({0, 0, 0, 1}), "Bool and");
+    test::require(mask_values(mf::bitwise_or(a, b)) == std::vector<Byte>({0, 1, 1, 1}), "Bool or");
+    test::require(mask_values(mf::bitwise_xor(a, b)) == std::vector<Byte>({0, 1, 1, 0}), "Bool xor");
+    test::require(mask_values(mf::bitwise_not(a)) == std::vector<Byte>({1, 1, 0, 0}), "Bool not");
+    test::require_throws<std::runtime_error>([&] { mf::shift_left(a, b); }, "Bool shift");
+}
+
 void check_errors() {
     const auto x = Tensor::empty({0, 2});
     const auto y = Tensor::ones({3, 2});
@@ -226,6 +297,15 @@ void check_errors() {
     test::require_throws<std::invalid_argument>([&] { mf::bucketize(x, y); }, "bucketize rank");
     test::require_throws<std::invalid_argument>([&] { mf::searchsorted(y, x); }, "searchsorted prefix");
     test::require_throws<std::invalid_argument>([&] { mf::hardtanh(x, 2, 1); }, "inverted bounds");
+    test::require(mf::celu(Tensor::full({}, -2)).item<float>() < 0, "default CELU alpha");
+    test::require_throws<std::invalid_argument>([&] { mf::celu(x, 0); }, "invalid CELU alpha");
+    test::require_throws<std::invalid_argument>([&] { mf::hardshrink(x, -1); }, "negative lambda");
+    test::require_throws<std::invalid_argument>([&] { mf::softshrink(x, nan); }, "NaN lambda");
+    test::require_throws<std::invalid_argument>([&] { mf::thresholded_relu(x, inf); },
+                                                "nonfinite threshold");
+    test::require_throws<std::runtime_error>([&] { mf::bitwise_not(x); }, "F32 bitwise input");
+    test::require_throws<std::invalid_argument>(
+        [&] { mf::bitwise_and(x, Tensor::empty({0, 2}, mf::DType::I32)); }, "mismatched dtypes");
     test::require_throws<std::invalid_argument>([&] { mf::prelu(y, Tensor::ones({3})); }, "slope shape");
 }
 
@@ -239,6 +319,10 @@ int main() {
         check_masks();
         check_search();
         check_thread_counts(std::max(2, std::min(original, 8)));
+        const int workers = std::max(2, std::min(original, 8));
+        check_integer_bitwise<std::int32_t>(workers);
+        check_integer_bitwise<std::int64_t>(workers);
+        check_bitwise_bool();
         check_errors();
         cpu::set_max_threads(original);
     });

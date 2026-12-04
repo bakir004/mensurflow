@@ -211,4 +211,30 @@ Tensor hardtanh(const Tensor& x, float lower = -1.0f, float upper = 1.0f,
 Tensor prelu(const Tensor& x, const Tensor& weight, Execution execution = Execution::Auto);
 Tensor squared_relu(const Tensor& x, Execution execution = Execution::Auto);
 
+// CPU F32 forward-only activations. CELU alpha must be positive and finite.
+// Shrink lambdas must be nonnegative and finite. Thresholded ReLU keeps x above
+// the threshold, which must be finite.
+Tensor selu(const Tensor& x, Execution execution = Execution::Auto);
+Tensor celu(const Tensor& x, float alpha = 1.0f, Execution execution = Execution::Auto);
+Tensor mish(const Tensor& x, Execution execution = Execution::Auto);
+Tensor softsign(const Tensor& x, Execution execution = Execution::Auto);
+Tensor hardshrink(const Tensor& x, float lambda = 0.5f, Execution execution = Execution::Auto);
+Tensor softshrink(const Tensor& x, float lambda = 0.5f, Execution execution = Execution::Auto);
+Tensor thresholded_relu(const Tensor& x, float threshold = 1.0f,
+                        Execution execution = Execution::Auto);
+
+// CPU bitwise operations preserve I32, I64 or Bool. Binary inputs have the same
+// dtype and device and broadcast together. Bool inputs use logical truth values.
+Tensor bitwise_and(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+Tensor bitwise_or(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+Tensor bitwise_xor(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
+Tensor bitwise_not(const Tensor& x, Execution execution = Execution::Auto);
+
+// CPU shifts use the same broadcasting rules and accept I32 and I64.
+// Left shift discards overflow bits. Right shift extends the sign bit.
+// Negative counts and counts at least the dtype width give zero on the left,
+// and give -1 for negative input values or zero otherwise on the right.
+Tensor shift_left(const Tensor& x, const Tensor& count, Execution execution = Execution::Auto);
+Tensor shift_right(const Tensor& x, const Tensor& count, Execution execution = Execution::Auto);
+
 } // namespace mensurflow

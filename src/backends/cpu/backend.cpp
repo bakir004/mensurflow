@@ -690,10 +690,27 @@ void binary_kernel(const OpArgs& args, Stream&) {
     Kernel(data<float>(args.inputs[0]), data<float>(args.inputs[1]), data<float>(out), out.numel());
 }
 
-template <void (*Kernel)(const float*, float*, std::int64_t)>
-void unary_kernel(const OpArgs& args, Stream&) {
+template <typename T, void (*Kernel)(const T*, T*, std::int64_t)>
+void typed_unary_kernel(const OpArgs& args, Stream&) {
     const Tensor& out = args.outputs[0];
-    Kernel(data<float>(args.inputs[0]), data<float>(out), out.numel());
+    Kernel(data<T>(args.inputs[0]), data<T>(out), out.numel());
+}
+
+template <void (*Kernel)(const float*, float*, std::int64_t)>
+void unary_kernel(const OpArgs& args, Stream& stream) {
+    typed_unary_kernel<float, Kernel>(args, stream);
+}
+
+template <typename T, void (*Kernel)(const T*, const T*, T*, std::int64_t)>
+void typed_binary_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    Kernel(data<T>(args.inputs[0]), data<T>(args.inputs[1]), data<T>(out), out.numel());
+}
+
+template <void (*Kernel)(const float*, float*, std::int64_t, float)>
+void parameterized_activation_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    Kernel(data<float>(args.inputs[0]), data<float>(out), out.numel(), args.alpha);
 }
 
 template <void (*Kernel)(const float*, const float*, float*, std::int64_t)>
@@ -1294,6 +1311,45 @@ class CpuBackend final : public Backend {
         add(OpId::Hardsigmoid, unary_kernel<hardsigmoid_f32>);
         add(OpId::Relu6, unary_kernel<relu6_f32>);
         add(OpId::SquaredRelu, unary_kernel<squared_relu_f32>);
+        add(OpId::Selu, unary_kernel<selu_f32>);
+        add(OpId::Celu, parameterized_activation_kernel<celu_f32>);
+        add(OpId::Mish, unary_kernel<mish_f32>);
+        add(OpId::Softsign, unary_kernel<softsign_f32>);
+        add(OpId::Hardshrink, parameterized_activation_kernel<hardshrink_f32>);
+        add(OpId::Softshrink, parameterized_activation_kernel<softshrink_f32>);
+        add(OpId::ThresholdedRelu, parameterized_activation_kernel<thresholded_relu_f32>);
+        dispatcher.register_kernel({OpId::BitwiseAnd, DeviceType::CPU, DType::I32},
+                                   typed_binary_kernel<std::int32_t, bitwise_and_i32>);
+        dispatcher.register_kernel({OpId::BitwiseOr, DeviceType::CPU, DType::I32},
+                                   typed_binary_kernel<std::int32_t, bitwise_or_i32>);
+        dispatcher.register_kernel({OpId::BitwiseXor, DeviceType::CPU, DType::I32},
+                                   typed_binary_kernel<std::int32_t, bitwise_xor_i32>);
+        dispatcher.register_kernel({OpId::BitwiseNot, DeviceType::CPU, DType::I32},
+                                   typed_unary_kernel<std::int32_t, bitwise_not_i32>);
+        dispatcher.register_kernel({OpId::ShiftLeft, DeviceType::CPU, DType::I32},
+                                   typed_binary_kernel<std::int32_t, shift_left_i32>);
+        dispatcher.register_kernel({OpId::ShiftRight, DeviceType::CPU, DType::I32},
+                                   typed_binary_kernel<std::int32_t, shift_right_i32>);
+        dispatcher.register_kernel({OpId::BitwiseAnd, DeviceType::CPU, DType::I64},
+                                   typed_binary_kernel<std::int64_t, bitwise_and_i64>);
+        dispatcher.register_kernel({OpId::BitwiseOr, DeviceType::CPU, DType::I64},
+                                   typed_binary_kernel<std::int64_t, bitwise_or_i64>);
+        dispatcher.register_kernel({OpId::BitwiseXor, DeviceType::CPU, DType::I64},
+                                   typed_binary_kernel<std::int64_t, bitwise_xor_i64>);
+        dispatcher.register_kernel({OpId::BitwiseNot, DeviceType::CPU, DType::I64},
+                                   typed_unary_kernel<std::int64_t, bitwise_not_i64>);
+        dispatcher.register_kernel({OpId::ShiftLeft, DeviceType::CPU, DType::I64},
+                                   typed_binary_kernel<std::int64_t, shift_left_i64>);
+        dispatcher.register_kernel({OpId::ShiftRight, DeviceType::CPU, DType::I64},
+                                   typed_binary_kernel<std::int64_t, shift_right_i64>);
+        dispatcher.register_kernel({OpId::BitwiseAnd, DeviceType::CPU, DType::Bool},
+                                   typed_binary_kernel<std::uint8_t, bitwise_and_bool>);
+        dispatcher.register_kernel({OpId::BitwiseOr, DeviceType::CPU, DType::Bool},
+                                   typed_binary_kernel<std::uint8_t, bitwise_or_bool>);
+        dispatcher.register_kernel({OpId::BitwiseXor, DeviceType::CPU, DType::Bool},
+                                   typed_binary_kernel<std::uint8_t, bitwise_xor_bool>);
+        dispatcher.register_kernel({OpId::BitwiseNot, DeviceType::CPU, DType::Bool},
+                                   typed_unary_kernel<std::uint8_t, bitwise_not_bool>);
         add(OpId::Atan2, binary_kernel<atan2_f32>);
         add(OpId::Remainder, binary_kernel<remainder_f32>);
         add(OpId::Fmod, binary_kernel<fmod_f32>);

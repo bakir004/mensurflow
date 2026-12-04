@@ -73,6 +73,9 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`leaky_relu`, `elu`, `softplus`|OpenMP, float32, forward only|—|—|
 |`gelu`, `silu`|OpenMP, float32; CPU autograd through `gelu_backward` / `silu_backward` (the `relu`, `sigmoid` and `tanh` nodes also run their backward kernels now instead of a host loop)|—|—|
 |`hardswish`, `hardsigmoid`, `relu6`, `hardtanh`, `prelu`, `squared_relu`|OpenMP, F32 forward with a shared or per-channel slope for PReLU|—|—|
+|`selu`, `celu`, `mish`, `softsign`, `hardshrink`, `softshrink`, `thresholded_relu`|OpenMP, F32 forward|—|—|
+|`bitwise_and`, `bitwise_or`, `bitwise_xor`, `bitwise_not`|OpenMP, I32, I64 and Bool, with same-dtype broadcasting for binary ops|—|—|
+|`shift_left`, `shift_right`|OpenMP, I32 and I64. Left shifts discard overflow bits and right shifts extend the sign bit. Negative or out-of-range counts give zero on the left and sign fill on the right|—|—|
 |`relu`, `sigmoid`, `tanh`, `gelu`, `silu` backward|OpenMP, float32|—|—|
 |`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `where`|OpenMP, with broadcasting; Bool masks; `eq` also supports I64 inputs|—|—|
 |`min`, `prod`|OpenMP, float32; full and arbitrary-axis reductions|—|—|
@@ -111,8 +114,8 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`einsum`|parsed equation lowered to `sum`, `permute` and `gemm_strided_batched` (pairwise, left to right; transposed operands read in place); implicit output; CPU autograd through einsums of the gradient|—|—|
 |`pairwise_squared_distances`|one GEMM writing -2 x y^T, then one pass adding the squared norms and clamping at 0 (`pairwise_distance_finish_*`); 2-D or batched; CPU autograd|—|—|
 |`softmax`, `log_softmax`|OpenMP over lines (one line per thread, so the same bits at every thread count), any axis; stable (max subtracted, double sums); fully masked lines give 0 / -inf; forward/backward and CPU autograd|—|—|
-|`cross_entropy`|OpenMP, fused log-softmax + NLL per row with I64 labels, optional uniform label smoothing; none/sum/mean; forward/backward and CPU autograd|—|—|
-|`nll_loss`, `huber_loss`, `smooth_l1_loss`, `kl_div`|CPU sequential/parallel forward, F32 with I64 labels for NLL and deterministic none/sum/mean reductions|—|—|
+|`cross_entropy`|OpenMP, fused log-softmax + NLL per row with I64 labels, optional uniform label smoothing; AVX2 exponential in the forward pass; none/sum/mean; forward/backward and CPU autograd|—|—|
+|`nll_loss`, `huber_loss`, `smooth_l1_loss`, `kl_div`|CPU sequential/parallel forward, F32 with I64 labels for NLL and deterministic none/sum/mean reductions. KL divergence uses an AVX2 logarithm for positive normal targets in probability mode|—|—|
 |`accuracy`|CPU sequential/parallel forward using argmax on F32 logits, I64 equality and mean over the Bool mask|—|—|
 |`mse_loss`, `binary_cross_entropy_with_logits`|OpenMP, none/sum/mean; BCE uses max(x,0) - xt + log1p(exp(-\|x\|)) and a cancellation-free gradient; forward/backward and CPU autograd for input and target|—|—|
 |`attention`|naive: `gemm_strided_batched`, `where` with -inf, `softmax`, `gemm_strided_batched`; Bool mask and causal flag; fully masked queries give zeros; forward only|—|—|
@@ -630,7 +633,7 @@ negative inputs.
 * \[x] `isnan` and `isinf`.
 * \[x] `logical\_and`, `logical\_or`, `logical\_xor`, and `logical\_not` on boolean
 masks.
-* \[ ] `bitwise\_and`, `bitwise\_or`, `bitwise\_xor`, `bitwise\_not`, and shifts —
+* \[x] `bitwise\_and`, `bitwise\_or`, `bitwise\_xor`, `bitwise\_not`, and shifts —
 integer masks and unpacking int4 weights.
 * \[x] `cast` — CPU dtype conversion among F32, I32, F16 and BF16; see [CPU elementwise behavior](#cpu-elementwise-behavior).
 * \[ ] `bitcast` — reinterpret bits without converting values.
@@ -844,7 +847,7 @@ evaluation), with CPU autograd.
 * \[x] `hardswish`, `hardsigmoid`, and `relu6` / `hardtanh` — mobile CNNs.
 * \[x] `prelu` — leaky ReLU with a learned slope.
 * \[x] Squared ReLU, `relu(x)^2` — used in some recent LLMs.
-* \[ ] `selu`, `celu`, `mish`, `softsign`, `shrink`, and `thresholded\_relu`.
+* \[x] `selu`, `celu`, `mish`, `softsign`, `hardshrink`, `softshrink`, and `thresholded\_relu` (CPU F32 forward).
 
 `gelu` and `silu` record autograd through `gelu_backward` / `silu_backward`; `leaky_relu`, `elu` and `softplus` are forward only.
 

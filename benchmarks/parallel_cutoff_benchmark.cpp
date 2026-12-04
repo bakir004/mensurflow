@@ -66,7 +66,8 @@ using FloatKernel = void (*)(const float*, const float*, float*, std::int64_t);
 using ComparisonKernel = void (*)(const float*, const float*, std::uint8_t*, std::int64_t);
 using MaskKernel = void (*)(const std::uint8_t*, const std::uint8_t*, std::uint8_t*, std::int64_t);
 using SearchKernel = void (*)(const float*, const float*, std::int64_t*, std::int64_t, std::int64_t);
-enum class Kind { Float, Comparison, Where, Bias, Cast, Mask, Search };
+using IntegerKernel = void (*)(Buffer&, Buffer&, Buffer&, std::int64_t);
+enum class Kind { Float, Comparison, Where, Bias, Cast, Mask, Search, Integer };
 constexpr std::int64_t boundary_count = 64;
 struct Case {
     std::string name;
@@ -79,10 +80,35 @@ struct Case {
     std::int64_t features = 0;
     MaskKernel mask = nullptr;
     SearchKernel search = nullptr;
+    IntegerKernel integer = nullptr;
 };
 
 template <void (*Unary)(const float*, float*, std::int64_t)>
 void unary(const float* x, const float*, float* out, std::int64_t n) { Unary(x, out, n); }
+template <void (*Unary)(const float*, float*, std::int64_t, float), bool UnitParameter>
+void parameterized(const float* x, const float*, float* out, std::int64_t n) {
+    Unary(x, out, n, UnitParameter ? 1.0f : 0.5f);
+}
+
+template <typename T, void (*Binary)(const T*, const T*, T*, std::int64_t)>
+void integer_binary(Buffer& x, Buffer& y, Buffer& out, std::int64_t n) {
+    Binary(x.data<T>(), y.data<T>(), out.data<T>(), n);
+}
+
+template <typename T, void (*Unary)(const T*, T*, std::int64_t)>
+void integer_unary(Buffer& x, Buffer&, Buffer& out, std::int64_t n) {
+    Unary(x.data<T>(), out.data<T>(), n);
+}
+
+template <typename T>
+void fill_integers(Buffer& x, Buffer& y, std::size_t n) {
+    constexpr std::size_t width = std::numeric_limits<T>::digits + 1;
+    for (std::size_t i = 0; i < n; ++i) {
+        x.data<T>()[i] = static_cast<T>(i % 251) - 125;
+        y.data<T>()[i] = static_cast<T>(i % (width + 2)) - 1;
+    }
+}
+
 void leaky_relu(const float* x, const float*, float* out, std::int64_t n) {
     cpu::leaky_relu_f32(x, out, n, 0.01f);
 }
@@ -150,6 +176,7 @@ std::vector<Case> cases() {
     UNARY(asinh); UNARY(acosh); UNARY(atanh); BINARY(atan2);
     BINARY(remainder); BINARY(fmod); BINARY(floor_div);
     UNARY(hardswish); UNARY(hardsigmoid); UNARY(relu6); UNARY(squared_relu);
+    UNARY(selu); UNARY(mish); UNARY(softsign);
 #undef BINARY
 #undef UNARY
     add("leaky_relu", ParallelOp::leaky_relu, leaky_relu);
@@ -162,6 +189,11 @@ std::vector<Case> cases() {
     add("add_n", ParallelOp::add_n, add_n);
     add("hardtanh", ParallelOp::hardtanh, hardtanh);
     add("prelu", ParallelOp::prelu, prelu);
+    add("celu", ParallelOp::celu, parameterized<cpu::celu_f32, true>);
+    add("hardshrink", ParallelOp::hardshrink, parameterized<cpu::hardshrink_f32, false>);
+    add("softshrink", ParallelOp::softshrink, parameterized<cpu::softshrink_f32, false>);
+    add("thresholded_relu", ParallelOp::thresholded_relu,
+        parameterized<cpu::thresholded_relu_f32, true>);
     for (auto features : {1, 64, 256}) {
         Case op{"bias_add_f" + std::to_string(features), ParallelOp::bias_add, Kind::Bias};
         op.features = features;
@@ -185,6 +217,44 @@ std::vector<Case> cases() {
     add_mask("logical_or", ParallelOp::logical_or, cpu::logical_or_bool);
     add_mask("logical_xor", ParallelOp::logical_xor, cpu::logical_xor_bool);
     add_mask("logical_not", ParallelOp::logical_not, logical_not);
+    const auto add_integer = [&](const char* name, ParallelOp op, DType dtype,
+                                 IntegerKernel kernel) {
+        Case entry{name, op, Kind::Integer, nullptr, nullptr, dtype, dtype};
+        entry.integer = kernel;
+        result.push_back(entry);
+    };
+    add_integer("bitwise_and_i32", ParallelOp::bitwise_and, DType::I32,
+                integer_binary<std::int32_t, cpu::bitwise_and_i32>);
+    add_integer("bitwise_or_i32", ParallelOp::bitwise_or, DType::I32,
+                integer_binary<std::int32_t, cpu::bitwise_or_i32>);
+    add_integer("bitwise_xor_i32", ParallelOp::bitwise_xor, DType::I32,
+                integer_binary<std::int32_t, cpu::bitwise_xor_i32>);
+    add_integer("bitwise_not_i32", ParallelOp::bitwise_not, DType::I32,
+                integer_unary<std::int32_t, cpu::bitwise_not_i32>);
+    add_integer("shift_left_i32", ParallelOp::shift_left, DType::I32,
+                integer_binary<std::int32_t, cpu::shift_left_i32>);
+    add_integer("shift_right_i32", ParallelOp::shift_right, DType::I32,
+                integer_binary<std::int32_t, cpu::shift_right_i32>);
+    add_integer("bitwise_and_i64", ParallelOp::bitwise_and, DType::I64,
+                integer_binary<std::int64_t, cpu::bitwise_and_i64>);
+    add_integer("bitwise_or_i64", ParallelOp::bitwise_or, DType::I64,
+                integer_binary<std::int64_t, cpu::bitwise_or_i64>);
+    add_integer("bitwise_xor_i64", ParallelOp::bitwise_xor, DType::I64,
+                integer_binary<std::int64_t, cpu::bitwise_xor_i64>);
+    add_integer("bitwise_not_i64", ParallelOp::bitwise_not, DType::I64,
+                integer_unary<std::int64_t, cpu::bitwise_not_i64>);
+    add_integer("shift_left_i64", ParallelOp::shift_left, DType::I64,
+                integer_binary<std::int64_t, cpu::shift_left_i64>);
+    add_integer("shift_right_i64", ParallelOp::shift_right, DType::I64,
+                integer_binary<std::int64_t, cpu::shift_right_i64>);
+    add_integer("bitwise_and_bool", ParallelOp::bitwise_and, DType::Bool,
+                integer_binary<std::uint8_t, cpu::bitwise_and_bool>);
+    add_integer("bitwise_or_bool", ParallelOp::bitwise_or, DType::Bool,
+                integer_binary<std::uint8_t, cpu::bitwise_or_bool>);
+    add_integer("bitwise_xor_bool", ParallelOp::bitwise_xor, DType::Bool,
+                integer_binary<std::uint8_t, cpu::bitwise_xor_bool>);
+    add_integer("bitwise_not_bool", ParallelOp::bitwise_not, DType::Bool,
+                integer_unary<std::uint8_t, cpu::bitwise_not_bool>);
     const auto add_search = [&](const char* name, ParallelOp op, SearchKernel kernel) {
         Case entry{name, op, Kind::Search, nullptr, nullptr, DType::F32, DType::I64};
         entry.search = kernel;
@@ -253,7 +323,7 @@ struct Buffers {
           y(op.kind == Kind::Cast ? 0 : op.kind == Kind::Search
                                            ? std::max(n, static_cast<std::size_t>(boundary_count))
                                            : n,
-            op.kind == Kind::Mask ? DType::Bool : DType::F32, 1024),
+            op.kind == Kind::Integer || op.kind == Kind::Mask ? op.source : DType::F32, 1024),
           out(n, op.destination, 2048), mask(op.kind == Kind::Where ? n : 0, DType::Bool, 3072) {
         if (op.kind == Kind::Cast) {
             for (std::size_t i = 0; i < n; ++i) {
@@ -262,7 +332,11 @@ struct Buffers {
                     reference::casts::encode(op.source == DType::I32 ? value : value / 4.0L,
                                              op.source));
             }
-        } else if (op.kind == Kind::Mask) {
+        } else if (op.kind == Kind::Integer && op.source == DType::I32) {
+            fill_integers<std::int32_t>(x, y, n);
+        } else if (op.kind == Kind::Integer && op.source == DType::I64) {
+            fill_integers<std::int64_t>(x, y, n);
+        } else if (op.kind == Kind::Mask || op.kind == Kind::Integer) {
             for (std::size_t i = 0; i < n; ++i) {
                 x.data<std::uint8_t>()[i] = i % 5 < 2;
                 y.data<std::uint8_t>()[i] = i % 7 < 3;
@@ -277,6 +351,11 @@ struct Buffers {
                 for (std::size_t i = 0; i < n; ++i) {
                     const float offset = op.op == ParallelOp::acosh ? 1.25f : 0.25f;
                     x.data<float>()[i] = std::fabs(x.data<float>()[i]) + offset;
+                }
+            }
+            if (op.op == ParallelOp::thresholded_relu) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    x.data<float>()[i] *= 2.0f;
                 }
             }
             if (op.kind == Kind::Search) {
@@ -311,6 +390,8 @@ struct Buffers {
                                      op.features);
         case Kind::Mask:
             return op.mask(x.data<std::uint8_t>(), y.data<std::uint8_t>(), out.data<std::uint8_t>(), n);
+        case Kind::Integer:
+            return op.integer(x, y, out, n);
         case Kind::Search:
             return op.search(x.data<float>(), y.data<float>(), out.data<std::int64_t>(), n,
                              boundary_count);
@@ -401,7 +482,7 @@ int run(int argc, char** argv) {
     }
     for (auto n : sizes) {
         if (static_cast<std::uint64_t>(n) > Buffer::max_elements() ||
-            static_cast<std::uint64_t>(n) > std::vector<unsigned char>().max_size() / 4) {
+            static_cast<std::uint64_t>(n) > std::vector<unsigned char>().max_size() / sizeof(std::int64_t)) {
             throw std::invalid_argument("size exceeds benchmark buffer limit");
         }
     }

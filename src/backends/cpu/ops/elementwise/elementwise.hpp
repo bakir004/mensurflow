@@ -144,6 +144,46 @@ void hardswish_f32(const float* x, float* out, std::int64_t n);
 void hardsigmoid_f32(const float* x, float* out, std::int64_t n);
 void relu6_f32(const float* x, float* out, std::int64_t n);
 void squared_relu_f32(const float* x, float* out, std::int64_t n);
+
+void selu_f32(const float* x, float* out, std::int64_t n);
+void celu_f32(const float* x, float* out, std::int64_t n, float alpha);
+void mish_f32(const float* x, float* out, std::int64_t n);
+void softsign_f32(const float* x, float* out, std::int64_t n);
+void hardshrink_f32(const float* x, float* out, std::int64_t n, float lambda);
+void softshrink_f32(const float* x, float* out, std::int64_t n, float lambda);
+void thresholded_relu_f32(const float* x, float* out, std::int64_t n, float threshold);
+
+void bitwise_and_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n);
+void bitwise_or_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                    std::int64_t n);
+void bitwise_xor_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n);
+void bitwise_not_i32(const std::int32_t* x, std::int32_t* out, std::int64_t n);
+void shift_left_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                    std::int64_t n);
+void shift_right_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n);
+
+void bitwise_and_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n);
+void bitwise_or_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                    std::int64_t n);
+void bitwise_xor_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n);
+void bitwise_not_i64(const std::int64_t* x, std::int64_t* out, std::int64_t n);
+void shift_left_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                    std::int64_t n);
+void shift_right_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n);
+
+void bitwise_and_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                      std::int64_t n);
+void bitwise_or_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                     std::int64_t n);
+void bitwise_xor_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                      std::int64_t n);
+void bitwise_not_bool(const std::uint8_t* x, std::uint8_t* out, std::int64_t n);
 void atan2_f32(const float* a, const float* b, float* out, std::int64_t n);
 void remainder_f32(const float* a, const float* b, float* out, std::int64_t n);
 void fmod_f32(const float* a, const float* b, float* out, std::int64_t n);

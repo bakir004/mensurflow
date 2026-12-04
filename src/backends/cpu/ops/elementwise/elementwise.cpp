@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <type_traits>
 
 namespace mensurflow::cpu {
 
@@ -33,6 +35,34 @@ void binary_elementwise(const Input* a, const Input* b, Output* out, std::int64_
     for (std::int64_t i = 0; i < n; ++i) {
         out[i] = static_cast<Output>(apply(a[i], b[i]));
     }
+}
+
+// Interpret an unsigned bit pattern without an out-of-range signed cast.
+template <typename T>
+T signed_bits(std::make_unsigned_t<T> bits) {
+    using U = std::make_unsigned_t<T>;
+    constexpr U maximum = static_cast<U>(std::numeric_limits<T>::max());
+    return bits <= maximum ? static_cast<T>(bits) : -1 - static_cast<T>(~bits);
+}
+
+template <typename T>
+T shift_left_value(T value, T count) {
+    using U = std::make_unsigned_t<T>;
+    if (count < 0 || count >= std::numeric_limits<U>::digits) {
+        return 0;
+    }
+    return signed_bits<T>(static_cast<U>(value) << count);
+}
+
+template <typename T>
+T shift_right_value(T value, T count) {
+    using U = std::make_unsigned_t<T>;
+    if (count < 0 || count >= std::numeric_limits<T>::digits) {
+        return value < 0 ? -1 : 0;
+    }
+    // Complement a negative value before and after shifting to extend its sign.
+    return value < 0 ? -1 - static_cast<T>(static_cast<U>(~value) >> count)
+                     : static_cast<T>(static_cast<U>(value) >> count);
 }
 
 float round_even(float value) {
@@ -464,6 +494,144 @@ void hardsigmoid_f32(const float* x, float* out, std::int64_t n) {
 
 void relu6_f32(const float* x, float* out, std::int64_t n) {
     unary_elementwise<ElementwiseOp::relu6>(x, out, n, [](float v) { return std::clamp(v, 0.0f, 6.0f); });
+}
+
+void selu_f32(const float* x, float* out, std::int64_t n) {
+    constexpr float scale = 1.0507009873554805f;
+    constexpr float alpha = 1.6732632423543772f;
+    unary_elementwise<ElementwiseOp::selu>(x, out, n, [](float value) {
+        return value < 0.0f ? (scale * alpha) * std::expm1(value) : scale * value;
+    });
+}
+
+void celu_f32(const float* x, float* out, std::int64_t n, float alpha) {
+    unary_elementwise<ElementwiseOp::celu>(x, out, n, [alpha](float value) {
+        return value < 0.0f ? alpha * std::expm1(value / alpha) : value;
+    });
+}
+
+void mish_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::mish>(x, out, n, [](float value) {
+        const float softplus = value > 20.0f ? value : std::log1p(std::exp(value));
+        return value * std::tanh(softplus);
+    });
+}
+
+void softsign_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::softsign>(x, out, n, [](float value) {
+        return value / (1.0f + std::abs(value));
+    });
+}
+
+void hardshrink_f32(const float* x, float* out, std::int64_t n, float lambda) {
+    unary_elementwise<ElementwiseOp::hardshrink>(x, out, n, [lambda](float value) {
+        return std::abs(value) <= lambda ? 0.0f : value;
+    });
+}
+
+void softshrink_f32(const float* x, float* out, std::int64_t n, float lambda) {
+    unary_elementwise<ElementwiseOp::softshrink>(x, out, n, [lambda](float value) {
+        return std::abs(value) <= lambda ? 0.0f : value - std::copysign(lambda, value);
+    });
+}
+
+void thresholded_relu_f32(const float* x, float* out, std::int64_t n, float threshold) {
+    unary_elementwise<ElementwiseOp::thresholded_relu>(x, out, n, [threshold](float value) {
+        return value <= threshold ? 0.0f : value;
+    });
+}
+
+void bitwise_and_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_and>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return x & y; });
+}
+
+void bitwise_or_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                    std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_or>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return x | y; });
+}
+
+void bitwise_xor_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_xor>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return x ^ y; });
+}
+
+void bitwise_not_i32(const std::int32_t* x, std::int32_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::bitwise_not>(x, out, n,
+        [](std::int32_t value) { return ~value; });
+}
+
+void shift_left_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                    std::int64_t n) {
+    binary_elementwise<ElementwiseOp::shift_left>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return shift_left_value(x, y); });
+}
+
+void shift_right_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::shift_right>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return shift_right_value(x, y); });
+}
+
+void bitwise_and_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_and>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return x & y; });
+}
+
+void bitwise_or_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                    std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_or>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return x | y; });
+}
+
+void bitwise_xor_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_xor>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return x ^ y; });
+}
+
+void bitwise_not_i64(const std::int64_t* x, std::int64_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::bitwise_not>(x, out, n,
+        [](std::int64_t value) { return ~value; });
+}
+
+void shift_left_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                    std::int64_t n) {
+    binary_elementwise<ElementwiseOp::shift_left>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return shift_left_value(x, y); });
+}
+
+void shift_right_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::shift_right>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return shift_right_value(x, y); });
+}
+
+void bitwise_and_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                      std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_and>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return x != 0 && y != 0; });
+}
+
+void bitwise_or_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_or>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return x != 0 || y != 0; });
+}
+
+void bitwise_xor_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                      std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_xor>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return (x != 0) != (y != 0); });
+}
+
+void bitwise_not_bool(const std::uint8_t* x, std::uint8_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::bitwise_not>(x, out, n,
+        [](std::uint8_t value) { return !value; });
 }
 
 void squared_relu_f32(const float* x, float* out, std::int64_t n) {

@@ -19,12 +19,48 @@ BINARY = "atan2 remainder fmod floor_div".split()
 PREDICATES = ("isnan", "isinf")
 LOGICAL = ("logical_and", "logical_or", "logical_xor", "logical_not")
 ACTIVATIONS = ("hardswish", "hardsigmoid", "relu6", "hardtanh", "prelu", "squared_relu")
+NEW_ACTIVATIONS = ("selu", "celu", "mish", "softsign", "hardshrink", "softshrink", "thresholded_relu")
+BITWISE = ("bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_not")
+SHIFTS = ("shift_left", "shift_right")
+BITWISE_CASES = tuple(f"{op}_{dtype}" for dtype in ("i32", "i64", "bool")
+                      for op in (BITWISE if dtype == "bool" else (*BITWISE, *SHIFTS)))
 ELEMENTWISE = (*UNARY, *BINARY, *PREDICATES, *LOGICAL, "add_n", "bucketize", "searchsorted",
-               *ACTIVATIONS)
+               *ACTIVATIONS, *NEW_ACTIVATIONS, *BITWISE_CASES)
 LOSSES = ("huber_loss", "smooth_l1_loss", "kl_div", "nll_loss", "cross_entropy_smoothing", "accuracy")
 DEFAULT_SIZES = (1024, 32768, 1048576)
 NUMPY_NAMES = {"asin": "arcsin", "acos": "arccos", "atan": "arctan", "asinh": "arcsinh",
                "acosh": "arccosh", "atanh": "arctanh", "atan2": "arctan2", "floor_div": "floor_divide"}
+
+
+def activation_reference(name, x):
+    if name == "selu":
+        return np.float32(1.0507009873554805) * np.where(
+            x < 0, np.float32(1.6732632423543772) * np.expm1(x), x)
+    if name == "celu":
+        return np.where(x < 0, np.expm1(x), x)
+    if name == "mish":
+        return x * np.tanh(np.logaddexp(0, x))
+    if name == "softsign":
+        return x / (1 + np.abs(x))
+    if name == "hardshrink":
+        return np.where(np.abs(x) <= 0.5, 0, x)
+    if name == "softshrink":
+        return np.sign(x) * np.maximum(np.abs(x) - 0.5, 0)
+    return np.where(x <= 1, 0, x)
+
+
+def integer_case(name, n):
+    op, dtype = name.rsplit("_", 1)
+    i = np.arange(n)
+    if dtype == "bool":
+        a, b = i % 5 < 2, i % 7 < 3
+    else:
+        dtype = np.int32 if dtype == "i32" else np.int64
+        a = (i % 251 - 125).astype(dtype)
+        b = (i % (np.iinfo(dtype).bits + 2) - 1).astype(dtype)
+    args = (a,) if op == "bitwise_not" else (a, b)
+    np_name = {"shift_left": "left_shift", "shift_right": "right_shift"}.get(op, op)
+    return op, getattr(np, np_name), args, (len(args) + 1) * a.nbytes
 
 
 def elementwise_case(name, n):
@@ -68,6 +104,29 @@ def elementwise_case(name, n):
         args = (a,) if name == "logical_not" else (a, b)
         return (lambda: op(*args, out=out),
                 getattr(np, name)(*(a.numpy() for a in args)), (len(args) + 1) * n)
+
+    if name in NEW_ACTIVATIONS:
+        if name == "thresholded_relu":
+            x.mul_(2)
+        if name == "selu":
+            run = lambda: aten.elu.out(x, 1.6732632423543772, 1.0507009873554805, 1, out=out)
+        elif name == "thresholded_relu":
+            run = lambda: aten.threshold.out(x, 1, 0, out=out)
+        elif name == "softsign":
+            run = lambda: F.softsign(x)
+        else:
+            op = getattr(getattr(aten, name), "out")
+            run = lambda: op(x, out=out)
+        return run, activation_reference(name, x.numpy()), 8 * n
+
+    if name in BITWISE_CASES:
+        op, reference, args, work = integer_case(name, n)
+        torch_name = {"shift_left": "bitwise_left_shift",
+                      "shift_right": "bitwise_right_shift"}.get(op, op)
+        kernel = getattr(torch, torch_name)
+        inputs = tuple(torch.from_numpy(a) for a in args)
+        output = torch.empty_like(inputs[0])
+        return lambda: kernel(*inputs, out=output), reference(*args), work
 
     if name == "add_n":
         return lambda: torch.add(x, y, out=out), x.numpy() + y.numpy(), 12 * n
@@ -168,6 +227,14 @@ def numpy_elementwise_case(name, n):
         args = (a,) if name == "logical_not" else (a, b)
         mask = np.empty_like(a)
         return lambda: getattr(np, name)(*args, out=mask), (len(args) + 1) * n
+    if name in NEW_ACTIVATIONS:
+        if name == "thresholded_relu":
+            x *= 2
+        return lambda: activation_reference(name, x), 8 * n
+    if name in BITWISE_CASES:
+        _, kernel, args, work = integer_case(name, n)
+        output = np.empty_like(args[0])
+        return lambda: kernel(*args, out=output), work
     if name == "add_n":
         return lambda: np.add(x, y, out=out), 12 * n
     if name in ("bucketize", "searchsorted"):
@@ -284,7 +351,11 @@ def main():
                 size, run, expected, bandwidth = loss_case(name, n)
             for count in threads:
                 torch.set_num_threads(count)
-                np.testing.assert_allclose(run().numpy(), expected, rtol=3e-6, atol=5e-7)
+                actual = run().numpy()
+                if name in BITWISE_CASES:
+                    np.testing.assert_array_equal(actual, expected)
+                else:
+                    np.testing.assert_allclose(actual, expected, rtol=3e-6, atol=5e-7)
                 settle()
                 row(size, "torch", count, measure(run), bandwidth)
                 print(end="", flush=True)

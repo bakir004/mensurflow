@@ -93,6 +93,32 @@ const char* op_name(OpId op) {
         return "smooth_l1_loss";
     case OpId::KlDiv:
         return "kl_div";
+    case OpId::Selu:
+        return "selu";
+    case OpId::Celu:
+        return "celu";
+    case OpId::Mish:
+        return "mish";
+    case OpId::Softsign:
+        return "softsign";
+    case OpId::Hardshrink:
+        return "hardshrink";
+    case OpId::Softshrink:
+        return "softshrink";
+    case OpId::ThresholdedRelu:
+        return "thresholded_relu";
+    case OpId::BitwiseAnd:
+        return "bitwise_and";
+    case OpId::BitwiseOr:
+        return "bitwise_or";
+    case OpId::BitwiseXor:
+        return "bitwise_xor";
+    case OpId::BitwiseNot:
+        return "bitwise_not";
+    case OpId::ShiftLeft:
+        return "shift_left";
+    case OpId::ShiftRight:
+        return "shift_right";
     case OpId::Accuracy:
         return "accuracy";
     case OpId::Dot:

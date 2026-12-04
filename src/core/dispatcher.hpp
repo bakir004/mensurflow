@@ -222,7 +222,20 @@ enum class OpId {
     HuberLoss,
     SmoothL1Loss,
     KlDiv,
-    Accuracy
+    Accuracy,
+    Selu,
+    Celu,
+    Mish,
+    Softsign,
+    Hardshrink,
+    Softshrink,
+    ThresholdedRelu,
+    BitwiseAnd,
+    BitwiseOr,
+    BitwiseXor,
+    BitwiseNot,
+    ShiftLeft,
+    ShiftRight,
 };
 
 const char* op_name(OpId op);

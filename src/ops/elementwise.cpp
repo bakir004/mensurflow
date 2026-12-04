@@ -604,6 +604,75 @@ Tensor squared_relu(const Tensor& x, Execution execution) {
     return unary_forward(detail::OpId::SquaredRelu, x, DType::F32, execution);
 }
 
+Tensor selu(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Selu, x, DType::F32, execution);
+}
+
+Tensor celu(const Tensor& x, float alpha, Execution execution) {
+    if (!(alpha > 0.0f) || !std::isfinite(alpha)) {
+        throw std::invalid_argument("celu: alpha must be positive and finite");
+    }
+    return unary_forward(detail::OpId::Celu, x, DType::F32, execution, alpha);
+}
+
+Tensor mish(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Mish, x, DType::F32, execution);
+}
+
+Tensor softsign(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Softsign, x, DType::F32, execution);
+}
+
+Tensor hardshrink(const Tensor& x, float lambda, Execution execution) {
+    if (lambda < 0.0f || !std::isfinite(lambda)) {
+        throw std::invalid_argument("hardshrink: lambda must be nonnegative and finite");
+    }
+    return unary_forward(detail::OpId::Hardshrink, x, DType::F32, execution, lambda);
+}
+
+Tensor softshrink(const Tensor& x, float lambda, Execution execution) {
+    if (lambda < 0.0f || !std::isfinite(lambda)) {
+        throw std::invalid_argument("softshrink: lambda must be nonnegative and finite");
+    }
+    return unary_forward(detail::OpId::Softshrink, x, DType::F32, execution, lambda);
+}
+
+Tensor thresholded_relu(const Tensor& x, float threshold, Execution execution) {
+    if (!std::isfinite(threshold)) {
+        throw std::invalid_argument("thresholded_relu: threshold must be finite");
+    }
+    return unary_forward(detail::OpId::ThresholdedRelu, x, DType::F32, execution, threshold);
+}
+
+Tensor bitwise_and(const Tensor& a, const Tensor& b, Execution execution) {
+    const DType dtype = a.defined() ? a.dtype() : DType::I32;
+    return binary_forward(detail::OpId::BitwiseAnd, a, b, dtype, execution);
+}
+
+Tensor bitwise_or(const Tensor& a, const Tensor& b, Execution execution) {
+    const DType dtype = a.defined() ? a.dtype() : DType::I32;
+    return binary_forward(detail::OpId::BitwiseOr, a, b, dtype, execution);
+}
+
+Tensor bitwise_xor(const Tensor& a, const Tensor& b, Execution execution) {
+    const DType dtype = a.defined() ? a.dtype() : DType::I32;
+    return binary_forward(detail::OpId::BitwiseXor, a, b, dtype, execution);
+}
+
+Tensor bitwise_not(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::BitwiseNot, x, x.defined() ? x.dtype() : DType::I32, execution);
+}
+
+Tensor shift_left(const Tensor& x, const Tensor& count, Execution execution) {
+    const DType dtype = x.defined() ? x.dtype() : DType::I32;
+    return binary_forward(detail::OpId::ShiftLeft, x, count, dtype, execution);
+}
+
+Tensor shift_right(const Tensor& x, const Tensor& count, Execution execution) {
+    const DType dtype = x.defined() ? x.dtype() : DType::I32;
+    return binary_forward(detail::OpId::ShiftRight, x, count, dtype, execution);
+}
+
 Tensor atan2(const Tensor& y, const Tensor& x, Execution execution) {
     return binary_forward(detail::OpId::Atan2, y, x, DType::F32, execution);
 }
