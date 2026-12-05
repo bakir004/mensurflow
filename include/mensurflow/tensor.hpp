@@ -94,6 +94,18 @@ class Tensor {
     // matrix is empty.
     Tensor diagonal(std::int64_t offset = 0, int d0 = 0, int d1 = 1) const;
 
+    // A view of this tensor's memory with any shape and strides (in elements, >= 0) that starts
+    // at element `storage_offset` of the allocation (-1: where this tensor starts), like
+    // torch.as_strided. Every element the view reaches must lie inside the allocation; elements
+    // may repeat (stride 0, or strides that overlap, as in a sliding window). Records autograd:
+    // an element of this tensor gets the sum of the view's gradient over the view positions that
+    // read it (positions outside this tensor's own elements give it nothing), added in row-major
+    // order of the view. Throws invalid_argument for a negative stride or offset, a rank mismatch,
+    // a view past the end of the allocation, or (when a gradient is needed) a tensor whose own
+    // elements overlap, such as an expanded one.
+    Tensor as_strided(const Shape& shape, const Strides& strides,
+                      std::int64_t storage_offset = -1) const;
+
     // Same elements in a new shape; one dimension may be -1 (inferred). Requires a contiguous
     // tensor, since otherwise the new shape cannot be expressed with strides alone.
     Tensor view(Shape shape) const;

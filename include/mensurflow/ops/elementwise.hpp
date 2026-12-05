@@ -56,7 +56,8 @@ Tensor abs(const Tensor& x, Execution execution = Execution::Auto);
 Tensor square(const Tensor& x, Execution execution = Execution::Auto);
 // x < 0 ? +0 : x; preserves NaNs and signed zeros
 Tensor relu(const Tensor& x, Execution execution = Execution::Auto);
-// Negative values are multiplied by negative_slope.
+// Negative values are multiplied by negative_slope. leaky_relu, elu and softplus record autograd
+// through their *_backward kernels below, as gelu and silu do.
 Tensor leaky_relu(const Tensor& x, float negative_slope = 0.01f,
                   Execution execution = Execution::Auto);
 // Gaussian error linear unit. approximate=true selects the tanh approximation.
@@ -89,6 +90,18 @@ Tensor gelu_backward(const Tensor& x, const Tensor& gradient, bool approximate =
 // Backward pass of silu: gradient * s * (1 + x * (1 - s)) with s = sigmoid(x).
 Tensor silu_backward(const Tensor& x, const Tensor& gradient,
                      Execution execution = Execution::Auto);
+// Backward pass of leaky_relu: gradient where x > 0, gradient * negative_slope elsewhere (x == 0
+// and NaN included), as torch.
+Tensor leaky_relu_backward(const Tensor& x, const Tensor& gradient, float negative_slope = 0.01f,
+                           Execution execution = Execution::Auto);
+// Backward pass of elu: gradient * alpha * exp(x) where x <= 0, gradient elsewhere (NaN included),
+// as torch.
+Tensor elu_backward(const Tensor& x, const Tensor& gradient, float alpha = 1.0f,
+                    Execution execution = Execution::Auto);
+// Backward pass of softplus: gradient * sigmoid(beta * x), or gradient where beta * x > threshold
+// (where the forward pass returns x). The same parameter rules as softplus.
+Tensor softplus_backward(const Tensor& x, const Tensor& gradient, float beta = 1.0f,
+                         float threshold = 20.0f, Execution execution = Execution::Auto);
 // sqrt(x); negatives -> NaN, preserves signed zeros
 Tensor sqrt(const Tensor& x, Execution execution = Execution::Auto);
 // exp(x); overflow -> +inf, underflow may produce +0

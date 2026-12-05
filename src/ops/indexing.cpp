@@ -1,5 +1,6 @@
 // Validation, dispatch and autograd for one-hot labels, embedding lookup/scatter-add, arange, the
-// scatter family, index_put, the *_scatter ops, boolean masks, nonzero and hardmax.
+// scatter family, index_put, the *_scatter ops, boolean masks, nonzero and hardmax; and from the
+// 2026-12-01 plan gather_nd, scatter_nd and unique.
 #include "mensurflow/ops/indexing.hpp"
 
 #include "backends/cpu/ops/indexing/scatter.hpp"
@@ -7,6 +8,7 @@
 #include "core/dispatcher.hpp"
 #include "mensurflow/ops/elementwise.hpp"
 #include "mensurflow/ops/movement.hpp"
+#include "mensurflow/ops/sort.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -459,6 +461,173 @@ Tensor index_put(const Tensor& x, const std::vector<Tensor>& indices, const Tens
     return out;
 }
 
+// ---- index tuples: gather_nd, scatter_nd -----------------------------------------------------
+
+namespace {
+
+// What the index tuples address: x seen as [row_count, inner] (row_count the product of the batch
+// and indexed dimensions), the row of every tuple, and the shape of the gathered slices
+// (indices.shape()[:-1] + the dimensions of x after the indexed ones). The indices are validated
+// on the host while the rows are computed.
+struct TupleRows {
+    Tensor rows; // I64 [count]
+    std::int64_t count = 0;
+    std::int64_t row_count = 1;
+    std::int64_t inner = 1;
+    Shape slices;
+};
+
+TupleRows tuple_rows(const Shape& x_shape, const Tensor& indices, int batch_dims, const char* op) {
+    require_indices(indices, op);
+    if (indices.dim() < 1) {
+        throw std::invalid_argument(std::string(op) +
+                                    ": indices need a last dimension that holds the tuples");
+    }
+    const int ndim = static_cast<int>(x_shape.size());
+    const std::int64_t k = indices.size(-1);
+    if (batch_dims < 0 || batch_dims >= indices.dim()) {
+        throw std::invalid_argument(std::string(op) + ": batch_dims " + std::to_string(batch_dims) +
+                                    " is out of range for indices " + to_string(indices.shape()));
+    }
+    if (batch_dims + k > ndim) {
+        throw std::invalid_argument(std::string(op) + ": tuples of " + std::to_string(k) +
+                                    " indices after " + std::to_string(batch_dims) +
+                                    " batch dimensions do not fit an input of shape " +
+                                    to_string(x_shape));
+    }
+    for (int d = 0; d < batch_dims; ++d) {
+        if (indices.size(d) != x_shape[static_cast<std::size_t>(d)]) {
+            throw std::invalid_argument(std::string(op) + ": batch dimension " + std::to_string(d) +
+                                        " of indices " + to_string(indices.shape()) +
+                                        " and input " + to_string(x_shape) + " differ");
+        }
+    }
+    const int indexed_end = batch_dims + static_cast<int>(k);
+    TupleRows t;
+    t.slices.assign(indices.shape().begin(), indices.shape().end() - 1);
+    t.slices.insert(t.slices.end(), x_shape.begin() + indexed_end, x_shape.end());
+    for (int d = 0; d < ndim; ++d) {
+        if (d < indexed_end) {
+            t.row_count *= x_shape[static_cast<std::size_t>(d)];
+        } else {
+            t.inner *= x_shape[static_cast<std::size_t>(d)];
+        }
+    }
+    std::int64_t per_batch = 1; // tuples per batch entry
+    for (int d = batch_dims; d < indices.dim() - 1; ++d) {
+        per_batch *= indices.size(d);
+    }
+    t.count = numel(Shape(indices.shape().begin(), indices.shape().end() - 1));
+    const std::vector<std::int64_t> values = indices.contiguous().to_vector<std::int64_t>();
+    std::vector<std::int64_t> rows(static_cast<std::size_t>(t.count));
+    for (std::int64_t j = 0; j < t.count; ++j) {
+        std::int64_t row = per_batch > 0 ? j / per_batch : 0; // the batch entry, then the tuple
+        for (std::int64_t e = 0; e < k; ++e) {
+            const std::int64_t size = x_shape[static_cast<std::size_t>(batch_dims + e)];
+            const std::int64_t v = values[static_cast<std::size_t>(j * k + e)];
+            if (v < 0 || v >= size) {
+                throw std::invalid_argument(std::string(op) + ": index " + std::to_string(v) +
+                                            " is out of range [0, " + std::to_string(size) +
+                                            ") for dimension " + std::to_string(batch_dims + e));
+            }
+            row = row * size + v;
+        }
+        rows[static_cast<std::size_t>(j)] = row;
+    }
+    t.rows = Tensor::from_vector(rows, {t.count}, indices.device());
+    return t;
+}
+
+// x with row rows[j] of x [row_count, inner] set to (accumulate: increased by) row j of values.
+Tensor scatter_rows(const Tensor& x, const Tensor& rows, const Tensor& values,
+                    std::int64_t row_count, std::int64_t inner, bool accumulate,
+                    Execution execution) {
+    Tensor out = Tensor::empty(x.shape(), DType::F32, x.device());
+    if (out.numel() > 0) {
+        const detail::autograd::NoGradGuard guard;
+        detail::OpArgs args{{x.contiguous().view({row_count, inner}), rows,
+                             values.contiguous().view({rows.numel(), inner})},
+                            {out.view({row_count, inner})}};
+        args.accumulate = accumulate;
+        detail::dispatch(detail::OpId::ScatterNd, args, execution);
+    }
+    return out;
+}
+
+} // namespace
+
+Tensor gather_nd(const Tensor& x, const Tensor& indices, int batch_dims, Execution execution) {
+    require_values(x, x, "gather_nd", "input");
+    if (indices.defined() && indices.device() != x.device()) {
+        throw std::invalid_argument("gather_nd: tensors must be on the same device");
+    }
+    const TupleRows t = tuple_rows(x.shape(), indices, batch_dims, "gather_nd");
+    Tensor out = Tensor::empty(t.slices, x.dtype(), x.device());
+    if (out.numel() > 0) {
+        const detail::autograd::NoGradGuard guard;
+        detail::dispatch(
+            detail::OpId::GatherNd,
+            {{x.contiguous().view({t.row_count, t.inner}), t.rows}, {out.view({t.count, t.inner})}},
+            execution);
+    }
+    if (detail::autograd::enabled() && x.requires_grad()) {
+        detail::AutogradAccess::record(
+            out, {x},
+            [x, rows = t.rows, row_count = t.row_count, inner = t.inner,
+             execution](const Tensor& g) {
+                detail::autograd::NoGradGuard guard;
+                detail::autograd::propagate(
+                    x, scatter_rows(Tensor::zeros(x.shape(), DType::F32, g.device()), rows, g,
+                                    row_count, inner, true, execution));
+            });
+    }
+    return out;
+}
+
+Tensor scatter_nd(const Tensor& x, const Tensor& indices, const Tensor& updates, bool accumulate,
+                  Execution execution) {
+    require_values(x, x, "scatter_nd", "input");
+    require_values(updates, x, "scatter_nd", "updates");
+    if (indices.defined() && indices.device() != x.device()) {
+        throw std::invalid_argument("scatter_nd: tensors must be on the same device");
+    }
+    const TupleRows t = tuple_rows(x.shape(), indices, 0, "scatter_nd");
+    if (updates.shape() != t.slices) {
+        throw std::invalid_argument("scatter_nd: updates " + to_string(updates.shape()) +
+                                    " must have shape " + to_string(t.slices));
+    }
+    Tensor out = scatter_rows(x, t.rows, updates, t.row_count, t.inner, accumulate, execution);
+    if (detail::autograd::enabled() && (x.requires_grad() || updates.requires_grad())) {
+        const Tensor saved = copy_of(indices);
+        detail::AutogradAccess::record(
+            out, {x, updates},
+            [x, updates, saved, rows = t.rows, row_count = t.row_count, inner = t.inner, accumulate,
+             execution](const Tensor& g) {
+                detail::autograd::NoGradGuard guard;
+                if (x.requires_grad()) { // overwritten slices no longer depend on x
+                    detail::autograd::propagate(
+                        x, accumulate ? g
+                                      : scatter_rows(
+                                            g, rows,
+                                            Tensor::zeros(updates.shape(), DType::F32, g.device()),
+                                            row_count, inner, false, execution));
+                }
+                if (updates.requires_grad()) {
+                    detail::autograd::propagate(updates, gather_nd(g, saved, 0, execution));
+                }
+            });
+    }
+    return out;
+}
+
+Tensor scatter_nd(const Tensor& indices, const Tensor& updates, const Shape& shape,
+                  Execution execution) {
+    require_values(updates, updates, "scatter_nd", "updates");
+    validate_shape(shape);
+    return scatter_nd(Tensor::zeros(shape, DType::F32, updates.device()), indices, updates, true,
+                      execution);
+}
+
 // ---- writes into a view: slice_scatter, select_scatter, diagonal_scatter --------------------
 
 namespace {
@@ -698,6 +867,38 @@ Tensor nonzero(const Tensor& x, Execution execution) {
         detail::dispatch(detail::OpId::Nonzero, {{packed, offsets}, {out}}, execution);
     }
     return out;
+}
+
+UniqueResult unique(const Tensor& x, Execution execution) {
+    if (!x.defined()) {
+        throw std::invalid_argument("unique: undefined tensor");
+    }
+    if (x.dtype() != DType::F32) {
+        throw std::invalid_argument(std::string("unique: input must be F32, got ") +
+                                    dtype_name(x.dtype()));
+    }
+    const std::int64_t n = x.numel();
+    UniqueResult result;
+    if (n == 0) {
+        result.values = Tensor::empty({0}, DType::F32, x.device());
+        result.inverse = Tensor::empty(x.shape(), DType::I64, x.device());
+        result.counts = Tensor::empty({0}, DType::I64, x.device());
+        return result;
+    }
+    const detail::autograd::NoGradGuard guard;
+    // Sorted (stable, NaN last), then the two passes of the dynamic-size rule over the sorted values.
+    const SortResult sorted = sort(x.contiguous().view({n}), 0, false, execution);
+    Tensor offsets = Tensor::empty({cpu::mask_blocks(n) + 1}, DType::I64, x.device());
+    detail::dispatch(detail::OpId::CountUnique, {{sorted.values}, {offsets}}, execution);
+    const std::int64_t total = total_of(offsets);
+    result.values = Tensor::empty({total}, DType::F32, x.device());
+    result.inverse = Tensor::empty(x.shape(), DType::I64, x.device());
+    result.counts = Tensor::empty({total}, DType::I64, x.device());
+    detail::dispatch(
+        detail::OpId::Unique,
+        {{sorted.values, sorted.indices, offsets}, {result.values, result.inverse, result.counts}},
+        execution);
+    return result;
 }
 
 Tensor hardmax(const Tensor& x, int axis, Execution execution) {

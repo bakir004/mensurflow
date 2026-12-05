@@ -439,6 +439,34 @@ const char* op_name(OpId op) {
         return "group_norm";
     case OpId::GroupNormBackward:
         return "group_norm_backward";
+    case OpId::LeakyReluBackward:
+        return "leaky_relu_backward";
+    case OpId::EluBackward:
+        return "elu_backward";
+    case OpId::SoftplusBackward:
+        return "softplus_backward";
+    case OpId::GatherNd:
+        return "gather_nd";
+    case OpId::ScatterNd:
+        return "scatter_nd";
+    case OpId::AsStridedBackward:
+        return "as_strided_backward";
+    case OpId::Bitcast:
+        return "bitcast";
+    case OpId::DepthToSpace:
+        return "depth_to_space";
+    case OpId::SpaceToDepth:
+        return "space_to_depth";
+    case OpId::SpaceToBatch:
+        return "space_to_batch";
+    case OpId::BatchToSpace:
+        return "batch_to_space";
+    case OpId::ReverseSequence:
+        return "reverse_sequence";
+    case OpId::CountUnique:
+        return "count_unique";
+    case OpId::Unique:
+        return "unique";
     }
     throw std::invalid_argument("invalid OpId");
 }

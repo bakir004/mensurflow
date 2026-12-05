@@ -3,6 +3,7 @@
 #include "backends/cpu/ops/elementwise/elementwise.hpp"
 
 #include "backends/cpu/ops/elementwise/parallel_cutoffs.hpp"
+#include "backends/cpu/ops/simd_exp.hpp"
 #include "backends/cpu/threads.hpp"
 
 #include <algorithm>
@@ -337,6 +338,147 @@ void silu_backward_f32(const float* x, const float* gradient, float* out, std::i
     });
 }
 
+// ---- derivatives that need exp (elu, softplus) ----------------------------------------------------
+// An AVX2 loop over whole vectors (simd::exp_avx2) when the CPU has it, and the scalar twin
+// (simd::exp_scalar, the same operations) for the last n % 8 elements and on other machines. Threads
+// share fixed blocks of 4096 elements, so the vector / scalar split does not depend on the thread
+// count either.
+namespace {
+
+constexpr std::int64_t exp_block = 1 << 12;
+
+inline float elu_derivative(float v, float alpha) {
+    return v <= 0.0f ? alpha * simd::exp_scalar(v) : 1.0f;
+}
+
+// The largest float x with (double)beta * x <= threshold, so that x > limit exactly when the forward
+// pass (which tests beta * x > threshold in double) returns x itself.
+float softplus_limit(float beta, float threshold) {
+    const double t = threshold;
+    float x = static_cast<float>(t / beta);
+    while (static_cast<double>(beta) * x > t) {
+        x = std::nextafter(x, -std::numeric_limits<float>::infinity());
+    }
+    while (static_cast<double>(beta) * std::nextafter(x, std::numeric_limits<float>::infinity()) <=
+           t) {
+        x = std::nextafter(x, std::numeric_limits<float>::infinity());
+    }
+    return x;
+}
+
+// sigmoid(beta * v) from z = exp(-|beta * v|), which cannot overflow; 1 on the linear branch.
+inline float softplus_derivative(float v, float beta, float limit) {
+    if (v > limit) {
+        return 1.0f;
+    }
+    const float s = beta * v;
+    const float z = simd::exp_scalar(-std::fabs(s));
+    return s < 0.0f ? z / (1.0f + z) : 1.0f / (1.0f + z);
+}
+
+#ifdef MENSURFLOW_EXP_AVX2
+// n is a multiple of 8.
+MENSURFLOW_EXP_TARGET void elu_backward_avx2(const float* x, const float* g, float* out,
+                                             std::int64_t n, float alpha) {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 a = _mm256_set1_ps(alpha);
+    for (std::int64_t i = 0; i < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 negative = _mm256_cmp_ps(v, zero, _CMP_LE_OQ); // NaN: false
+        const __m256 d = _mm256_blendv_ps(one, _mm256_mul_ps(a, simd::exp_avx2(v)), negative);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(d, _mm256_loadu_ps(g + i)));
+    }
+}
+
+MENSURFLOW_EXP_TARGET void softplus_backward_avx2(const float* x, const float* g, float* out,
+                                                  std::int64_t n, float beta, float limit) {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 b = _mm256_set1_ps(beta);
+    const __m256 lim = _mm256_set1_ps(limit);
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    for (std::int64_t i = 0; i < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 s = _mm256_mul_ps(b, v);
+        const __m256 z = simd::exp_avx2(_mm256_or_ps(s, sign)); // exp(-|s|)
+        const __m256 denominator = _mm256_add_ps(one, z);
+        const __m256 sigmoid =
+            _mm256_blendv_ps(_mm256_div_ps(one, denominator), _mm256_div_ps(z, denominator),
+                             _mm256_cmp_ps(s, zero, _CMP_LT_OQ));
+        const __m256 d = _mm256_blendv_ps(sigmoid, one, _mm256_cmp_ps(v, lim, _CMP_GT_OQ));
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(d, _mm256_loadu_ps(g + i)));
+    }
+}
+#endif
+
+// out[i] = scalar(x[i]) * g[i]; vector(lo, length) does the same for a stretch of whole vectors.
+template <class Scalar, class Vector>
+void exp_derivative_loop(const float* x, const float* g, float* out, std::int64_t n, Scalar scalar,
+                         Vector vector) {
+    const bool avx2 = simd::exp_avx2_available();
+    const std::int64_t whole = n / 8 * 8;
+    const std::int64_t blocks = (whole + exp_block - 1) / exp_block;
+    MENSURFLOW_PARALLEL_FOR(if (n > parallel_work_threshold))
+    for (std::int64_t block = 0; block < blocks; ++block) {
+        const std::int64_t lo = block * exp_block;
+        const std::int64_t length = std::min(exp_block, whole - lo);
+        if (avx2) {
+            vector(lo, length);
+        } else {
+            for (std::int64_t i = lo; i < lo + length; ++i) {
+                out[i] = scalar(x[i]) * g[i];
+            }
+        }
+    }
+    for (std::int64_t i = whole; i < n; ++i) {
+        out[i] = scalar(x[i]) * g[i];
+    }
+}
+
+} // namespace
+
+void leaky_relu_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                             float negative_slope) {
+    // A select instead of a derivative times the gradient (the same bits: 1 * g is g), which the
+    // compiler turns into a vector blend; the multiply-by-derivative form stayed scalar.
+    MENSURFLOW_PARALLEL_FOR(if (n > parallel_work_threshold))
+    for (std::int64_t i = 0; i < n; ++i) {
+        const float g = gradient[i];
+        out[i] = x[i] > 0.0f ? g : g * negative_slope;
+    }
+}
+
+void elu_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                      float alpha) {
+    exp_derivative_loop(
+        x, gradient, out, n, [alpha](float value) { return elu_derivative(value, alpha); },
+        [&](std::int64_t lo, std::int64_t length) {
+#ifdef MENSURFLOW_EXP_AVX2
+            elu_backward_avx2(x + lo, gradient + lo, out + lo, length, alpha);
+#else
+            (void)lo;
+            (void)length;
+#endif
+        });
+}
+
+void softplus_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                           float beta, float threshold) {
+    const float limit = softplus_limit(beta, threshold);
+    exp_derivative_loop(
+        x, gradient, out, n,
+        [beta, limit](float value) { return softplus_derivative(value, beta, limit); },
+        [&](std::int64_t lo, std::int64_t length) {
+#ifdef MENSURFLOW_EXP_AVX2
+            softplus_backward_avx2(x + lo, gradient + lo, out + lo, length, beta, limit);
+#else
+            (void)lo;
+            (void)length;
+#endif
+        });
+}
+
 void sqrt_f32(const float* x, float* out, std::int64_t n) {
     MENSURFLOW_PARALLEL_FOR(if (n > elementwise_parallel_cutoff(ElementwiseOp::sqrt)))
     for (std::int64_t i = 0; i < n; ++i) {
@@ -497,8 +639,9 @@ void relu6_f32(const float* x, float* out, std::int64_t n) {
 }
 
 void selu_f32(const float* x, float* out, std::int64_t n) {
-    constexpr float scale = 1.0507009873554805f;
-    constexpr float alpha = 1.6732632423543772f;
+    // static: MSVC (C3493) does not let a capture-less lambda read a local constexpr.
+    static constexpr float scale = 1.0507009873554805f;
+    static constexpr float alpha = 1.6732632423543772f;
     unary_elementwise<ElementwiseOp::selu>(x, out, n, [](float value) {
         return value < 0.0f ? (scale * alpha) * std::expm1(value) : scale * value;
     });

@@ -674,4 +674,268 @@ Tensor triu(const Tensor& x, std::int64_t diagonal, Execution execution) {
     return triangle(detail::OpId::Triu, x, diagonal, execution);
 }
 
+// ---- depth_to_space / space_to_depth ---------------------------------------------------------
+
+namespace {
+
+Tensor depth_space(detail::OpId op, const Tensor& x, std::int64_t block, DepthToSpaceMode mode,
+                   Execution execution) {
+    const char* name = detail::op_name(op);
+    require_defined(x, name);
+    if (x.dim() != 4) {
+        throw std::invalid_argument(std::string(name) + ": needs an NCHW tensor of rank 4, got " +
+                                    to_string(x.shape()));
+    }
+    if (block < 1) {
+        throw std::invalid_argument(std::string(name) + ": block_size must be at least 1, got " +
+                                    std::to_string(block));
+    }
+    const bool to_space = op == detail::OpId::DepthToSpace;
+    Shape out_shape = x.shape();
+    if (to_space) {
+        if (x.size(1) % (block * block) != 0) {
+            throw std::invalid_argument(
+                std::string(name) + ": " + std::to_string(x.size(1)) +
+                " channels are not a multiple of block_size^2 = " + std::to_string(block * block));
+        }
+        out_shape = {x.size(0), x.size(1) / (block * block), x.size(2) * block, x.size(3) * block};
+    } else {
+        if (x.size(2) % block != 0 || x.size(3) % block != 0) {
+            throw std::invalid_argument(std::string(name) + ": height and width of " +
+                                        to_string(x.shape()) + " must be multiples of " +
+                                        std::to_string(block));
+        }
+        out_shape = {x.size(0), x.size(1) * block * block, x.size(2) / block, x.size(3) / block};
+    }
+    Tensor out = Tensor::empty(out_shape, x.dtype(), x.device());
+    if (out.numel() > 0) {
+        detail::OpArgs args{{x.contiguous()}, {out}};
+        args.block_shape = {block};
+        args.crd = mode == DepthToSpaceMode::CRD;
+        detail::dispatch(op, args, execution);
+    }
+    record_unary(out, x, [to_space, block, mode, execution](const Tensor& g) {
+        return to_space ? space_to_depth(g, block, mode, execution)
+                        : depth_to_space(g, block, mode, execution);
+    });
+    return out;
+}
+
+} // namespace
+
+Tensor depth_to_space(const Tensor& x, std::int64_t block_size, DepthToSpaceMode mode,
+                      Execution execution) {
+    return depth_space(detail::OpId::DepthToSpace, x, block_size, mode, execution);
+}
+
+Tensor space_to_depth(const Tensor& x, std::int64_t block_size, DepthToSpaceMode mode,
+                      Execution execution) {
+    return depth_space(detail::OpId::SpaceToDepth, x, block_size, mode, execution);
+}
+
+// ---- space_to_batch / batch_to_space ---------------------------------------------------------
+
+namespace {
+
+// Validates the blocks and the (before, after) amounts of space_to_batch / batch_to_space and runs
+// the op. The unblocked tensor is seen as [batch, middle, space..., inner] and the blocked one as
+// [blocks * batch, middle, blocked..., inner].
+Tensor space_batch(detail::OpId op, const Tensor& x, const std::vector<std::int64_t>& block,
+                   const std::vector<std::int64_t>& amounts, int spatial_axis,
+                   Execution execution) {
+    const char* name = detail::op_name(op);
+    require_defined(x, name);
+    const bool to_batch = op == detail::OpId::SpaceToBatch;
+    const int m = static_cast<int>(block.size());
+    if (m == 0) {
+        throw std::invalid_argument(std::string(name) + ": block_shape is empty");
+    }
+    if (spatial_axis < 1 || spatial_axis + m > x.dim()) {
+        throw std::invalid_argument(std::string(name) + ": " + std::to_string(m) +
+                                    " blocked dimensions from axis " +
+                                    std::to_string(spatial_axis) +
+                                    " do not fit after the batch "
+                                    "dimension of " +
+                                    to_string(x.shape()));
+    }
+    std::vector<std::int64_t> pairs = amounts;
+    if (pairs.empty()) {
+        pairs.assign(static_cast<std::size_t>(2 * m), 0);
+    }
+    if (pairs.size() != static_cast<std::size_t>(2 * m)) {
+        throw std::invalid_argument(std::string(name) + ": needs " + std::to_string(2 * m) +
+                                    " (before, after) amounts, got " +
+                                    std::to_string(pairs.size()));
+    }
+    std::int64_t blocks = 1;
+    for (int d = 0; d < m; ++d) {
+        const auto du = static_cast<std::size_t>(d);
+        if (block[du] < 1) {
+            throw std::invalid_argument(std::string(name) +
+                                        ": block sizes must be at least 1, got " +
+                                        std::to_string(block[du]));
+        }
+        if (pairs[2 * du] < 0 || pairs[2 * du + 1] < 0) {
+            throw std::invalid_argument(std::string(name) + ": " +
+                                        (to_batch ? "paddings" : "crops") +
+                                        " must be non-negative");
+        }
+        blocks *= block[du];
+    }
+    Shape out_shape = x.shape();
+    Shape space(static_cast<std::size_t>(m)), blocked(static_cast<std::size_t>(m));
+    for (int d = 0; d < m; ++d) {
+        const auto du = static_cast<std::size_t>(d);
+        const std::int64_t size = x.size(spatial_axis + d);
+        const std::int64_t span = pairs[2 * du] + pairs[2 * du + 1];
+        if (to_batch) {
+            if ((size + span) % block[du] != 0) {
+                throw std::invalid_argument(
+                    std::string(name) + ": dimension " + std::to_string(spatial_axis + d) +
+                    " of size " + std::to_string(size) + " plus padding " + std::to_string(span) +
+                    " is not a multiple of block " + std::to_string(block[du]));
+            }
+            space[du] = size;
+            blocked[du] = (size + span) / block[du];
+        } else {
+            if (span > size * block[du]) {
+                throw std::invalid_argument(std::string(name) + ": crops of " +
+                                            std::to_string(span) + " exceed dimension " +
+                                            std::to_string(spatial_axis + d) + " of size " +
+                                            std::to_string(size * block[du]));
+            }
+            blocked[du] = size;
+            space[du] = size * block[du] - span;
+        }
+        out_shape[static_cast<std::size_t>(spatial_axis + d)] = to_batch ? blocked[du] : space[du];
+    }
+    if (to_batch) {
+        out_shape[0] = x.size(0) * blocks;
+    } else {
+        if (x.size(0) % blocks != 0) {
+            throw std::invalid_argument(std::string(name) + ": batch " + std::to_string(x.size(0)) +
+                                        " is not a multiple of the " + std::to_string(blocks) +
+                                        " blocks");
+        }
+        out_shape[0] = x.size(0) / blocks;
+    }
+    Tensor out = Tensor::empty(out_shape, x.dtype(), x.device());
+    if (out.numel() > 0 && x.numel() > 0) {
+        const detail::autograd::NoGradGuard guard; // the views below are internal
+        std::int64_t middle = 1, inner = 1;
+        for (int d = 1; d < spatial_axis; ++d) {
+            middle *= x.size(d);
+        }
+        for (int d = spatial_axis + m; d < x.dim(); ++d) {
+            inner *= x.size(d);
+        }
+        const std::int64_t batch = to_batch ? x.size(0) : out_shape[0];
+        Shape unblocked_view{batch, middle}, blocked_view{batch * blocks, middle};
+        unblocked_view.insert(unblocked_view.end(), space.begin(), space.end());
+        blocked_view.insert(blocked_view.end(), blocked.begin(), blocked.end());
+        unblocked_view.push_back(inner);
+        blocked_view.push_back(inner);
+        detail::OpArgs args{{x.contiguous().view(to_batch ? unblocked_view : blocked_view)},
+                            {out.view(to_batch ? blocked_view : unblocked_view)}};
+        args.block_shape = block;
+        args.padding = pairs;
+        detail::dispatch(op, args, execution);
+    } else if (out.numel() > 0) {
+        out = Tensor::zeros(out_shape, x.dtype(), x.device()); // only padding
+    }
+    record_unary(out, x, [to_batch, block, pairs, spatial_axis, execution](const Tensor& g) {
+        return to_batch ? batch_to_space(g, block, pairs, spatial_axis, execution)
+                        : space_to_batch(g, block, pairs, spatial_axis, execution);
+    });
+    return out;
+}
+
+} // namespace
+
+Tensor space_to_batch(const Tensor& x, const std::vector<std::int64_t>& block_shape,
+                      const std::vector<std::int64_t>& paddings, int spatial_axis,
+                      Execution execution) {
+    return space_batch(detail::OpId::SpaceToBatch, x, block_shape, paddings, spatial_axis,
+                       execution);
+}
+
+Tensor batch_to_space(const Tensor& x, const std::vector<std::int64_t>& block_shape,
+                      const std::vector<std::int64_t>& crops, int spatial_axis,
+                      Execution execution) {
+    return space_batch(detail::OpId::BatchToSpace, x, block_shape, crops, spatial_axis, execution);
+}
+
+// ---- reverse_sequence ------------------------------------------------------------------------
+
+Tensor reverse_sequence(const Tensor& x, const Tensor& lengths, int seq_axis, int batch_axis,
+                        Execution execution) {
+    require_defined(x, "reverse_sequence");
+    require_indices(lengths, x, "reverse_sequence");
+    const int seq = checked_axis(seq_axis, x.dim(), "reverse_sequence");
+    const int batch = checked_axis(batch_axis, x.dim(), "reverse_sequence");
+    if (seq == batch) {
+        throw std::invalid_argument("reverse_sequence: seq_axis and batch_axis are both " +
+                                    std::to_string(seq));
+    }
+    if (lengths.dim() != 1 || lengths.size(0) != x.size(batch)) {
+        throw std::invalid_argument("reverse_sequence: lengths " + to_string(lengths.shape()) +
+                                    " must be one-dimensional with one entry per batch entry (" +
+                                    std::to_string(x.size(batch)) + ")");
+    }
+    const std::int64_t limit = x.size(seq);
+    for (const std::int64_t length : lengths.to_vector<std::int64_t>()) {
+        if (length < 0 || length > limit) {
+            throw std::invalid_argument("reverse_sequence: length " + std::to_string(length) +
+                                        " is outside [0, " + std::to_string(limit) + "]");
+        }
+    }
+    Tensor out = Tensor::empty(x.shape(), x.dtype(), x.device());
+    const Tensor saved = saved_copy(lengths);
+    if (out.numel() > 0) {
+        const detail::autograd::NoGradGuard guard;
+        // x as [outer, a, middle, b, inner] with a, b the two axes in order.
+        const int first = std::min(seq, batch);
+        const int second = std::max(seq, batch);
+        std::int64_t outer = 1, middle = 1, inner = 1;
+        for (int d = 0; d < first; ++d) {
+            outer *= x.size(d);
+        }
+        for (int d = first + 1; d < second; ++d) {
+            middle *= x.size(d);
+        }
+        for (int d = second + 1; d < x.dim(); ++d) {
+            inner *= x.size(d);
+        }
+        const Shape view{outer, x.size(first), middle, x.size(second), inner};
+        detail::OpArgs args{{x.contiguous().view(view), saved}, {out.view(view)}};
+        args.axis = seq == first ? 1 : 3;
+        detail::dispatch(detail::OpId::ReverseSequence, args, execution);
+    }
+    record_unary(out, x, [saved, seq, batch, execution](const Tensor& g) {
+        return reverse_sequence(g, saved, seq, batch, execution);
+    });
+    return out;
+}
+
+// ---- bitcast ---------------------------------------------------------------------------------
+
+Tensor bitcast(const Tensor& x, DType dtype, Execution execution) {
+    require_defined(x, "bitcast");
+    if (dtype_size(dtype) != dtype_size(x.dtype())) {
+        throw std::invalid_argument(std::string("bitcast: ") + dtype_name(x.dtype()) + " (" +
+                                    std::to_string(dtype_size(x.dtype())) + " bytes) and " +
+                                    dtype_name(dtype) + " (" + std::to_string(dtype_size(dtype)) +
+                                    " bytes) differ in size");
+    }
+    if (dtype == DType::Bool && x.dtype() != DType::Bool) {
+        throw std::invalid_argument(std::string("bitcast: ") + dtype_name(x.dtype()) +
+                                    " bytes are not valid Bool values (0 or 1); compare instead");
+    }
+    Tensor out = Tensor::empty(x.shape(), dtype, x.device());
+    if (out.numel() > 0) {
+        detail::dispatch(detail::OpId::Bitcast, {{x.contiguous()}, {out}}, execution);
+    }
+    return out;
+}
+
 } // namespace mensurflow

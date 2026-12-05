@@ -215,6 +215,7 @@ mensurflow_add_test(einsum_test tests/ops/einsum_test.cpp)
 mensurflow_add_test(shape_ops_test tests/ops/shape_ops_test.cpp)
 mensurflow_add_test(scatter_masked_test tests/ops/scatter_masked_test.cpp)
 mensurflow_add_test(training_ops_test tests/ops/training_ops_test.cpp)
+mensurflow_add_test(shape_nd_test tests/ops/shape_nd_test.cpp)
 
 # Benchmarks are not tests: run them by hand, e.g. ./elementwise_benchmark.
 # The shared harness every benchmark uses (timing, checks, header, table): benchmarks/bench.hpp.
@@ -339,6 +340,7 @@ mensurflow_add_benchmark(softmax_loss_benchmark benchmarks/softmax_loss_benchmar
 mensurflow_add_benchmark(axis_ops_benchmark benchmarks/blas/axis_ops_benchmark.cpp)
 mensurflow_add_benchmark(conv_extra_benchmark benchmarks/conv/conv_extra_benchmark.cpp)
 mensurflow_add_benchmark(shape_indexing_benchmark benchmarks/shape_indexing_benchmark.cpp)
+mensurflow_add_benchmark(shape_nd_benchmark benchmarks/shape_nd_benchmark.cpp)
 
 # LibTorch from a CPU PyTorch wheel is an optional native reference, not a core dependency.
 # Configure a separate build directory with Torch's CMake prefix when enabling this target.

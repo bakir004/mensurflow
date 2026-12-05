@@ -1,5 +1,6 @@
 // Data movement: joining, cutting, padding, tiling and reordering tensors, the gradients of gather
-// and index_select, and sum_to_shape. The last argument says where an op runs (see
+// and index_select, sum_to_shape, moving blocks between depth, space and batch, reversing
+// variable-length sequences, and reinterpreting bits. The last argument says where an op runs (see
 // execution.hpp); the result is on the inputs' device.
 #pragma once
 
@@ -121,5 +122,66 @@ Tensor roll(const Tensor& x, const std::vector<std::int64_t>& shifts,
 // torch.tril / torch.triu. Records autograd.
 Tensor tril(const Tensor& x, std::int64_t diagonal = 0, Execution execution = Execution::Auto);
 Tensor triu(const Tensor& x, std::int64_t diagonal = 0, Execution execution = Execution::Auto);
+
+// ---- 2026-12-01 plan: blocks between depth, space and batch; sequences; bits -------------------
+// Every op below returns a new contiguous tensor (views are accepted as inputs), runs float32 on
+// the CPU (bitcast: any dtype), gives the same bits at every thread count (they are copies), and,
+// except bitcast, records autograd for x: each is a permutation of elements, so its gradient is the
+// inverse op applied to the output gradient.
+
+// The order of the b * b channels that make one output channel of depth_to_space.
+//   DCR  input channel (p * b + q) * C + k holds block position (p, q) of output channel k:
+//        ONNX DepthToSpace's default and TensorFlow's depth_to_space.
+//   CRD  input channel k * b * b + p * b + q: torch.nn.functional.pixel_shuffle (ONNX mode "CRD").
+enum class DepthToSpaceMode { DCR, CRD };
+
+// NCHW [N, C * b * b, H, W] -> [N, C, H * b, W * b]: out[n, k, i * b + p, j * b + q] is the input
+// channel of (k, p, q) at (i, j) (see DepthToSpaceMode). The channel count must be a multiple of
+// b * b; block_size >= 1. Super-resolution heads (pixel shuffle).
+Tensor depth_to_space(const Tensor& x, std::int64_t block_size,
+                      DepthToSpaceMode mode = DepthToSpaceMode::DCR,
+                      Execution execution = Execution::Auto);
+
+// The inverse: [N, C, H * b, W * b] -> [N, C * b * b, H, W], each b x b block of a channel moved
+// into b * b channels in the same order (CRD is torch.nn.functional.pixel_unshuffle). H and W must
+// be multiples of b.
+Tensor space_to_depth(const Tensor& x, std::int64_t block_size,
+                      DepthToSpaceMode mode = DepthToSpaceMode::DCR,
+                      Execution execution = Execution::Auto);
+
+// TensorFlow's space_to_batch_nd on the m = block_shape.size() dimensions that start at
+// `spatial_axis` (1, the TensorFlow / NHWC layout, by default; 2 for NCHW). Dimension 0 is the
+// batch B; the dimensions between it and spatial_axis and those after the blocked ones are carried
+// along. Each blocked dimension of size S is padded with zeros by (before, after) from `paddings`
+// (pairs in dimension order, all zeros when empty; S + before + after must be a multiple of the
+// block size b) and cut into blocks of b: the result has batch prod(block_shape) * B and size
+// (S + before + after) / b in that dimension, and batch entry o * B + s holds block offset o
+// (row-major over the m offsets) of sample s. Dilated convolution as an ordinary one: space_to_batch,
+// conv2d, batch_to_space.
+Tensor space_to_batch(const Tensor& x, const std::vector<std::int64_t>& block_shape,
+                      const std::vector<std::int64_t>& paddings = {}, int spatial_axis = 1,
+                      Execution execution = Execution::Auto);
+
+// The inverse (TensorFlow's batch_to_space_nd): the batch, a multiple of prod(block_shape), is
+// folded back into the blocked dimensions (size T becomes T * b), then (before, after) elements are
+// cropped from each of them (`crops` in dimension order, all zeros when empty; before + after <=
+// T * b). batch_to_space(space_to_batch(x, block, pads), block, pads) is x.
+Tensor batch_to_space(const Tensor& x, const std::vector<std::int64_t>& block_shape,
+                      const std::vector<std::int64_t>& crops = {}, int spatial_axis = 1,
+                      Execution execution = Execution::Auto);
+
+// Reverses the first lengths[i] elements along seq_axis of every entry i of batch_axis and copies
+// the rest, like ONNX ReverseSequence and tf.reverse_sequence (the defaults are ONNX's [T, B, ...]
+// layout). lengths is a 1-D I64 tensor with one entry per batch entry, each in [0, sequence
+// length]; the two axes must differ. A bidirectional RNN reads the padded batch backwards with it.
+Tensor reverse_sequence(const Tensor& x, const Tensor& lengths, int seq_axis = 0,
+                        int batch_axis = 1, Execution execution = Execution::Auto);
+
+// The bytes of x read as `dtype`, which must have the same size as x's dtype (F32 <-> I32,
+// F16 <-> BF16, I64, U8; Bool -> U8, but not other dtypes -> Bool, whose bytes must be 0 or 1), like
+// tf.bitcast or torch.Tensor.view(dtype), but a new tensor: no value is converted, so -0.0f becomes
+// the I32 0x80000000 and a NaN keeps its payload. Not differentiable. Unlike cast, which converts
+// values.
+Tensor bitcast(const Tensor& x, DType dtype, Execution execution = Execution::Auto);
 
 } // namespace mensurflow

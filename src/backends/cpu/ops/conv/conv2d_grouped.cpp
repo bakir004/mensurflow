@@ -1014,8 +1014,9 @@ MENSURFLOW_EXP_TARGET void direct_dots_avx2(const float* planes, std::int64_t st
                 const float* s1 = planes + ci * stride + offset[t1];
                 __m256 a00 = _mm256_setzero_ps(), a01 = a00, a10 = a00, a11 = a00;
                 __m256 a20 = a00, a21 = a00, a30 = a00, a31 = a00;
+                // GCC does not give a lambda its enclosing function's target, so it gets its own.
                 auto step = [&](std::int64_t q, __m256 v0, __m256 v1, __m256 g0, __m256 g1,
-                                __m256 g2, __m256 g3) {
+                                __m256 g2, __m256 g3) MENSURFLOW_EXP_TARGET {
                     (void)q;
                     a00 = _mm256_fmadd_ps(g0, v0, a00);
                     a01 = _mm256_fmadd_ps(g0, v1, a01);

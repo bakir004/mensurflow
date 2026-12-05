@@ -90,6 +90,16 @@ void tanh_backward_f32(const float* x, const float* gradient, float* out, std::i
 void gelu_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
                        bool approximate);
 void silu_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n);
+// PyTorch's derivatives, including at the kinks and for NaN inputs:
+//   leaky_relu  x > 0 ? 1 : negative_slope (0 and NaN take the slope)
+//   elu         x <= 0 ? alpha * exp(x) : 1 (0 takes alpha, NaN takes 1)
+//   softplus    beta * x > threshold ? 1 : sigmoid(beta * x) (NaN stays NaN)
+void leaky_relu_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                             float negative_slope);
+void elu_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                      float alpha);
+void softplus_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                           float beta, float threshold);
 
 // out[i] = sqrt(x[i]); negatives give NaN
 void sqrt_f32(const float* x, float* out, std::int64_t n);

@@ -29,6 +29,7 @@
 #include "core/tensor_access.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -725,6 +726,26 @@ void gelu_backward_kernel(const OpArgs& args, Stream&) {
                            data<float>(out), out.numel(), args.approximate);
 }
 
+// Inputs x and the upstream gradient; args.alpha is the slope or alpha (softplus: beta, with the
+// threshold in args.beta), as in the forward kernels.
+void leaky_relu_backward_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    cpu::leaky_relu_backward_f32(data<float>(args.inputs[0]), data<float>(args.inputs[1]),
+                                 data<float>(out), out.numel(), args.alpha);
+}
+
+void elu_backward_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    cpu::elu_backward_f32(data<float>(args.inputs[0]), data<float>(args.inputs[1]),
+                          data<float>(out), out.numel(), args.alpha);
+}
+
+void softplus_backward_kernel(const OpArgs& args, Stream&) {
+    const Tensor& out = args.outputs[0];
+    cpu::softplus_backward_f32(data<float>(args.inputs[0]), data<float>(args.inputs[1]),
+                               data<float>(out), out.numel(), args.alpha, args.beta);
+}
+
 template <typename Input, void (*Kernel)(const Input*, std::uint8_t*, std::int64_t)>
 void predicate_kernel(const OpArgs& args, Stream&) {
     const Tensor& out = args.outputs[0];
@@ -1213,6 +1234,116 @@ void group_norm_backward_kernel(const OpArgs& args, Stream&) {
         data<float>(args.outputs[0]), output(1), output(2), n, c, s, args.groups, args.epsilon);
 }
 
+// ---- Shape, indexing and scatter (2026-12-01 plan) ----------------------------------------
+
+// gather_nd: x viewed by the op as [rows, inner], the row number of each index tuple, and the
+// output [count, inner].
+void gather_nd_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& rows_of = args.inputs[1];
+    pick(cpu::gather_rows_f32_sequential,
+         cpu::gather_rows_f32_parallel)(data<float>(x), data<std::int64_t>(rows_of),
+                                        data<float>(args.outputs[0]), rows_of.numel(), x.size(1));
+}
+
+// as_strided backward: the gradient of the view (contiguous, the view's shape) added into a zeroed
+// output of n elements at args.view_offset with args.view_strides.
+void as_strided_backward_kernel(const OpArgs& args, Stream&) {
+    const Tensor& g = args.inputs[0];
+    const Tensor& out = args.outputs[0];
+    pick(cpu::strided_add_f32_sequential, cpu::strided_add_f32_parallel)(
+        data<float>(g), data<float>(out), out.numel(), args.view_offset, g.shape().data(),
+        args.view_strides.data(), g.dim());
+}
+
+// The first byte of a tensor of any dtype (data<T> scales the offset by sizeof(T)).
+std::byte* first_byte(const Tensor& t) {
+    return static_cast<std::byte*>(TensorAccess::buffer(t).native()) +
+           static_cast<std::size_t>(t.offset()) * t.itemsize();
+}
+
+// bitcast: contiguous input and output of the same byte size; registered for every dtype.
+void bitcast_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    pick(cpu::copy_bytes_sequential, cpu::copy_bytes_parallel)(
+        first_byte(x), first_byte(args.outputs[0]), static_cast<std::int64_t>(x.nbytes()));
+}
+
+// depth_to_space: x [n, c * b * b, h, w] and out [n, c, h * b, w * b]; args.block_shape = {b}.
+void depth_to_space_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& out = args.outputs[0];
+    pick(cpu::depth_to_space_f32_sequential,
+         cpu::depth_to_space_f32_parallel)(data<float>(x), data<float>(out), x.size(0), out.size(1),
+                                           x.size(2), x.size(3), args.block_shape[0], args.crd);
+}
+
+// space_to_depth: x [n, c, h * b, w * b] and out [n, c * b * b, h, w].
+void space_to_depth_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& out = args.outputs[0];
+    pick(cpu::space_to_depth_f32_sequential,
+         cpu::space_to_depth_f32_parallel)(data<float>(x), data<float>(out), x.size(0), x.size(1),
+                                           out.size(2), out.size(3), args.block_shape[0], args.crd);
+}
+
+// space_to_batch / batch_to_space: the op views the unblocked tensor as
+// [batch, middle, space..., inner] and the blocked one as [blocks * batch, middle, blocked...,
+// inner]; args.block_shape has the m block sizes and args.padding the (before, after) pairs.
+template <bool ToBatch> void space_batch_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& out = args.outputs[0];
+    const Tensor& unblocked = ToBatch ? x : out;
+    const Tensor& blocked = ToBatch ? out : x;
+    const int m = static_cast<int>(args.block_shape.size());
+    std::vector<std::int64_t> before(static_cast<std::size_t>(m));
+    for (std::size_t d = 0; d < before.size(); ++d) {
+        before[d] = args.padding[2 * d];
+    }
+    cpu::SpaceBatch g;
+    g.m = m;
+    g.batch = unblocked.size(0);
+    g.middle = unblocked.size(1);
+    g.inner = unblocked.size(-1);
+    g.space = unblocked.shape().data() + 2;
+    g.blocked = blocked.shape().data() + 2;
+    g.block = args.block_shape.data();
+    g.before = before.data();
+    if (ToBatch) {
+        pick(cpu::space_to_batch_f32_sequential,
+             cpu::space_to_batch_f32_parallel)(data<float>(x), data<float>(out), g);
+    } else {
+        pick(cpu::batch_to_space_f32_sequential,
+             cpu::batch_to_space_f32_parallel)(data<float>(x), data<float>(out), g);
+    }
+}
+
+// reverse_sequence: x viewed as [outer, a, middle, b, inner] with the lengths as the second input;
+// args.axis is 1 when a is the sequence axis and 3 when b is.
+void reverse_sequence_kernel(const OpArgs& args, Stream&) {
+    const Tensor& x = args.inputs[0];
+    pick(cpu::reverse_sequence_f32_sequential, cpu::reverse_sequence_f32_parallel)(
+        data<float>(x), data<std::int64_t>(args.inputs[1]), data<float>(args.outputs[0]), x.size(0),
+        x.size(1), x.size(2), x.size(3), x.size(4), args.axis == 1);
+}
+
+// unique, first pass: the sorted values in, the I64 block offsets of the run starts out.
+void count_unique_kernel(const OpArgs& args, Stream&) {
+    const Tensor& sorted = args.inputs[0];
+    pick(cpu::count_unique_f32_sequential, cpu::count_unique_f32_parallel)(
+        data<float>(sorted), sorted.numel(), data<std::int64_t>(args.outputs[0]));
+}
+
+// unique, second pass: inputs the sorted values, their input positions and the block offsets;
+// outputs the unique values, the inverse indices and the counts.
+void unique_kernel(const OpArgs& args, Stream&) {
+    const Tensor& sorted = args.inputs[0];
+    pick(cpu::unique_f32_sequential, cpu::unique_f32_parallel)(
+        data<float>(sorted), data<std::int64_t>(args.inputs[1]), data<std::int64_t>(args.inputs[2]),
+        sorted.numel(), data<float>(args.outputs[0]), data<std::int64_t>(args.outputs[1]),
+        data<std::int64_t>(args.outputs[2]));
+}
+
 class CpuBackend final : public Backend {
   public:
     DeviceType type() const override { return DeviceType::CPU; }
@@ -1278,6 +1409,9 @@ class CpuBackend final : public Backend {
         add(OpId::TanhBackward, backward_kernel<tanh_backward_f32>);
         add(OpId::GeluBackward, gelu_backward_kernel);
         add(OpId::SiluBackward, backward_kernel<silu_backward_f32>);
+        add(OpId::LeakyReluBackward, leaky_relu_backward_kernel);
+        add(OpId::EluBackward, elu_backward_kernel);
+        add(OpId::SoftplusBackward, softplus_backward_kernel);
         add(OpId::Sqrt, unary_kernel<sqrt_f32>);
         add(OpId::Exp, unary_kernel<exp_f32>);
         add(OpId::Sigmoid, unary_kernel<sigmoid_f32>);
@@ -1475,6 +1609,21 @@ class CpuBackend final : public Backend {
         add(OpId::GradientScale, gradient_scale_kernel);
         add(OpId::GroupNorm, group_norm_kernel);
         add(OpId::GroupNormBackward, group_norm_backward_kernel);
+
+        add(OpId::GatherNd, gather_nd_kernel);
+        add(OpId::ScatterNd, index_put_kernel); // tuples turned into rows, as index_put does
+        add(OpId::AsStridedBackward, as_strided_backward_kernel);
+        for (DType type : {DType::F32, DType::F16, DType::BF16, DType::I32, DType::I64, DType::U8,
+                           DType::Bool}) {
+            dispatcher.register_kernel({OpId::Bitcast, DeviceType::CPU, type}, bitcast_kernel);
+        }
+        add(OpId::DepthToSpace, depth_to_space_kernel);
+        add(OpId::SpaceToDepth, space_to_depth_kernel);
+        add(OpId::SpaceToBatch, space_batch_kernel<true>);
+        add(OpId::BatchToSpace, space_batch_kernel<false>);
+        add(OpId::ReverseSequence, reverse_sequence_kernel);
+        add(OpId::CountUnique, count_unique_kernel);
+        add(OpId::Unique, unique_kernel);
     }
 
   private:
