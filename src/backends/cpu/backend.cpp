@@ -5,6 +5,7 @@
 #include "backends/backend.hpp"
 
 #include "backends/cpu/affinity.hpp"
+#include "backends/cpu/buffer_cache.hpp"
 #include "backends/cpu/ops/blas/blas.hpp"
 #include "backends/cpu/ops/conv/conv2d.hpp"
 #include "backends/cpu/ops/conv/pooling.hpp"
@@ -43,20 +44,17 @@ namespace {
 // build has OpenMP (matmul prefers the packed AVX2 kernel when the CPU has it). Every other kernel is a single function that parallelizes itself.
 constexpr bool use_parallel = cpu::has_openmp();
 
-// 64-byte alignment fits a cache line and the widest SIMD loads (AVX-512).
-constexpr std::size_t alignment = 64;
-
 class CpuBuffer final : public Buffer {
   public:
     explicit CpuBuffer(std::size_t bytes) : size_(bytes) {
         if (bytes > 0) {
-            data_ = ::operator new(bytes, std::align_val_t{alignment});
+            data_ = cpu::allocate_buffer(bytes); // large blocks are reused (buffer_cache.hpp)
         }
     }
 
     ~CpuBuffer() override {
         if (data_ != nullptr) {
-            ::operator delete(data_, std::align_val_t{alignment});
+            cpu::free_buffer(data_, size_);
         }
     }
 

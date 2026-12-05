@@ -1679,7 +1679,59 @@ ran at 365 GFLOP/s, against 1158 for the kernel into a reused buffer. The kernel
   is the concurrent faults that cost.
 - Every op that returns a large tensor pays this, not only matmul. The fix would be a CPU allocator
   that keeps freed large blocks for reuse. That changes how much memory the library holds, so it is
-  an open item, not done.
+  an open item, not done. (Done in section 34.)
+
+### 34. Freed large CPU buffers kept for reuse
+
+**Why.** See the end of section 33. On Windows a large block comes fresh from the system on every
+allocation, and the threads of a parallel kernel then page-fault into the new output at the same
+time. Through `mf::matmul` this cost up to 3x.
+
+**What.** `src/backends/cpu/buffer_cache.hpp/.cpp`, used by every CPU tensor (`CpuBuffer` in
+`backend.cpp`):
+
+- Blocks of 256 KB and up are rounded to a size class (at most 1/8 larger). When freed, they go
+  into a list per class instead of back to the system.
+- An allocation takes the most recently freed block of its class.
+- The cache holds at most a limit: the smaller of 1 GB and a quarter of physical memory, or
+  `MENSURFLOW_CPU_CACHE_MB` (0 turns it off). Past the limit, the least recently freed blocks
+  go back first. `set_buffer_cache_limit` and `release_buffer_cache` change it at run time.
+- Smaller blocks use the heap as before; the heap already reuses them.
+- Reused memory is not cleared. `Tensor::empty` never promised cleared memory, and all tests pass.
+
+**Measured** (2026-12-05, 5900X, 24 threads, `pool_spin_benchmark` through `mf::matmul`,
+`MENSURFLOW_CPU_CACHE_MB=0` against the default, two alternated runs, GFLOP/s):
+
+| Product | Cache off | Cache on |
+|---|---|---|
+| 512 x 3072 x 768 | 106-364 | 1196 (the kernel alone: 1158) |
+| 2048³ | 914-961 | 1068-1161 |
+| 256 x 4096 x 4096 | 754-768 | 1037-1046 |
+| 64 x 512 x 784 (128 KB output, below the cache) | 673 | 669-673 |
+
+The elementwise ops gain more than the product. In `relu` + `add` over the output, both outputs
+are fresh too:
+
+- 512 x 3072: 2.2-2.3 ms -> 0.31-0.34 ms (7x);
+- 2048 x 2048: 4.7-5.1 ms -> 2.4 ms;
+- 256 x 4096: 2.2 ms -> 0.39 ms.
+
+Every op that returns a large tensor gains the same way. That includes conv, pooling and the
+backward pass, though none of those has been timed through the API yet.
+
+**Cost.** Up to the limit (1 GB on this machine) of freed memory stays with the process. A network
+reuses the same few sizes, so in practice the cache holds about one step's worth of temporaries.
+
+**Tests.** `buffer_cache_test`:
+
+- reuse by size class, most recent block first;
+- small blocks bypass the cache;
+- the limit is kept, lowering it gives blocks back, and 0 turns the cache off;
+- 6 threads allocating and freeing at once;
+- a product repeated on recycled outputs gives identical results.
+
+Built for macOS and Linux with Zig. Not timed on Linux, where glibc's allocator behaves
+differently.
 
 ## Where we stand against OpenBLAS (Ryzen 9 5900X, latest run, default settings)
 
@@ -1790,7 +1842,7 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 |---|---|
 | Threaded efficiency (85-89% of the 1333 GFLOP/s chip peak at n = 2048-4096; level with OpenBLAS at n = 2048 on 4-8 threads) | Overlapped packing and multi-panel `pack_b` are done (sections 16, 18). Left: the micro-kernel runs at about 94% of peak under 12 threads against 97% under 6, and 1.4-3% barrier wait remains |
 | The slowdown of calls after idle time (sections 14, 16, 33) | Mostly fixed in section 33: the pool's workers now spin 50 ms instead of 2 ms, and 2048 after 5 ms idle is level with back to back. Left: idle gaps longer than 50 ms whose call lands in the bad window (not seen at 60-110 ms gaps); the size dependence of sections 14 and 16 (n = 2560-3072) has not been rechecked with the new spin. BIOS "DF C-states" off is still untested (the user's decision, it changes idle power) |
-| Fresh output buffers (section 33) | Large outputs come fresh from the OS on Windows, and the threads' concurrent page faults cost up to 3x (512 x 3072 x 768 through `mf::matmul`: 365 GFLOP/s against 1158 for the kernel). A caching CPU allocator, keeping freed large blocks for reuse, would fix it for every op. It changes how much memory the library holds, so it is a design decision. Measure Linux too |
+| Fresh output buffers (sections 33, 34) | Fixed on Windows by the buffer cache (section 34). Left: time conv and a whole training step through the API with and without it, and measure on Linux and macOS |
 | Strategy 5 at n = 1024 | Much faster back to back (1054-1088) but erratic in the other modes; if the slowdown above is fixed, the chiplet split may pay off at larger sizes too |
 | Linux timings and the i7 laptop | The Linux pinning code (sysfs topology, `pthread_setaffinity_np`) compiles and passes `affinity_test` and `gemm_packed_test` on the GitHub Ubuntu runner, but nothing has been timed on Linux; the i7 (4 cores, 8 threads, 256 KB L2) has no threaded measurements, and its small-L2 defaults are untested |
 | Quiet-machine repeat runs | All numbers here are single runs; OpenBLAS at 24 threads varies by up to 40% |
@@ -1836,6 +1888,7 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | `benchmarks/blas/gemm_shapes_tune_benchmark.cpp`, `gemm_shapes.hpp` | The auto-tuner on the 25 shapes (section 31); the shared shape list |
 | `docs/benchmarks/tuning/` | The tuner's results files, one per machine and date |
 | `benchmarks/blas/thread_pool_benchmark.cpp` | What a pool team costs: an empty call, a barrier, a call with fixed work, per team size |
+| `src/backends/cpu/buffer_cache.hpp`, `.cpp` | Freed large CPU buffers kept for reuse (section 34); test `tests/core/buffer_cache_test.cpp` |
 | `benchmarks/blas/pool_spin_benchmark.cpp` | A product followed by elementwise ops, caller work or idle time, per pool spin value (section 33) |
 | `CMakeLists.txt`, `docs/BENCHMARKING.md` | Build options and how to run the comparison |
 

@@ -56,6 +56,7 @@ add_library(mensurflow
     src/backends/cpu/backend.cpp
     src/backends/cpu/affinity.cpp
     src/backends/cpu/thread_pool.cpp
+    src/backends/cpu/buffer_cache.cpp
     src/backends/cpu/ops/blas/blas.cpp
     src/backends/cpu/ops/conv/conv2d.cpp
     src/backends/cpu/ops/conv/pooling.cpp
@@ -163,6 +164,7 @@ endfunction()
 mensurflow_add_test(dtype_test tests/core/dtype_test.cpp)
 mensurflow_add_test(device_test tests/core/device_test.cpp)
 mensurflow_add_test(shape_test tests/core/shape_test.cpp)
+mensurflow_add_test(buffer_cache_test tests/core/buffer_cache_test.cpp)
 mensurflow_add_test(tensor_test tests/core/tensor_test.cpp)
 mensurflow_add_test(view_test tests/core/view_test.cpp)
 mensurflow_add_test(autograd_test tests/core/autograd_test.cpp)
