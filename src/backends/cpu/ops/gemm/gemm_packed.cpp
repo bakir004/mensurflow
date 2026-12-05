@@ -36,7 +36,7 @@
 // AVX-512 kernel where the CPU has it (both chosen at run time; a CPU without AVX2 uses the plain
 // loops). 64-bit ARM: the 8 x 12 NEON kernel. Everything else uses the plain loops. The blocking,
 // packing and threading code is the same for all kernels; only the micro-kernel, the AVX2 packers and
-// a few AVX2 special paths (one row, narrow outputs) differ.
+// the special paths (one row, narrow outputs; AVX2 here, NEON in gemm_special_neon.hpp) differ.
 #if defined(__x86_64__) || defined(_M_X64)
 #define MENSURFLOW_PACKED_GEMM 1
 #define MENSURFLOW_GEMM_X86 1
@@ -84,6 +84,7 @@
 #include "backends/cpu/ops/gemm/gemm_kernel_avx512.hpp"
 #elif defined(MENSURFLOW_GEMM_NEON)
 #include "backends/cpu/ops/gemm/gemm_kernel_neon.hpp"
+#include "backends/cpu/ops/gemm/gemm_special_neon.hpp"
 #endif
 
 namespace mensurflow::cpu {
@@ -175,6 +176,10 @@ constexpr double min_macs_for_smt = 1024.0 * 1024.0 * 1024.0;
 constexpr std::int64_t smt_min_rows = 512;
 constexpr std::int64_t smt_max_depth = 96;
 constexpr std::int64_t smt_max_depth_rows = 160;
+// One row times a matrix (row_times_matrix): a thread per this many bytes of B, and at least
+// one_row_min_cols columns of C per thread (see gemm_parallel).
+constexpr double one_row_bytes_per_thread = 128.0 * 1024.0;
+constexpr std::int64_t one_row_min_cols = 32;
 // PackedGemmBlocking::private_b == 2: products with at most this many rows pack B privately.
 constexpr std::int64_t private_b_max_rows = 512;
 // Shared B with few panels: the rows of C are split into tiles of at least this many rows.
@@ -1573,11 +1578,44 @@ MENSURFLOW_TARGET_AVX2 static void gemm_narrow(const float* a, std::int64_t rsa,
     }
 }
 
-constexpr bool avx2_paths = true;
+constexpr bool special_paths = true;
+constexpr std::int64_t row_packed_nr = 16; // the panels row_times_packed reads
 
-#else // not x86: the one-row and narrow-output products go through the packed kernel
+#elif defined(MENSURFLOW_GEMM_NEON) // the same special paths with NEON (gemm_special_neon.hpp)
 
-constexpr bool avx2_paths = false;
+static bool narrow_output(std::int64_t m, std::int64_t n, std::int64_t k, std::int64_t csa) {
+    return blocking_state().narrow != 0 && n < 16 && csa == 1 && m >= 1 && k >= 8;
+}
+
+static void gemm_narrow(const float* a, std::int64_t rsa, const float* b, std::int64_t rsb,
+                        std::int64_t csb, float* c, std::int64_t ldc, std::int64_t m,
+                        std::int64_t n, std::int64_t k) {
+    // The depth is cut so that the n rows of B stay in half the L2, as on x86.
+    const std::int64_t l2 = cache_bytes(2) > 0 ? cache_bytes(2) : 256 * 1024;
+    const std::int64_t kc_cap = std::max<std::int64_t>(64, l2 / 2 / (4 * n) / 8 * 8);
+    ScratchBuffer& packed = scratch_b();
+    packed.reserve(static_cast<std::size_t>(n * ((std::min(k, kc_cap) + 7) / 8 * 8)));
+    detail::gemm_narrow_neon(a, rsa, b, rsb, csb, c, ldc, m, n, k, packed.data, kc_cap);
+}
+
+static void row_times_matrix(const float* a, std::int64_t csa, const float* b, std::int64_t rsb,
+                             float* c, std::int64_t n, std::int64_t k) {
+    detail::row_times_matrix_neon(a, csa, b, rsb, c, n, k);
+}
+
+static void row_times_packed(const float* a, std::int64_t csa, const float* pre, std::int64_t KC,
+                             std::int64_t n_padded, std::int64_t p0, std::int64_t p1, float* c,
+                             std::int64_t n, std::int64_t k) {
+    detail::row_times_packed_neon(a, csa, pre, KC, n_padded, p0, p1, c, n, k);
+}
+
+constexpr bool special_paths = true;
+constexpr std::int64_t row_packed_nr = detail::neon_row_packed_nr;
+
+#else // neither: the one-row and narrow-output products go through the packed kernel
+
+constexpr bool special_paths = false;
+constexpr std::int64_t row_packed_nr = 0;
 
 static bool narrow_output(std::int64_t, std::int64_t, std::int64_t, std::int64_t) { return false; }
 static void gemm_narrow(const float*, std::int64_t, const float*, std::int64_t, std::int64_t,
@@ -1587,7 +1625,7 @@ static void row_times_matrix(const float*, std::int64_t, const float*, std::int6
 static void row_times_packed(const float*, std::int64_t, const float*, std::int64_t, std::int64_t,
                              std::int64_t, std::int64_t, float*, std::int64_t, std::int64_t) {}
 
-#endif // MENSURFLOW_GEMM_X86
+#endif // MENSURFLOW_GEMM_X86 / MENSURFLOW_GEMM_NEON (special paths)
 
 // The single-thread product. `pre` (optional) is B already packed by pack_b_f32 with depth blocks
 // of pre_kc; b, rsb and csb are then not used.
@@ -1608,7 +1646,7 @@ static void gemm_single(const float* a, std::int64_t rsa, std::int64_t csa, cons
         matmul_strided_fallback(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, false);
         return;
     }
-    if (avx2_paths && pre == nullptr && m == 1 && csb == 1) {
+    if (special_paths && pre == nullptr && m == 1 && csb == 1) {
         row_times_matrix(a, csa, b, rsb, c, n, k);
         return;
     }
@@ -1635,7 +1673,7 @@ static void gemm_single(const float* a, std::int64_t rsa, std::int64_t csa, cons
     const std::int64_t mc_max = std::min(MC, round_up(m, MR));
     const std::int64_t nc_max = std::min(NC, round_up(n, NR));
     const std::int64_t n_padded = round_up(n, NR);
-    if (avx2_paths && pre != nullptr && m == 1 && NR == 16) {
+    if (special_paths && pre != nullptr && m == 1 && NR == row_packed_nr) {
         row_times_packed(a, csa, pre, KC, n_padded, 0, n_padded / NR, c, n, k);
         return;
     }
@@ -1750,16 +1788,32 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
         threads = std::min<std::int64_t>(t_call.threads, max_threads());
         threads_wanted = threads;
     }
+    // One row (see row_times_matrix) does one multiply-add per float of B it reads, so its time is
+    // the reading of B, and its team follows the bytes of B instead of the multiply-adds: one thread
+    // per one_row_bytes_per_thread of B, one per core (the second thread of a core: 1 x 1024 x 1024
+    // 49-63 GFLOP/s on 24 threads against 54-104 on 12). The rule above gave 1 x 512 x 784 (1.6 MB
+    // of B, 0.4M multiply-adds) a single thread, and the one-row path then at most n / 256 (section
+    // 32 has the 5900X A/B).
+    const bool one_row = special_paths && pre == nullptr && m == 1 && csb == 1;
+    if (one_row && t_call.threads <= 0) {
+        const double b_bytes = 4.0 * static_cast<double>(n) * static_cast<double>(k);
+        threads = std::min<std::int64_t>(
+            max_threads(), std::max<std::int64_t>(
+                               1, static_cast<std::int64_t>(b_bytes / one_row_bytes_per_thread)));
+        if (physical_cores > 0) {
+            threads = std::min<std::int64_t>(threads, physical_cores);
+        }
+    }
     const bool worth = threads > 1 && macs > static_cast<double>(parallel_work_threshold);
     if (!worth || !packed_gemm_supported()) {
         // Also handles m, n or k == 0, and a CPU without AVX2.
         gemm_single(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, pre, pre_kc);
         return;
     }
-    if (avx2_paths && pre == nullptr && m == 1 && csb == 1) {
-        // One row (see row_times_matrix): each thread computes its own run of columns. At least 256
+    if (one_row) {
+        // One row (see row_times_matrix): each thread computes its own run of columns. At least 32
         // columns per thread; on the pool, or on this thread alone when the pool is taken.
-        const std::int64_t team = std::min<std::int64_t>(threads, n / 256);
+        const std::int64_t team = std::min<std::int64_t>(threads, n / one_row_min_cols);
         if (team > 1 && blocking_state().pool != 0) {
             const int skip = worker_on_callers_core(team, blocking_state().pin != 0);
             auto body = [&](int worker) {
@@ -1820,7 +1874,7 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
     const std::int64_t kc_max = std::min(KC, k);
     const std::int64_t nc_max = std::min(NC, round_up(n, NR));
     const std::int64_t n_padded = round_up(n, NR);
-    if (avx2_paths && pre != nullptr && m == 1 && NR == 16) {
+    if (special_paths && pre != nullptr && m == 1 && NR == row_packed_nr) {
         // One row times a prepacked B (see row_times_packed): the threads share out the panels.
         const std::int64_t panels = n_padded / NR;
         const std::int64_t team = std::min<std::int64_t>(threads, panels / 16);

@@ -1521,6 +1521,73 @@ Notes on these results:
 sizes and thread counts (`docs/plan/MATMUL_PORTING.md`). A result that wins on most shapes of one
 kind of CPU becomes a default there, behind a condition that is false on the 5900X.
 
+### 32. The M3 Pro's first run, and what it changed
+
+Bakir ran the NEON kernel on his Apple M3 Pro (5 performance + 6 efficiency cores) on
+2026-12-02: `docs/benchmarks/bakir-m3pro-2026-12-02.md`, tuner file
+`docs/benchmarks/tuning/bakir-m3pro-2026-12-02.txt`. It was one run, on battery.
+
+| | Geometric mean over the 25 shapes |
+|---|---|
+| NEON vs the plain loops it replaced | **2.87x** |
+| Against OpenBLAS 0.3.34 | **0.98x** (ahead on 16 of 25; 1.07-1.64x on every large product) |
+| Against Accelerate (AMX units, not NEON) | 0.45x |
+
+- **The kernel itself is fine.** One thread reaches 120-127 GFLOP/s on large products, about 95%
+  of the ~130 GFLOP/s P-core peak, level with OpenBLAS.
+- **11 threads beat 5 on every large product** (646 against 421-432 at 256 x 4096 x 4096). So the
+  efficiency cores help even with an equal split, and the tuner never preferred 5. A weighted
+  split is not urgent.
+- **The losses were the two special paths, which ARM did not have.** One row, 1 x 512 x 784, ran at
+  1-2 GFLOP/s (0.50x the old loops, 0.22x OpenBLAS). The 10-class head, 64 x 10 x 512, ran at
+  7 GFLOP/s (0.58x). Both went through packing for a tile that is mostly empty.
+- **Small products measured 3-4x lower in the shapes benchmark than in the tuner.** For
+  example, 64 x 512 x 784 on 5 threads: 85-97 GFLOP/s against 394. Even one thread is affected
+  (27-31 GFLOP/s, against 120 on large products). The likely cause is the benchmark's 300 ms pause
+  before each library. An idle Apple core drops its clock and takes tens of milliseconds to come
+  back, longer than a small product is timed (7 samples of 2 ms). Large products run for seconds,
+  so they are not affected. Not yet confirmed on the M3.
+
+**Changes (2026-12-05).**
+
+1. **NEON one-row and narrow paths** (`gemm_special_neon.hpp`): `row_times_matrix`,
+   `row_times_packed` (12-column panels) and the dot-product narrow path, all ports of the AVX2
+   ones.
+   - The narrow path takes 4 rows x 6 columns: 24 accumulators of the 32 registers.
+   - The compiled loop (clang, aarch64) has 24 `fmla` and 5 loads per 4 depth steps, with no
+     spills.
+   - Checked against a float64 reference with an x86 emulation of the intrinsics: every shape of
+     the test lists, strided A, transposed B, depth cut into blocks.
+   - The macOS CI job runs `gemm_packed_test` on them. **Not timed on ARM yet.**
+   - x86 code is unchanged except the renamed guard (`avx2_paths` -> `special_paths`,
+     `NR == 16` -> `NR == row_packed_nr`).
+2. **One-row thread count, all CPUs.** One row does one multiply-add per float of B it reads, so
+   its time is reading B. The multiply-add rule gave 1 x 512 x 784 one thread (0.4M
+   multiply-adds), and the one-row path then took at most n / 256 threads. Now it takes one thread
+   per 128 KB of B and at least 32 columns per thread, one per core.
+   - The 5900X, `shape=` A/B of the old exe against the new, alternated 5 times at 12 threads.
+     Medians are in GFLOP/s, with the range in brackets:
+
+     | Shape | Old | New |
+     |---|---|---|
+     | 1 x 512 x 784 | 39 (38-39) | 48 (41-124) |
+     | 1 x 1024 x 1024 | 75 (62-79) | 104 (54-110) |
+     | 1 x 768 x 3072 | 66 (56-67) | 70 (59-108) |
+     | 1 x 4096 x 4096, 1 x 32000 x 768 | level (memory-bound) | level |
+
+   - **The new numbers are bimodal:** about 45 or about 110 for the same call. B (1.6-4 MB) fits in
+     the L2s of 12 cores together, so when each thread meets its columns of B in its own L2 again,
+     the product runs from L2; when it does not, from L3. The low mode is still at or above the old
+     number.
+   - The second thread of a core was tried and dropped. 1 x 1024 x 1024 on 24 threads ran at
+     49-63 GFLOP/s, against 54-104 on 12.
+3. **`warm=` in the shapes benchmark:** milliseconds of calls after the pause, before timing.
+   The default is 100 on macOS and 0 elsewhere, so 5900X numbers are unchanged. The header prints
+   both the pause and the warm-up.
+
+**Still open on ARM:** vectorized packers (plan step 5c); a rerun on mains power with the warm-up,
+which should show the real small-product numbers; the tuner again with `retune=1`.
+
 ## Where we stand against OpenBLAS (Ryzen 9 5900X, latest run, default settings)
 
 `matmul_openblas_benchmark 128 256 512 1024 2048 4096 8192`, OpenBLAS 0.3.34, after section 25
@@ -1640,8 +1707,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | Repeat the reference comparison on a quiet machine, on other hardware, and with oneDNN, BLIS and LIBXSMM | Section 27 is one noisy run on one two-chiplet processor. Before any claim outside this machine: repeat runs, an EPYC and an Intel machine, the square-matrix table with MKL and AOCL-BLIS, and the libraries a framework actually calls for these shapes (oneDNN) |
 | 2 to 5 rows | 2 to 5 rows fill only part of the 6 rows of the tile (4 x 512 x 784: 31 GFLOP/s on one thread). A multi-row version of `row_times_matrix` would help. Narrow outputs (n below 16) are done (section 28), except with an A that is not contiguous along the depth |
 | Thread count for small products | Now 256K multiply-adds per thread, at most half the B panels below 4M, one chiplet split from 4M, caller pinned from 12M. These limits were set on a handful of shapes each; cubes of 96-200 and depths of 8-32 are still uneven (160 x 160 x 160: 286-378 on 12 threads, 315 on 4) |
-| Time the NEON and AVX-512 kernels (section 30) | Neither has run on real hardware for speed. On the M3 Pro: `gemm_shapes_openblas_benchmark` against Accelerate (not wired in yet), then a block-size sweep. Then vectorized ARM packers, a weighted split for performance and efficiency cores, and NEON versions of the one-row and narrow paths. AVX-512 needs a rented machine (Zen 4/5 or a Xeon), a 12-row A packer, and a comparison against `MENSURFLOW_GEMM_NO_AVX512=1` |
-| Thread counts for one-row, narrow and small products (section 31) | The tuner found 1.39-1.48x on batch 1 and on the 10-class head with 12 threads instead of the 1-2 the rules give, and 1.10-1.20x on batch 16-32. Check by alternated A/B with `shape=` and a forced team, then loosen the rules (at least 256 columns per thread for one row, `m / 32` for narrow outputs, `min_macs_per_thread`). Recheck the 1.73x of 784 x 512 x 16 on 24 threads, probably a noisy default. Maybe add the layout of the operands to the tuner's key |
+| ARM after the first M3 Pro run (section 32) | NEON one-row and narrow paths are written but not timed. Next on the M3: rerun the shapes benchmark plugged in (with the new warm-up) to confirm the small-product numbers, then NEON packers (A in 8-row, B in 12-column panels). Block sizes and the P/E split showed no gain in the tuner. AVX-512 still needs a rented machine (Zen 4/5 or a Xeon), a 12-row A packer, and a comparison against `MENSURFLOW_GEMM_NO_AVX512=1` |
+| Thread counts for narrow and small products (section 31) | One row is done (section 32). Left: the 10-class head (the tuner found 1.48x with 6-12 threads; the narrow path needs `m / 32`) and batch 16-32 (1.10-1.20x). Check by alternated A/B with `shape=`, then loosen `m / 32` and `min_macs_per_thread`. Recheck the 1.73x of 784 x 512 x 16 on 24 threads, probably a noisy default. Maybe add the layout of the operands to the tuner's key. The one-row speed is bimodal (B in the L2s or not, section 32) |
 | Fuse alpha and beta into the kernel (probably another time) | `gemm` applies alpha and beta as separate elementwise passes over C (`mul`, `scal`, `add`, each a full read and write plus a temporary). Fusing them into the micro-kernel's C update (scale the accumulators by alpha, add beta times the old C when storing) would remove those passes and temporaries. Estimated cost of the passes at n = 2048 (not measured): about 4 ms on top of a 16 ms product with both alpha and beta, about 1 ms with alpha only, and several times the product when k is small. It only matters for `gemm` calls with alpha other than 1 or beta other than 0; `matmul` and the backward pass are unaffected. Decided to postpone until such calls are on a hot path; measure `gemm` against `matmul` first |
 
 ## Files
@@ -1651,6 +1718,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | `src/backends/cpu/ops/gemm/gemm_packed.hpp`, `.cpp` | The kernel, packing, threading, CPU detection and block sizes |
 | `src/backends/cpu/ops/gemm/gemm_kernel_avx512.hpp` | The 12 x 32 AVX-512 micro-kernel (section 30) |
 | `src/backends/cpu/ops/gemm/gemm_kernel_neon.hpp` | The 8 x 12 NEON micro-kernel for 64-bit ARM (section 30) |
+| `src/backends/cpu/ops/gemm/gemm_special_neon.hpp` | NEON one-row and narrow-output paths (section 32) |
+| `docs/benchmarks/bakir-m3pro-2026-12-02.md` | First M3 Pro run: old vs NEON vs OpenBLAS vs Accelerate, tuner summary |
 | `src/backends/cpu/backend.cpp` | Selects the packed kernel for `matmul` |
 | `src/backends/cpu/ops/gemm/gemm_pack.hpp` | Scalar and AVX2 packing, including the strided layouts |
 | `src/ops/blas.cpp`, `src/backends/cpu/backend.cpp` | `matmul` passes strided CPU views on without a copy |

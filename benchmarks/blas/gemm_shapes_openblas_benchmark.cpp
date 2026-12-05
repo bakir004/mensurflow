@@ -20,6 +20,9 @@
 //                is macOS only and has no exact thread count, see reference_blas.hpp)
 //     settle=    pause in ms before each library is timed (default 300: the OpenMP workers of MKL
 //                and AOCL-BLIS spin for 200 ms after a call and would take cores from the next)
+//     warm=      ms of calls after the pause, before the timing (default 100 on macOS, 0 elsewhere:
+//                after the pause an Apple core starts at a low clock and needs tens of ms to come
+//                back up, longer than a small product is timed; see docs/MATMUL_OPTIMIZATION.md 32)
 //     only=      1-based numbers of the shapes to run (default: all)
 //     shape=     m,n,k: time this one product instead of the list (several: m,n,k,m,n,k,...)
 //     prepack=   1: our side multiplies by a B packed once with pack_b_f32 (not timed), as a layer
@@ -78,6 +81,21 @@ double median_of(std::vector<double> values) {
 
 void settle(std::int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
+// Calls run() until ms milliseconds have passed (at least once), so the timing starts with the cores
+// at their working clock.
+template <class Run> void warm_up(std::int64_t ms, Run&& run) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    do {
+        run();
+    } while (std::chrono::steady_clock::now() < end);
+}
+
+#if defined(__APPLE__)
+constexpr std::int64_t default_warm_ms = 100;
+#else
+constexpr std::int64_t default_warm_ms = 0;
+#endif
+
 double geomean_of(const std::vector<double>& values) {
     double sum = 0.0;
     for (double v : values) {
@@ -117,6 +135,7 @@ int main(int argc, char** argv) {
         {"aocl", {1}},
         {"accelerate", {1}},
         {"settle", {300}},
+        {"warm", {default_warm_ms}},
         {"unpin", {1}},
     };
     for (int i = 1; i < argc; ++i) {
@@ -137,6 +156,7 @@ int main(int argc, char** argv) {
     const std::int64_t rounds = std::max<std::int64_t>(1, options["rounds"][0]);
     const std::vector<std::int64_t> pools = options["pool"];
     const std::int64_t settle_ms = std::max<std::int64_t>(0, options["settle"][0]);
+    const std::int64_t warm_ms = std::max<std::int64_t>(0, options["warm"][0]);
 
     // The libraries we are compared with: OpenBLAS (linked), then the ones found at run time.
     std::vector<reference_blas::Library> libraries;
@@ -174,6 +194,8 @@ int main(int argc, char** argv) {
     for (const auto& library : libraries) {
         notes.push_back(library.detail);
     }
+    notes.push_back("before each library's timing: " + std::to_string(settle_ms) + " ms pause, then " +
+                    std::to_string(warm_ms) + " ms of calls (settle=, warm=)");
     notes.push_back("GFLOP/s are medians over " + std::to_string(rounds) +
                     " rounds; * = best thread count of that library; /name = ours* / theirs* "
                     "(above 1.00: we are faster)");
@@ -323,12 +345,12 @@ int main(int argc, char** argv) {
                             cpu::set_thread_pin(0, 0);
                         }
                         settle(settle_ms);
-                        run_library();
+                        warm_up(warm_ms, run_library);
                         theirs[i].push_back(
                             flops / bench::measure(config, run_library, observe).median_s / 1e9);
                     }
                     settle(settle_ms);
-                    run_ours();
+                    warm_up(warm_ms, run_ours);
                     ours.push_back(flops / bench::measure(config, run_ours, observe).median_s /
                                    1e9);
                 }
