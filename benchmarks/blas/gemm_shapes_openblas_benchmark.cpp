@@ -20,6 +20,9 @@
 //                is macOS only and has no exact thread count, see reference_blas.hpp)
 //     settle=    pause in ms before each library is timed (default 300: the OpenMP workers of MKL
 //                and AOCL-BLIS spin for 200 ms after a call and would take cores from the next)
+//     api=       1: also time mensurflow::matmul through the tensor API (column "api": the output is a
+//                new tensor every call, operands are views for the transposed layouts), as a
+//                network calls it; not counted as a reference library
 //     warm=      ms of calls after the pause, before the timing (default 100 on macOS, 0 elsewhere:
 //                after the pause an Apple core starts at a low clock and needs tens of ms to come
 //                back up, longer than a small product is timed; see docs/MATMUL_OPTIMIZATION.md 32)
@@ -38,6 +41,7 @@
 #include "backends/cpu/affinity.hpp"
 #include "backends/cpu/ops/gemm/gemm_packed.hpp"
 #include "backends/cpu/threads.hpp"
+#include "mensurflow/mensurflow.hpp"
 
 #include <cblas.h>
 
@@ -47,6 +51,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <iterator>
 #include <map>
 #include <sstream>
@@ -134,6 +140,7 @@ int main(int argc, char** argv) {
         {"mkl", {1}},
         {"aocl", {1}},
         {"accelerate", {1}},
+        {"api", {0}},
         {"settle", {300}},
         {"warm", {default_warm_ms}},
         {"unpin", {1}},
@@ -185,6 +192,29 @@ int main(int argc, char** argv) {
         if (options["accelerate"][0] != 0 && reference_blas::load_accelerate(found)) {
             libraries.push_back(found);
         }
+    }
+    // api=1: our matmul through the tensor API. The operands of the current shape are set in the
+    // shape loop; the result is copied out only for the correctness check, not while timed.
+    struct ApiOperands {
+        mensurflow::Tensor x, y;
+        bool copy_out = true;
+    };
+    const auto api = std::make_shared<ApiOperands>();
+    if (options["api"][0] != 0) {
+        reference_blas::Library through_api;
+        through_api.name = "api";
+        through_api.reference = false;
+        through_api.detail = "api: mensurflow::matmul on tensors (new output tensor per call)";
+        through_api.set_threads = [](int t) { cpu::set_max_threads(t); };
+        through_api.sgemm = [api](bool, bool, int, int, int, const float*, int, const float*, int,
+                                  float* c, int) {
+            const mensurflow::Tensor r =
+                mensurflow::matmul(api->x, api->y, mensurflow::Execution::CPU);
+            if (api->copy_out) {
+                r.copy_to_host(c);
+            }
+        };
+        libraries.push_back(through_api);
     }
     const std::size_t library_count = libraries.size();
 
@@ -258,6 +288,16 @@ int main(int argc, char** argv) {
         const int ni = static_cast<int>(n);
         const int ki = static_cast<int>(k);
 
+        if (options["api"][0] != 0) {
+            namespace mf = mensurflow;
+            const mf::Tensor a_stored = mf::Tensor::from_host(
+                a, shape.layout == 1 ? mf::Shape{k, m} : mf::Shape{m, k}, mf::DType::F32);
+            const mf::Tensor b_stored = mf::Tensor::from_host(
+                b, shape.layout == 2 ? mf::Shape{n, k} : mf::Shape{k, n}, mf::DType::F32);
+            api->x = shape.layout == 1 ? a_stored.transpose(0, 1) : a_stored;
+            api->y = shape.layout == 2 ? b_stored.transpose(0, 1) : b_stored;
+            api->copy_out = true;
+        }
         const auto run_library_into = [&](const reference_blas::Library& library, float* out) {
             if (shape.layout == 1) {
                 library.sgemm(true, false, mi, ni, ki, a, mi, b, ni, out, ni);
@@ -301,6 +341,7 @@ int main(int argc, char** argv) {
             }
         }
 
+        api->copy_out = false; // checked above; from here on only timed
         for (std::int64_t pool : pools) {
             cpu::PackedGemmBlocking blocking = original;
             blocking.pool = pool;
@@ -376,11 +417,14 @@ int main(int argc, char** argv) {
             std::printf("\n");
             std::fflush(stdout);
             if (pool == pools.back()) {
+                double fastest = 0.0; // of the reference libraries
                 for (std::size_t i = 0; i < library_count; ++i) {
                     best_ratios[i].push_back(best_ours / best_theirs[i]);
+                    if (libraries[i].reference) {
+                        fastest = std::max(fastest, best_theirs[i]);
+                    }
                 }
-                best_ratios[library_count].push_back(
-                    best_ours / *std::max_element(best_theirs.begin(), best_theirs.end()));
+                best_ratios[library_count].push_back(best_ours / fastest);
             }
         }
     }

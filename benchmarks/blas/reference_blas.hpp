@@ -47,6 +47,9 @@ struct Library {
     std::function<void(bool a_transposed, bool b_transposed, int m, int n, int k, const float* a,
                        int lda, const float* b, int ldb, float* c, int ldc)>
         sgemm;
+    // false for a column that is ours by another route (api=1 in the shapes benchmark): shown, but
+    // not counted among the libraries we are compared with.
+    bool reference = true;
 };
 
 namespace detail {
