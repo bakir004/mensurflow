@@ -35,7 +35,7 @@ inline bool is_member(int w, std::uint64_t word) {
 // How often an idle worker that spins for the next job gives its hardware thread away with
 // std::this_thread::yield. When a team uses every hardware thread (24 on a 12-core CPU with SMT),
 // a worker woken from sleep may find all the processors it may run on taken by the pool's own idle
-// spinners, and the OS lets it wait until one of them stops: up to the whole spin budget (2 ms),
+// spinners, and the OS lets it wait until one of them stops: up to the whole spin budget (then 2 ms),
 // while the rest of the team waits for it. Measured on conv2d at batch 1 with the folded strategy
 // on 24 threads (teams of 24, 12 and 21 threads in turn, so each 24-thread job wakes 21 workers):
 // a start later than 300 us in 23-69 of 162 such jobs without yielding, 1-2 of 162 with it; the
@@ -61,7 +61,7 @@ struct Pool {
     std::atomic<int> remaining{0};            // participating workers that have not finished
     std::atomic<bool> busy{false};            // a team is running
     std::atomic<int> started{0};              // worker threads started
-    std::atomic<std::int64_t> spin_us{2000};
+    std::atomic<std::int64_t> spin_us{50000}; // see set_pool_spin_us
     // sleepers[w - 1] belongs to worker w. Only the thread that holds `busy` reads or grows the
     // vector; a worker keeps a pointer to its own entry.
     std::vector<std::unique_ptr<Sleeper>> sleepers;

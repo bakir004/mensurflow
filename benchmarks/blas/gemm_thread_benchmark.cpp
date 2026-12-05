@@ -26,7 +26,7 @@
 //     rounds=    passes over all combinations          (default 5)
 //     sleep=     idle time in ms before each "slept" call (default 5)
 //     pool=      strategies 4, 5: 0 OpenMP region, 1 the library's thread pool (default 0)
-//     spin=      pool only: microseconds an idle worker spins before sleeping (default 2000)
+//     spin=      pool only: microseconds an idle worker spins before sleeping (default 50000, the library default)
 //     m= k=      rows of A and depth, for a rectangular product (default: both equal to the size)
 //     static= finerows= private= splitrows=   one value each: PackedGemmBlocking static_items,
 //                fine_rows, private_b, split_rows
@@ -65,7 +65,7 @@ std::vector<std::int64_t> parse_list(const std::string& text) {
 
 struct Variant {
     cpu::PackedGemmBlocking blocking;
-    std::int64_t spin = 2000; // pool spin time, microseconds
+    std::int64_t spin = 50000; // pool spin time, microseconds
     std::vector<double> median;
     std::vector<double> burst;
     std::vector<double> slept;
@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
         {"parallel", {0, 1, 2, 3}},
         {"pin", {0}},
         {"pool", {0}},
-        {"spin", {2000}},
+        {"spin", {50000}},
         {"loop", {0}},
         {"tiles", {original.tiles_per_thread}},
         {"kc", {original.kc}},

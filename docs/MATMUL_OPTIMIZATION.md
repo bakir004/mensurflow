@@ -34,7 +34,7 @@ i7-10510U laptop has not been measured yet. OpenBLAS is the prebuilt 0.3.34 x64 
 | 19 | Approaches measured and rejected | Tiles per thread re-swept for strategy 4; masked edge tiles considered | 16 tiles stays best; partial edge tiles cost at most 2% (n = 1025, 2047), not worth a kernel |
 | 20 | Manual unrolling and broadcast placement in the 6x16 kernel | 8 new variants (unrolled x2/x4, broadcasts pipelined one row ahead in the 16th register, with and without a compiler fence), a kernel-only benchmark, assembly of each | The default kernel already runs at 97.7% of the core's FMA peak by itself. Unrolling without a fence spills (64-75% of peak); with the fence it is spill-free but equal (98.0%, noise); pipelining costs ~1%. Default unchanged |
 | 21 | Prefetching, second round (write-intent C prefetch now the default) | 6 kernel prefetch modes, 4 between-tile modes, prefetch in the B packer; also fixed `gemm_tune_benchmark` (variants started from a blank configuration, not the defaults) | PREFETCHW of the C tile before the depth loop: 0 to +3.5% (n = 1024, 12 threads: 914 -> 942 GFLOP/s), never more than 0.7% behind. B prefetch, next-tile and next-A-panel prefetch: no gain or worse |
-| 22 | Own thread pool instead of the OpenMP region (now the default) | `thread_pool.hpp/.cpp`: persistent workers that spin for 2 ms after a call and then sleep, each on its own condition variable; workers outside the current team sleep at once; a spin barrier. OpenMP stays as the fallback for nested and concurrent calls | n = 512 on 12 threads 802 -> 940 GFLOP/s (+17%), n = 1024 +3% (and +34% after idle time); small rectangular products up to 2x (mlp 784->512, batch 64: 329 -> 663) |
+| 22 | Own thread pool instead of the OpenMP region (now the default) | `thread_pool.hpp/.cpp`: persistent workers that spin for 2 ms (50 ms since section 33) after a call and then sleep, each on its own condition variable; workers outside the current team sleep at once; a spin barrier. OpenMP stays as the fallback for nested and concurrent calls | n = 512 on 12 threads 802 -> 940 GFLOP/s (+17%), n = 1024 +3% (and +34% after idle time); small rectangular products up to 2x (mlp 784->512, batch 64: 329 -> 663) |
 | 23 | Neural-network shapes: benchmark and private B packing | `gemm_shapes_openblas_benchmark` (21 products a network makes); for products with few rows each thread packs a few B panels into its own L2-sized buffer and uses them at once, instead of writing all of packed B through L3 or memory; the packer prefetches 8 rows ahead | m = 32, n = k = 4096: 173 -> 430 GFLOP/s (OpenBLAS 389); logits 64x32000x768: 255 -> 629; one thread 64 -> 86. The three shapes that lost to OpenBLAS (0.43x, 0.69x, 0.85x) now win |
 | 24 | One row (batch 1) without packing; pinning from 4M multiply-adds | `row_times_matrix`: B read in place, four rows per pass, threads split the columns | mlp 784->512 at batch 1: 8 -> 38 GFLOP/s (12x OpenBLAS); 784x512x16 on 12 threads 124 -> 271. All 21 shapes ahead of OpenBLAS, geometric mean 1.88x; square sizes 42 of 42 |
 | 25 | Balance: equal column blocks, static tiles, finer row tiles, more threads for small products, a caller that shares a worker's core | `balanced_nc`; `static_items` (each thread owns a fixed run of the tiles); `fine_rows`; `min_macs_per_thread` 256K; `pool_run` can leave out the worker on the caller's core; `thread_pool_benchmark`; first run at n = 8192; 4 input-gradient shapes | n = 8192 on one thread 87 -> 107 GFLOP/s (was 0.83x OpenBLAS). 32x4096x4096 430 -> 455-540; weight gradients 872 -> 1052 and 271 -> 478; attention scores 145 -> 241; conv 196 px 702 -> 952; n = 256 on 12 threads 593 -> 746. 25 of 25 shapes ahead (geometric mean 1.94x), squares 49 of 49 up to n = 8192 |
@@ -1588,6 +1588,99 @@ Bakir ran the NEON kernel on his Apple M3 Pro (5 performance + 6 efficiency core
 **Still open on ARM:** vectorized packers (plan step 5c); a rerun on mains power with the warm-up,
 which should show the real small-product numbers; the tuner again with `retune=1`.
 
+### 33. Where the threads wait, and calls after idle time (pool spin 2 ms -> 50 ms)
+
+**Why.** AMD uProf (2026-11-18, `docs/worklog/asja-18-11-2026.md`) put 14% of the time of 2048³ on
+24 threads in `pool_barrier`. That raised the question of whether the threads wait for each other
+(uneven work) and whether a better split would win it back.
+
+**Per-thread breakdown** (`gemm_thread_benchmark sizes=2048 parallel=4,5 pool=1 pin=1 rounds=7`,
+2026-12-05). Waiting is wall time minus the packing and kernel time of the average thread:
+
+| Threads | GFLOP/s, back to back | Kernel per thread | Packing | Waiting |
+|---|---|---|---|---|
+| 6 (unpinned) | 590 | 27.0 ms | 1.3 ms | 3.5% |
+| 12 | 1110 | 13.8 ms | 0.9 ms | 3.3% |
+| 24, strategy 5 | 1132 | 13.1 ms | 1.1 ms | 2.2% |
+
+- **The threads hardly wait: 2-5%.** The 14% in uProf is not uneven work. The most likely
+  explanation is that uProf counted the spinning between the calls of its loop, and the second
+  thread of a core spinning beside its working sibling. A better split could win at most about 3%.
+- **One outlier,** strategy 4 on 24 threads (31% warm, 52% cold, 997 GFLOP/s), did not appear for
+  strategy 5 or in the unpinned run. Probably one noisy sample.
+
+**Calls after idle time were the real loss.** These are the same calls after 5 ms of idle:
+
+| Threads | Back to back | After 5 ms idle | Kernel per thread after idle |
+|---|---|---|---|
+| 12 | 1110 | 873 (-21%) | 13.8 -> 16.8 ms |
+| 24 | 1132 | 695-736 (-35 to -39%) | 13.1 -> 21.9 ms |
+
+The kernel itself runs slower after idle; the threads do not wait more.
+
+**The cause: the pool's workers slept, and their cores went idle.** Workers spun for 2 ms after a
+call, then slept (section 22, never tuned). With a 10 ms spin the slowdown disappears completely:
+12 threads 854 -> 1108, 24 threads 728 -> 1140.
+
+A new program, `pool_spin_benchmark`, models a program's loop: a product, then something else, for
+several spin values. The product is 2048³ at 24 threads, through `mf::matmul`, in GFLOP/s.
+
+| Between products | Spin 2 ms | 10 ms | 50 ms | 200 ms |
+|---|---|---|---|---|
+| nothing | 965 | 959 | 962 | 956 |
+| relu + add over C (OpenMP ops) | 947 (4.47 ms) | 949 (4.42) | 952 (4.61) | 946 (4.89) |
+| 1-20 ms of single-threaded work on the caller | 952-960 | 950-964 | 958-961 | 960-963 |
+| idle ~10-14 ms (`sleep(1 ms)` on Windows) | **784-794** | 961-964 | 957-959 | 943-961 |
+| idle ~29 ms | **885** | 942 | 959 | 950 |
+| idle 60-110 ms | 957-960 | 945-954 | 950-957 | 953-958 |
+
+- **The loss needs the whole machine to go idle.** Single-threaded work on the caller keeps it
+  away even when the workers are asleep.
+- **It only hits idle gaps of about 3-30 ms.** Longer gaps are fine even at 2 ms. This fits power
+  states that cost most when a call lands while the chip is entering them. It is not the wake-up
+  of the threads.
+- **512 x 3072 x 768** showed no idle loss at either spin value.
+
+**conv2d** (`conv2d_benchmark --pauses=1,3,10 --spin-us=2000` against `50000`, ResNet-18/50 shapes,
+batch 1 and 32, 12 and 24 threads, two alternated runs). These runs used a build with an
+uncommitted edit to `conv2d.cpp`; it was the same build for both spin values.
+
+- **After a pause, up to 2x faster.** Forward at batch 32 after 10 ms idle went from 360-400 to
+  800-890 GFLOP/s (layer1, layer3, conv1). Batch-1 backward after 3-10 ms idle went from 255-290
+  to 550-570 (layer1).
+- **Back to back at batch 1, 1.1-1.6x faster** on the layers whose call has several parallel steps
+  (layer3 and layer4 forward: 396 -> 583, 314 -> 495). The gaps inside one call were long enough for
+  the workers to sleep.
+- **Nothing got clearly slower.** The worst cells were -2%, all batch-32 backward on 24 threads
+  (345 against 354). One single -6% cell did not repeat.
+
+**Change: the default spin is now 50 ms** (`thread_pool.cpp`; `set_pool_spin_us` still overrides
+it). MKL and the OpenMP runtimes spin 200 ms by default. After the change, `gemm_thread_benchmark`
+at 2048: 12 threads 1112 back to back, 1117 after idle; 24 threads 1150 and 1120. Before, after idle
+was 873 and 695-736.
+
+**What it costs.** After the last call, the team's workers keep their cores busy for 50 ms (they
+give the core away every 20 microseconds). That is more power on a laptop between calls, and less
+CPU for other programs in that window. Workers outside the last team still sleep at once, so a
+smaller team does not run next to spinning workers.
+
+**Found along the way: a fresh output buffer costs up to 3x.** `mf::matmul` on 512 x 3072 x 768
+ran at 365 GFLOP/s, against 1158 for the kernel into a reused buffer. The kernel called directly:
+
+| Product | Output reused | Output fresh from `new` |
+|---|---|---|
+| 512 x 3072 x 768 | 1158 | 398 |
+| 2048³ | 1171 | 1042 |
+| 64 x 512 x 784 (128 KB output) | 613 | 604 |
+
+- Windows hands out large blocks fresh from the OS and takes them back on free. The 24 threads then
+  page-fault into the new output at the same time, which costs about 4 ms on a 2 ms product.
+- A single-threaded memset of the same 6 MB costs only 0.6 ms more when the memory is fresh, so it
+  is the concurrent faults that cost.
+- Every op that returns a large tensor pays this, not only matmul. The fix would be a CPU allocator
+  that keeps freed large blocks for reuse. That changes how much memory the library holds, so it is
+  an open item, not done.
+
 ## Where we stand against OpenBLAS (Ryzen 9 5900X, latest run, default settings)
 
 `matmul_openblas_benchmark 128 256 512 1024 2048 4096 8192`, OpenBLAS 0.3.34, after section 25
@@ -1696,7 +1789,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | Item | Why |
 |---|---|
 | Threaded efficiency (85-89% of the 1333 GFLOP/s chip peak at n = 2048-4096; level with OpenBLAS at n = 2048 on 4-8 threads) | Overlapped packing and multi-panel `pack_b` are done (sections 16, 18). Left: the micro-kernel runs at about 94% of peak under 12 threads against 97% under 6, and 1.4-3% barrier wait remains |
-| The slowdown of calls after idle time (sections 14, 16) | Now the largest loss: n = 2560-3072 at 12-24 threads lose up to 20% in the median and after-idle modes against back to back. Only with both chiplets, grows with the packing buffers, not cross-chiplet panel sharing, not clock ramp-up. Next test: BIOS "DF C-states" off (the user's decision, it changes idle power) |
+| The slowdown of calls after idle time (sections 14, 16, 33) | Mostly fixed in section 33: the pool's workers now spin 50 ms instead of 2 ms, and 2048 after 5 ms idle is level with back to back. Left: idle gaps longer than 50 ms whose call lands in the bad window (not seen at 60-110 ms gaps); the size dependence of sections 14 and 16 (n = 2560-3072) has not been rechecked with the new spin. BIOS "DF C-states" off is still untested (the user's decision, it changes idle power) |
+| Fresh output buffers (section 33) | Large outputs come fresh from the OS on Windows, and the threads' concurrent page faults cost up to 3x (512 x 3072 x 768 through `mf::matmul`: 365 GFLOP/s against 1158 for the kernel). A caching CPU allocator, keeping freed large blocks for reuse, would fix it for every op. It changes how much memory the library holds, so it is a design decision. Measure Linux too |
 | Strategy 5 at n = 1024 | Much faster back to back (1054-1088) but erratic in the other modes; if the slowdown above is fixed, the chiplet split may pay off at larger sizes too |
 | Linux timings and the i7 laptop | The Linux pinning code (sysfs topology, `pthread_setaffinity_np`) compiles and passes `affinity_test` and `gemm_packed_test` on the GitHub Ubuntu runner, but nothing has been timed on Linux; the i7 (4 cores, 8 threads, 256 KB L2) has no threaded measurements, and its small-L2 defaults are untested |
 | Quiet-machine repeat runs | All numbers here are single runs; OpenBLAS at 24 threads varies by up to 40% |
@@ -1742,6 +1836,7 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | `benchmarks/blas/gemm_shapes_tune_benchmark.cpp`, `gemm_shapes.hpp` | The auto-tuner on the 25 shapes (section 31); the shared shape list |
 | `docs/benchmarks/tuning/` | The tuner's results files, one per machine and date |
 | `benchmarks/blas/thread_pool_benchmark.cpp` | What a pool team costs: an empty call, a barrier, a call with fixed work, per team size |
+| `benchmarks/blas/pool_spin_benchmark.cpp` | A product followed by elementwise ops, caller work or idle time, per pool spin value (section 33) |
 | `CMakeLists.txt`, `docs/BENCHMARKING.md` | Build options and how to run the comparison |
 
 ## Design references

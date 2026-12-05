@@ -323,6 +323,7 @@ mensurflow_add_benchmark(gemm_shapes_tune_benchmark benchmarks/blas/gemm_shapes_
 mensurflow_add_benchmark(gemm_pack_benchmark benchmarks/blas/gemm_pack_benchmark.cpp)
 mensurflow_add_benchmark(gemm_thread_benchmark benchmarks/blas/gemm_thread_benchmark.cpp)
 mensurflow_add_benchmark(thread_pool_benchmark benchmarks/blas/thread_pool_benchmark.cpp)
+mensurflow_add_benchmark(pool_spin_benchmark benchmarks/blas/pool_spin_benchmark.cpp)
 mensurflow_add_benchmark(gemm_stride_benchmark benchmarks/blas/gemm_stride_benchmark.cpp)
 mensurflow_add_benchmark(gemm_kernel_benchmark benchmarks/blas/gemm_kernel_benchmark.cpp)
 # x86 only: it times AVX2/FMA instructions directly (immintrin.h).
