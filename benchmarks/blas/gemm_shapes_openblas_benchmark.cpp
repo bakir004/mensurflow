@@ -1,7 +1,8 @@
-// The matrix products a neural network makes, against OpenBLAS, MKL and AOCL-BLIS. Square matrices (see
-// matmul_openblas_benchmark) are the easy case for a GEMM; a network multiplies mostly rectangular
-// ones: a few rows (the batch) by a wide weight matrix, a short depth (the weight gradient, whose
-// depth is the batch), or thousands of rows by a narrow output (a convolution done as im2col).
+// The matrix products a neural network makes, against OpenBLAS, MKL, AOCL-BLIS and Apple
+// Accelerate. Square matrices (see matmul_openblas_benchmark) are the easy case for a GEMM; a
+// network multiplies mostly rectangular ones: a few rows (the batch) by a wide weight matrix, a
+// short depth (the weight gradient, whose depth is the batch), or thousands of rows by a narrow
+// output (a convolution done as im2col).
 //
 // C[m,n] = A[m,k] * B[k,n], float32. Each shape is timed with every library at the same thread
 // counts, alternating, in several rounds; the table shows the median GFLOP/s (2*m*n*k per call).
@@ -15,7 +16,8 @@
 //   gemm_shapes_openblas_benchmark [key=v1,v2,...] ...
 //     threads=   thread counts                (default 1, physical cores, all hardware threads)
 //     rounds=    passes over all libraries    (default 3)
-//     mkl= aocl= 0: leave that library out    (default 1: used when found)
+//     mkl= aocl= accelerate=   0: leave that library out (default 1: used when found; Accelerate
+//                is macOS only and has no exact thread count, see reference_blas.hpp)
 //     settle=    pause in ms before each library is timed (default 300: the OpenMP workers of MKL
 //                and AOCL-BLIS spin for 200 ms after a call and would take cores from the next)
 //     only=      1-based numbers of the shapes to run (default: all)
@@ -113,6 +115,7 @@ int main(int argc, char** argv) {
         {"prepack", {0}},
         {"mkl", {1}},
         {"aocl", {1}},
+        {"accelerate", {1}},
         {"settle", {300}},
         {"unpin", {1}},
     };
@@ -140,13 +143,14 @@ int main(int argc, char** argv) {
     {
         reference_blas::Library openblas;
         openblas.name = "obl";
-        openblas.detail = std::string("OpenBLAS: ") + openblas_get_config() + ", core " +
-                          openblas_get_corename();
+        openblas.detail =
+            std::string("OpenBLAS: ") + openblas_get_config() + ", core " + openblas_get_corename();
         openblas.set_threads = [](int t) { openblas_set_num_threads(t); };
         openblas.sgemm = [](bool ta, bool tb, int m, int n, int k, const float* a, int lda,
                             const float* b, int ldb, float* c, int ldc) {
             cblas_sgemm(CblasRowMajor, ta ? CblasTrans : CblasNoTrans,
-                        tb ? CblasTrans : CblasNoTrans, m, n, k, 1.0f, a, lda, b, ldb, 0.0f, c, ldc);
+                        tb ? CblasTrans : CblasNoTrans, m, n, k, 1.0f, a, lda, b, ldb, 0.0f, c,
+                        ldc);
         };
         libraries.push_back(openblas);
         reference_blas::Library found;
@@ -155,6 +159,10 @@ int main(int argc, char** argv) {
         }
         found = {};
         if (options["aocl"][0] != 0 && reference_blas::load_aocl_blis(found)) {
+            libraries.push_back(found);
+        }
+        found = {};
+        if (options["accelerate"][0] != 0 && reference_blas::load_accelerate(found)) {
             libraries.push_back(found);
         }
     }
@@ -241,7 +249,8 @@ int main(int argc, char** argv) {
         const bool prepack = options["prepack"][0] != 0;
         cpu::PackedB packed;
         if (prepack) {
-            packed = shape.layout == 2 ? cpu::pack_b_f32(b, 1, k, k, n) : cpu::pack_b_f32(b, n, 1, k, n);
+            packed =
+                shape.layout == 2 ? cpu::pack_b_f32(b, 1, k, k, n) : cpu::pack_b_f32(b, n, 1, k, n);
         }
         const auto run_ours = [&] {
             if (prepack) {
@@ -320,7 +329,8 @@ int main(int argc, char** argv) {
                     }
                     settle(settle_ms);
                     run_ours();
-                    ours.push_back(flops / bench::measure(config, run_ours, observe).median_s / 1e9);
+                    ours.push_back(flops / bench::measure(config, run_ours, observe).median_s /
+                                   1e9);
                 }
                 const double o = median_of(ours);
                 best_ours = std::max(best_ours, o);
@@ -359,12 +369,13 @@ int main(int argc, char** argv) {
                 break;
             }
             const std::vector<double>& ratios = best_ratios[i];
-            const auto wins = std::count_if(ratios.begin(), ratios.end(),
-                                            [](double r) { return r >= 1.0; });
-            std::printf("  %-22s geometric mean %.3f, lowest %.2f, we are faster on %d of %d shapes\n",
-                        i < library_count ? libraries[i].name.c_str() : "fastest of the above",
-                        geomean_of(ratios), *std::min_element(ratios.begin(), ratios.end()),
-                        static_cast<int>(wins), static_cast<int>(ratios.size()));
+            const auto wins =
+                std::count_if(ratios.begin(), ratios.end(), [](double r) { return r >= 1.0; });
+            std::printf(
+                "  %-22s geometric mean %.3f, lowest %.2f, we are faster on %d of %d shapes\n",
+                i < library_count ? libraries[i].name.c_str() : "fastest of the above",
+                geomean_of(ratios), *std::min_element(ratios.begin(), ratios.end()),
+                static_cast<int>(wins), static_cast<int>(ratios.size()));
         }
     }
     cpu::set_packed_gemm_blocking(original);

@@ -253,6 +253,11 @@ if(NOT MENSURFLOW_OPENBLAS STREQUAL "OFF")
     if(TARGET OpenBLAS::OpenBLAS)
         set(MENSURFLOW_OPENBLAS_TARGET OpenBLAS::OpenBLAS)
     else()
+        # OPENBLAS_ROOT first: on macOS the default search finds the SDK's cblas.h (Accelerate)
+        # before any hint, and that header has no openblas_* functions.
+        find_path(MENSURFLOW_OPENBLAS_INCLUDE cblas.h
+                  HINTS ${OPENBLAS_ROOT} ENV OPENBLAS_ROOT
+                  PATH_SUFFIXES include include/openblas NO_DEFAULT_PATH)
         find_path(MENSURFLOW_OPENBLAS_INCLUDE cblas.h
                   HINTS ${OPENBLAS_ROOT} ENV OPENBLAS_ROOT
                   PATH_SUFFIXES include include/openblas)
@@ -320,7 +325,10 @@ mensurflow_add_benchmark(gemm_thread_benchmark benchmarks/blas/gemm_thread_bench
 mensurflow_add_benchmark(thread_pool_benchmark benchmarks/blas/thread_pool_benchmark.cpp)
 mensurflow_add_benchmark(gemm_stride_benchmark benchmarks/blas/gemm_stride_benchmark.cpp)
 mensurflow_add_benchmark(gemm_kernel_benchmark benchmarks/blas/gemm_kernel_benchmark.cpp)
-mensurflow_add_benchmark(fma_peak_benchmark benchmarks/blas/fma_peak_benchmark.cpp)
+# x86 only: it times AVX2/FMA instructions directly (immintrin.h).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+    mensurflow_add_benchmark(fma_peak_benchmark benchmarks/blas/fma_peak_benchmark.cpp)
+endif()
 mensurflow_add_benchmark(matvec_benchmark benchmarks/blas/matvec_benchmark.cpp)
 mensurflow_add_benchmark(argmax_benchmark benchmarks/blas/argmax_benchmark.cpp)
 mensurflow_add_benchmark(conv2d_benchmark benchmarks/conv/conv2d_benchmark.cpp)
