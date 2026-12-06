@@ -24,7 +24,8 @@ option(MENSURFLOW_NATIVE "Compile for this machine's CPU (not portable to other 
 # the machine has no matching device, so one binary works on machines with and without a GPU.
 set(MENSURFLOW_CUDA AUTO CACHE STRING "CUDA + cuBLAS backend: AUTO, ON or OFF")
 set(MENSURFLOW_METAL AUTO CACHE STRING "Metal + MPSGraph backend: AUTO, ON or OFF (macOS only)")
-foreach(backend CUDA METAL)
+set(MENSURFLOW_VULKAN AUTO CACHE STRING "Vulkan compute backend: AUTO, ON or OFF (needs the Vulkan headers and glslc)")
+foreach(backend CUDA METAL VULKAN)
     set_property(CACHE MENSURFLOW_${backend} PROPERTY STRINGS AUTO ON OFF)
 endforeach()
 
@@ -149,6 +150,69 @@ if(NOT MENSURFLOW_METAL STREQUAL "OFF")
     endif()
 endif()
 
+# Vulkan: plain C++ against the Vulkan headers. The loader is opened at run time (no link to
+# libvulkan), so a machine without a Vulkan driver still runs the library, without the backend.
+# Shaders in src/backends/vulkan/shaders are compiled to SPIR-V by glslc at build time and embedded
+# into the library (cmake/embed_spirv.cmake). docs/VULKAN.md explains the design.
+set(MENSURFLOW_VULKAN_SHADERS matmul)
+if(NOT MENSURFLOW_VULKAN STREQUAL "OFF")
+    find_path(MENSURFLOW_VULKAN_INCLUDE vulkan/vulkan.h
+              HINTS ENV VULKAN_SDK /opt/homebrew /usr/local PATH_SUFFIXES include)
+    find_program(MENSURFLOW_GLSLC glslc HINTS ENV VULKAN_SDK PATH_SUFFIXES bin)
+    find_library(MENSURFLOW_VULKAN_LOADER NAMES vulkan vulkan-1 vulkan.1
+                 HINTS ENV VULKAN_SDK /opt/homebrew /usr/local PATH_SUFFIXES lib Lib)
+    if(MENSURFLOW_VULKAN_INCLUDE AND MENSURFLOW_GLSLC)
+        set(shader_dir ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/vulkan/shaders)
+        set(generated_dir ${CMAKE_CURRENT_BINARY_DIR}/vulkan)
+        file(MAKE_DIRECTORY ${generated_dir})
+        set(spirv_files "")
+        foreach(shader IN LISTS MENSURFLOW_VULKAN_SHADERS)
+            add_custom_command(
+                OUTPUT ${generated_dir}/${shader}.spv
+                COMMAND ${MENSURFLOW_GLSLC} --target-env=vulkan1.2 -O -I ${shader_dir}
+                        ${shader_dir}/${shader}.comp -o ${generated_dir}/${shader}.spv
+                DEPENDS ${shader_dir}/${shader}.comp ${shader_dir}/common.glsl
+                COMMENT "glslc ${shader}.comp"
+                VERBATIM)
+            list(APPEND spirv_files ${generated_dir}/${shader}.spv)
+        endforeach()
+        add_custom_command(
+            OUTPUT ${generated_dir}/vulkan_shaders.hpp ${generated_dir}/vulkan_shaders.cpp
+            COMMAND ${CMAKE_COMMAND} -DSPV_DIR=${generated_dir}
+                    "-DSHADERS=${MENSURFLOW_VULKAN_SHADERS}" -DOUTPUT_DIR=${generated_dir}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake
+            DEPENDS ${spirv_files} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake
+            COMMENT "Embedding Vulkan shaders"
+            VERBATIM)
+        target_sources(mensurflow PRIVATE
+            src/backends/vulkan/backend.cpp
+            src/backends/vulkan/core/loader.cpp
+            src/backends/vulkan/core/device.cpp
+            src/backends/vulkan/core/memory.cpp
+            src/backends/vulkan/core/pipeline.cpp
+            src/backends/vulkan/core/stream.cpp
+            src/backends/vulkan/ops/matmul.cpp
+            ${generated_dir}/vulkan_shaders.cpp)
+        target_include_directories(mensurflow PRIVATE ${MENSURFLOW_VULKAN_INCLUDE} ${generated_dir})
+        target_compile_definitions(mensurflow PRIVATE MENSURFLOW_HAS_VULKAN=1)
+        if(MENSURFLOW_VULKAN_LOADER)
+            # Tried first at run time (dlopen does not search Homebrew's prefix on its own).
+            get_filename_component(loader_path "${MENSURFLOW_VULKAN_LOADER}" REALPATH)
+            set_source_files_properties(src/backends/vulkan/core/loader.cpp PROPERTIES
+                COMPILE_DEFINITIONS "MENSURFLOW_VULKAN_LOADER_PATH=\"${loader_path}\"")
+        endif()
+        target_link_libraries(mensurflow PRIVATE ${CMAKE_DL_LIBS})
+        set(MENSURFLOW_HAS_VULKAN ON)
+        message(STATUS "Vulkan backend: enabled (glslc: ${MENSURFLOW_GLSLC})")
+    elseif(MENSURFLOW_VULKAN STREQUAL "ON")
+        message(FATAL_ERROR "MENSURFLOW_VULKAN=ON but the Vulkan headers or glslc were not found "
+                            "(install the Vulkan SDK, or on macOS: brew install vulkan-headers "
+                            "vulkan-loader molten-vk shaderc)")
+    else()
+        message(STATUS "Vulkan backend: disabled (Vulkan headers or glslc not found)")
+    endif()
+endif()
+
 # Each test is a small executable registered with CTest.
 enable_testing()
 function(mensurflow_add_test name source)
@@ -216,6 +280,21 @@ mensurflow_add_test(shape_ops_test tests/ops/shape_ops_test.cpp)
 mensurflow_add_test(scatter_masked_test tests/ops/scatter_masked_test.cpp)
 mensurflow_add_test(training_ops_test tests/ops/training_ops_test.cpp)
 mensurflow_add_test(shape_nd_test tests/ops/shape_nd_test.cpp)
+if(MENSURFLOW_HAS_VULKAN)
+    # Reaches into the backend (memory and stream statistics), so it needs the Vulkan headers too.
+    mensurflow_add_test(vulkan_test tests/ops/vulkan_test.cpp)
+    target_include_directories(vulkan_test PRIVATE ${MENSURFLOW_VULKAN_INCLUDE}
+                                                   ${CMAKE_CURRENT_BINARY_DIR}/vulkan)
+    # Any misuse of the API the validation layer sees fails the test (when the layer is installed).
+    # On macOS the layer's manifest names its dylib without a path, so let dyld look next to the
+    # loader CMake found (Homebrew's lib/).
+    set(vulkan_test_env "MENSURFLOW_VULKAN_VALIDATION=1")
+    if(APPLE AND MENSURFLOW_VULKAN_LOADER)
+        get_filename_component(loader_dir "${MENSURFLOW_VULKAN_LOADER}" DIRECTORY)
+        list(APPEND vulkan_test_env "DYLD_FALLBACK_LIBRARY_PATH=${loader_dir}")
+    endif()
+    set_tests_properties(vulkan_test PROPERTIES ENVIRONMENT "${vulkan_test_env}")
+endif()
 
 # Benchmarks are not tests: run them by hand, e.g. ./elementwise_benchmark.
 # The shared harness every benchmark uses (timing, checks, header, table): benchmarks/bench.hpp.

@@ -43,6 +43,9 @@ python3 observability/serve.py                          # or --bin <path to obse
 # open http://localhost:8765
 ```
 
+GPU columns are whatever `list_devices()` returns: `metal:0` on macOS, `cuda:0` with CUDA, and `vulkan:0` when the
+Vulkan backend was built and a driver is present ([docs/VULKAN.md](../docs/VULKAN.md); on macOS through MoltenVK).
+
 Tracing is off by default. Without it the dashboard still times everything, but the call breakdowns and the
 Programs page are empty. Turning it on adds about one atomic load per op call while no collector is attached.
 

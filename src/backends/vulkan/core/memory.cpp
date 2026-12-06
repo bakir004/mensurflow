@@ -1,0 +1,230 @@
+// Allocation, pooling and deferred release of Vulkan memory (see memory.hpp).
+#include "backends/vulkan/core/memory.hpp"
+
+#include "backends/vulkan/core/device.hpp"
+#include "backends/vulkan/core/stream.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <new>
+
+namespace mensurflow::vk {
+
+namespace {
+
+constexpr VkDeviceSize KiB = 1024, MiB = 1024 * KiB;
+
+// Cached bytes kept beyond what is in use; above this, released allocations the GPU has finished
+// with are freed instead of cached.
+constexpr std::size_t max_cached_bytes = 1024 * MiB;
+
+constexpr VkMemoryPropertyFlags device_local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+constexpr VkMemoryPropertyFlags host_visible =
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+} // namespace
+
+VkDeviceSize bucket_size(VkDeviceSize bytes) {
+    if (bytes <= MiB) {
+        VkDeviceSize size = 256;
+        while (size < bytes) {
+            size *= 2;
+        }
+        return size;
+    }
+    return (bytes + 2 * MiB - 1) / (2 * MiB) * (2 * MiB);
+}
+
+MemoryPool::MemoryPool(VkDevice device, const VkPhysicalDeviceMemoryProperties& properties,
+                       bool unified)
+    : device_(device), properties_(properties), unified_(unified) {
+    // Whether tensor storage can be mapped: find the type it would use for any buffer.
+    if (unified_) {
+        for (std::uint32_t i = 0; i < properties_.memoryTypeCount; ++i) {
+            const auto flags = properties_.memoryTypes[i].propertyFlags;
+            if ((flags & (device_local | host_visible)) == (device_local | host_visible)) {
+                device_mapped_ = true;
+            }
+        }
+    }
+}
+
+MemoryPool::~MemoryPool() {
+    // The device has waited for the GPU before destroying the pool, so everything can go.
+    trim(std::numeric_limits<std::uint64_t>::max());
+}
+
+std::uint32_t MemoryPool::memory_type(MemoryKind kind, std::uint32_t allowed_types) const {
+    // Preferred property sets first, then fallbacks.
+    VkMemoryPropertyFlags wanted[3] = {0, 0, 0};
+    switch (kind) {
+    case MemoryKind::Device:
+        if (device_mapped_) {
+            wanted[0] = device_local | host_visible;
+        }
+        wanted[1] = device_local;
+        break;
+    case MemoryKind::Upload:
+        wanted[0] = host_visible;
+        break;
+    case MemoryKind::Readback:
+        wanted[0] = host_visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        wanted[1] = host_visible;
+        break;
+    }
+    for (VkMemoryPropertyFlags flags : wanted) {
+        if (flags == 0) {
+            continue;
+        }
+        for (std::uint32_t i = 0; i < properties_.memoryTypeCount; ++i) {
+            if ((allowed_types & (1u << i)) &&
+                (properties_.memoryTypes[i].propertyFlags & flags) == flags) {
+                return i;
+            }
+        }
+    }
+    if (kind == MemoryKind::Device && allowed_types != 0) {
+        for (std::uint32_t i = 0; i < properties_.memoryTypeCount; ++i) {
+            if (allowed_types & (1u << i)) {
+                return i; // a device with no device-local type (some software renderers)
+            }
+        }
+    }
+    throw std::runtime_error("Vulkan: no suitable memory type for a buffer");
+}
+
+std::unique_ptr<Allocation> MemoryPool::create(MemoryKind kind, VkDeviceSize size) {
+    auto allocation = std::make_unique<Allocation>();
+    allocation->kind = kind;
+    allocation->size = size;
+
+    auto info = make<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    info.size = size;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    check(vkCreateBuffer(device_, &info, nullptr, &buffer), "vkCreateBuffer");
+    BufferHandle owned_buffer(device_, buffer);
+
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(device_, buffer, &requirements);
+    const std::uint32_t type = memory_type(kind, requirements.memoryTypeBits);
+
+    auto allocate = make<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    allocate.allocationSize = requirements.size;
+    allocate.memoryTypeIndex = type;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const VkResult result = vkAllocateMemory(device_, &allocate, nullptr, &memory);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+        throw std::bad_alloc();
+    }
+    check(result, "vkAllocateMemory");
+    allocation->memory = DeviceMemory(device_, memory);
+    check(vkBindBufferMemory(device_, buffer, memory, 0), "vkBindBufferMemory");
+    allocation->buffer = std::move(owned_buffer);
+
+    if (properties_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        check(vkMapMemory(device_, memory, 0, VK_WHOLE_SIZE, 0, &allocation->mapped),
+              "vkMapMemory");
+    }
+    return allocation;
+}
+
+std::unique_ptr<Allocation> MemoryPool::acquire(MemoryKind kind, VkDeviceSize bytes,
+                                                std::uint64_t completed) {
+    const VkDeviceSize size = bucket_size(bytes);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto [first, last] = cache_.equal_range({kind, size});
+        auto pick = last;
+        for (auto it = first; it != last; ++it) {
+            if (it->second->last_use <= completed) {
+                pick = it; // finished: nobody waits
+                break;
+            }
+            if (kind == MemoryKind::Device && pick == last) {
+                pick = it; // still in use, but stream order makes reuse safe (see memory.hpp)
+            }
+        }
+        if (pick != last) {
+            auto allocation = std::move(pick->second);
+            cache_.erase(pick);
+            cached_bytes_ -= size;
+            ++live_;
+            return allocation;
+        }
+    }
+    std::unique_ptr<Allocation> allocation;
+    try {
+        allocation = create(kind, size);
+    } catch (const std::bad_alloc&) {
+        trim(completed); // give cached memory back to the driver and try once more
+        allocation = create(kind, size);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++live_;
+    ++vk_allocations_;
+    return allocation;
+}
+
+void MemoryPool::release(std::unique_ptr<Allocation> allocation, std::uint64_t ready_after,
+                         std::uint64_t completed) {
+    if (!allocation) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    --live_;
+    cached_bytes_ += allocation->size;
+    allocation->last_use = std::max(allocation->last_use, ready_after);
+    const auto key = std::make_pair(allocation->kind, allocation->size);
+    cache_.emplace(key, std::move(allocation));
+    if (cached_bytes_ > max_cached_bytes) {
+        trim_locked(completed, true);
+    }
+}
+
+void MemoryPool::trim(std::uint64_t completed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    trim_locked(completed, false);
+}
+
+// Frees cached allocations the GPU has finished with: all of them, or (only_excess) just enough to
+// bring the cache under its limit. Unmapping and freeing happen in the Allocation's destructors.
+void MemoryPool::trim_locked(std::uint64_t completed, bool only_excess) {
+    for (auto it = cache_.begin(); it != cache_.end();) {
+        if (only_excess && cached_bytes_ <= max_cached_bytes) {
+            break;
+        }
+        if (it->second->last_use <= completed) {
+            cached_bytes_ -= it->second->size;
+            --vk_allocations_;
+            it = cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+MemoryPool::Stats MemoryPool::stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {live_, cache_.size(), cached_bytes_, vk_allocations_};
+}
+
+VulkanBuffer::VulkanBuffer(Device& device, std::size_t bytes) : device_(&device), size_(bytes) {
+    if (bytes > 0) {
+        allocation_ =
+            device.memory().acquire(MemoryKind::Device, bytes, device.stream().completed());
+        last_use_ = allocation_->last_use; // GPU work of a previous owner may still be queued
+    }
+}
+
+VulkanBuffer::~VulkanBuffer() {
+    device_->memory().release(std::move(allocation_), last_use(), device_->stream().completed());
+}
+
+void* VulkanBuffer::native() const {
+    return allocation_ ? reinterpret_cast<void*>(allocation_->buffer.get()) : nullptr;
+}
+
+} // namespace mensurflow::vk

@@ -77,7 +77,7 @@ void test_errors() {
         [] { Tensor::from_vector(std::vector<float>{1, 2, 3}, {2, 2}); }, "size mismatch");
     test::require_throws<std::invalid_argument>([] { Tensor::empty({2, -1}); }, "negative dim");
     test::require_throws<std::runtime_error>(
-        [] { Tensor::empty({2}, DType::F32, Device{DeviceType::Vulkan, 0}); }, "no vulkan yet");
+        [] { Tensor::empty({2}, DType::F32, Device{DeviceType::Vulkan, 64}); }, "no vulkan:64");
     test::require_throws<std::runtime_error>(
         [] { Tensor::empty({2}, DType::F32, Device{DeviceType::CPU, 1}); }, "only cpu:0");
     test::require_throws<std::invalid_argument>(

@@ -1,6 +1,7 @@
 // Tests mensurflow::dot on every device this build can use: results against a float64
 // reference, views, empty input, and error handling. On a machine with a GPU build this checks
 // the vendor path; on others it checks the CPU path, with the same assertions.
+#include "core/registry.hpp"
 #include "mensurflow/mensurflow.hpp"
 #include "reference/blas.hpp"
 #include "test_util.hpp"
@@ -147,6 +148,11 @@ int main() {
         const auto devices = list_devices();
         test::require(!devices.empty(), "at least the CPU is available");
         for (Device device : devices) {
+            if (detail::Registry::instance().dispatcher().find(
+                    {detail::OpId::Dot, device.type, DType::F32}) == nullptr) {
+                std::cout << "  " << to_string(device) << ": no dot kernel, skipped\n";
+                continue;
+            }
             std::cout << "  dot on " << to_string(device) << '\n';
             test_matches_reference(device);
             test_known_values(device);

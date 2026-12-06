@@ -8,20 +8,20 @@
 :root {
   --bg: #f7f7f5; --panel: #ffffff; --ink: #1c1d1f; --muted: #6b6f76; --line: #e3e3df;
   --soft: #f0f0ec; --accent: #2a62d6; --bad: #c2410c; --good: #15803d;
-  --cpu: #2a62d6; --metal: #d9701c; --cuda: #1d9a5b; --other: #8a5cd1;
+  --cpu: #2a62d6; --metal: #d9701c; --cuda: #1d9a5b; --vulkan: #b3123a; --other: #8a5cd1;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #141517; --panel: #1c1e21; --ink: #e8e8e6; --muted: #9a9ea6; --line: #2e3136;
     --soft: #24272b; --accent: #6b9bff; --bad: #f08a4b; --good: #4ade80;
-    --cpu: #6b9bff; --metal: #f39a4a; --cuda: #4cc98a; --other: #b08cf0;
+    --cpu: #6b9bff; --metal: #f39a4a; --cuda: #4cc98a; --vulkan: #f0607e; --other: #b08cf0;
   }
 }
 :root[data-theme="dark"] {
   --bg: #141517; --panel: #1c1e21; --ink: #e8e8e6; --muted: #9a9ea6; --line: #2e3136;
   --soft: #24272b; --accent: #6b9bff; --bad: #f08a4b; --good: #4ade80;
-  --cpu: #6b9bff; --metal: #f39a4a; --cuda: #4cc98a; --other: #b08cf0;
+  --cpu: #6b9bff; --metal: #f39a4a; --cuda: #4cc98a; --vulkan: #f0607e; --other: #b08cf0;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
@@ -381,7 +381,7 @@ function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 function deviceColor(device) {
   const type = String(device).split(":")[0];
-  return css("--" + (["cpu", "metal", "cuda"].includes(type) ? type : "other"));
+  return css("--" + (["cpu", "metal", "cuda", "vulkan"].includes(type) ? type : "other"));
 }
 const OP_COLORS = ["#4f7fe0", "#e08a3c", "#c4566e", "#8a6fd8", "#c9a227", "#3aa6b8", "#d16ba5", "#7b8a3a", "#a0674b"];
 function opColor(name) {

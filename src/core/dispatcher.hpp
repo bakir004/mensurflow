@@ -426,9 +426,10 @@ class Dispatcher {
 };
 
 // The device an op runs on, given the caller's choice and the device its inputs live on:
-// CPU -> cpu:0; GPU -> data_device if it is a GPU, else the first available CUDA or Metal
-// device (runtime_error if there is none); Auto -> cpu:0. Inside a tuned algorithm, dispatch()
-// first replaces Auto with the device the tuner stored for the call, if any (core/tuning.hpp).
+// CPU -> cpu:0; GPU -> data_device if it is a GPU, else the first available CUDA, Metal or
+// Vulkan device (runtime_error if there is none); Auto -> cpu:0. Inside a tuned algorithm,
+// dispatch() first replaces Auto with the device the tuner stored for the call, if any
+// (core/tuning.hpp).
 Device execution_device(Execution execution, Device data_device);
 
 // Runs `op` where `execution` says (see execution_device). The inputs must all be on one device;

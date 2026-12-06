@@ -3,8 +3,7 @@
 Mensurflow is a C++17 tensor and numerical-kernel library.
 
 It provides a common `Tensor` API, device selection, backend dispatch, CPU
-kernels, and optional CUDA and Metal integrations. Vulkan is planned but
-is not yet implemented.
+kernels, and optional CUDA, Metal and Vulkan integrations.
 
 ## Current status
 
@@ -14,7 +13,7 @@ is not yet implemented.
 | CPU backend | Implemented |
 | CUDA backend | Optional; partial |
 | Metal backend | Optional; partial and hardware validation pending |
-| Vulkan backend | Planned |
+| Vulkan backend | Optional; matmul and transfers ([docs/VULKAN.md](docs/VULKAN.md)) |
 | Graph runtime | Partial; CPU reverse-mode autograd |
 | Autograd and training | CPU float32 training path implemented |
 | Mixed precision | Planned |
@@ -29,6 +28,8 @@ varies by operation and backend.
 - OpenMP is optional
 - CUDA Toolkit is optional
 - Metal and MPSGraph are optional and available only on macOS
+- Vulkan is optional: the Vulkan headers and `glslc` at build time (Vulkan SDK, or on macOS
+  `brew install vulkan-headers vulkan-loader molten-vk shaderc`), a Vulkan 1.2 driver at run time
 
 ## Build and test
 
@@ -65,6 +66,7 @@ The available CMake options are:
 |---|---|---|
 | `MENSURFLOW_CUDA` | `AUTO`, `ON`, `OFF` | `AUTO` |
 | `MENSURFLOW_METAL` | `AUTO`, `ON`, `OFF` | `AUTO` |
+| `MENSURFLOW_VULKAN` | `AUTO`, `ON`, `OFF` | `AUTO` |
 | `MENSURFLOW_OPENMP` | `ON`, `OFF` | `ON` |
 | `MENSURFLOW_NATIVE` | `ON`, `OFF` | `OFF` |
 | `MENSURFLOW_TORCH_BENCHMARK` | `ON`, `OFF` | `OFF` |
@@ -125,7 +127,7 @@ Tensor r = dot(x, y, Execution::GPU); // CPU, GPU, or Auto (the default)
 
 - `Execution::CPU` runs on the CPU.
 - `Execution::GPU` runs on the GPU the inputs live on, otherwise the first
-  available CUDA or Metal device.
+  available CUDA, Metal or Vulkan device.
 - `Execution::Auto` lets the library choose; for now it always chooses the CPU.
 
 If an operation runs away from its data, the inputs are copied over and the
@@ -260,9 +262,9 @@ not silently redirect an operation to another device.
 | Unary elementwise operations | Yes | No | No | No |
 | `dot` | Yes | Yes | Implemented, hardware validation pending | No |
 | `matvec` | Yes | No | No | No |
-| `matmul` | Yes | No | Yes | No |
+| `matmul` | Yes | No | Yes | Yes (tunable) |
 | `argmax` | Yes | No | No | No |
-| Tensor transfers | Yes | Yes | Yes | No |
+| Tensor transfers | Yes | Yes | Yes | Yes |
 
 GPU-specific capabilities depend on the SDK, driver, and hardware available at
 runtime.
@@ -435,6 +437,7 @@ src/ops/                  Validation and public operation dispatch
 src/backends/cpu/         CPU implementations
 src/backends/cuda/        CUDA backend
 src/backends/metal/       Metal backend
+src/backends/vulkan/      Vulkan backend (core/ plumbing, ops/ kernels, shaders/ GLSL)
 tests/                    Correctness tests
 benchmarks/               Performance benchmarks
 observability/            Tracing collector, runner and browser dashboard
@@ -448,6 +451,7 @@ The detailed plans are:
 - [`docs/plan/ARCHITECTURE.md`](docs/plan/ARCHITECTURE.md)
 - [`docs/plan/KERNELS_ROADMAP.md`](docs/plan/KERNELS_ROADMAP.md)
 - [`docs/plan/VULKAN_DESIGN.md`](docs/plan/VULKAN_DESIGN.md)
+- [`docs/VULKAN.md`](docs/VULKAN.md): the Vulkan backend as built, with an architecture diagram
 - [`docs/AUTOTUNING.md`](docs/AUTOTUNING.md): tuning kernel settings for an algorithm (`mf::Tuner`)
 
 The next implementation milestones are:
@@ -456,5 +460,5 @@ The next implementation milestones are:
 2. Decide whether optional GEMM parameters (`alpha`, `beta`, and transpose
    flags) are needed before backend work.
 3. Improve CPU GEMM and reduction performance.
-4. Integrate the Vulkan backend.
+4. Port more kernels to the Vulkan backend (elementwise, reductions, softmax).
 5. Add graph execution, neural-network layers, and autograd.

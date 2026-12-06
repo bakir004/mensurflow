@@ -30,7 +30,7 @@ void test_listing() {
         test::require(device_available(d), to_string(d) + " listed so available");
     }
     test::require(!device_available({DeviceType::CPU, 1}), "cpu:1 is not available");
-    test::require(!device_available({DeviceType::Vulkan, 0}), "no vulkan backend yet");
+    test::require(!device_available({DeviceType::Vulkan, 64}), "vulkan:64 does not exist");
 }
 
 void test_default() {
