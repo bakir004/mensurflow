@@ -6,8 +6,9 @@
 //       per-device support (each op is tried once at a tiny size on each device).
 //   observe run --op NAME --device cpu:0 [--execution auto|cpu|gpu] [--sizes 1024,65536]
 //               [--min-time 0.25]
-//       times the op at each size: a warm-up call, then calls until min-time has passed (at least 5).
-//       Every timed call reads one element of the result, which waits for a GPU to finish. One more
+//       times the op at each size: a warm-up call, then as many calls as fit in min-time seconds,
+//       back to back; the reported time is their mean (also median, p10, p90, min, max). Every timed
+//       call reads one element of the result, which waits for a GPU to finish. One more
 //       call runs with the trace hook installed, so the result shows which kernels it dispatched.
 //   observe call --op NAME --device cpu:0 [--execution ...] [--size N] [--calls 25]
 //       traces single calls: each call gets a "call" span (from entering the op to having its result),
@@ -434,26 +435,37 @@ void wait_for(const Tensor& t) {
 }
 
 struct Timing {
-    std::vector<double> samples_ms; // sorted
+    std::vector<double> samples_ms; // sorted; at most max_samples of them (the first ones)
+    std::int64_t calls = 0;         // every timed call, also those past max_samples
+    double total_ms = 0;            // their summed time
+    double elapsed_s = 0;           // wall time of the timed loop
     std::int64_t output_bytes = 0;
+
+    double mean_ms() const { return total_ms / static_cast<double>(calls); }
 };
 
-Timing time_it(const std::function<Tensor()>& run, double min_time) {
+// Percentiles come from the first million calls; the mean uses every call.
+constexpr std::size_t max_samples = 1000000;
+
+// Calls `run` back to back for `duration` seconds after one warm-up call: as many calls as fit,
+// however many that is (at least one, so a call longer than `duration` still gets measured).
+Timing time_it(const std::function<Tensor()>& run, double duration) {
     Timing timing;
     Tensor out = run(); // warm-up: first-touch memory, GPU pipeline compilation
     wait_for(out);
     timing.output_bytes = static_cast<std::int64_t>(out.nbytes());
     const auto start = Clock::now();
-    while (timing.samples_ms.size() < 5 ||
-           std::chrono::duration<double>(Clock::now() - start).count() < min_time) {
+    do {
         const auto t0 = Clock::now();
         wait_for(run());
-        timing.samples_ms.push_back(
-            std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-        if (timing.samples_ms.size() >= 5000) {
-            break;
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        timing.total_ms += ms;
+        ++timing.calls;
+        if (timing.samples_ms.size() < max_samples) {
+            timing.samples_ms.push_back(ms);
         }
-    }
+        timing.elapsed_s = std::chrono::duration<double>(Clock::now() - start).count();
+    } while (timing.elapsed_s < duration);
     std::sort(timing.samples_ms.begin(), timing.samples_ms.end());
     return timing;
 }
@@ -659,15 +671,16 @@ int cmd_run(const std::vector<OpSpec>& ops, const std::map<std::string, std::str
             wait_for(c.run());
             collector.stop();
 
-            const double median = quantile(t.samples_ms, 0.5);
+            const double mean = t.mean_ms();
             const double bytes = static_cast<double>(input_bytes + t.output_bytes);
             const bool compute = c.flops > 0 && op.unit != std::string(elements);
             const double rate =
-                compute ? c.flops / (median * 1e-3) / 1e9 : bytes / (median * 1e-3) / 1e9;
+                compute ? c.flops / (mean * 1e-3) / 1e9 : bytes / (mean * 1e-3) / 1e9;
 
             std::cout << ",\"inputs\":" << shapes << ",\"bytes\":" << num(bytes)
-                      << ",\"flops\":" << num(c.flops) << ",\"calls\":" << t.samples_ms.size()
-                      << ",\"median_ms\":" << num(median)
+                      << ",\"flops\":" << num(c.flops) << ",\"calls\":" << t.calls
+                      << ",\"measured_s\":" << num(t.elapsed_s) << ",\"mean_ms\":" << num(mean)
+                      << ",\"median_ms\":" << num(quantile(t.samples_ms, 0.5))
                       << ",\"min_ms\":" << num(t.samples_ms.front())
                       << ",\"max_ms\":" << num(t.samples_ms.back())
                       << ",\"p10_ms\":" << num(quantile(t.samples_ms, 0.1))

@@ -81,7 +81,7 @@ The sidebar holds the **Kernels / Programs / History** tabs, the settings that a
 threads (`OMP_NUM_THREADS`), minimum time per size), and every op by group. Each op links to its own page. The
 address bar keeps the page (`#kernels`, `#programs`, `#history`, `#op/<name>`), so reloading or going back works.
 
-- **Kernels**: every op × every device at one size (small, medium or large), with median time and rate (GB/s
+- **Kernels**: every op × every device at one size (small, medium or large), with mean time and rate (GB/s
   of inputs + output, or GFLOP/s for matrix products). The fastest device per op is marked, and cells without a
   registered kernel are greyed out. Support is found by calling each op once at a tiny size on each device
   when the page loads. Clicking an op opens its page. *Run all* goes through the whole matrix (or the filtered rows). Each group row (blas, elementwise,
@@ -105,7 +105,7 @@ address bar keeps the page (`#kernels`, `#programs`, `#history`, `#op/<name>`), 
 
   Each op keeps its own last sweep, call breakdown and autotune, so switching ops doesn't lose them.
 - **Sweep** (on the op page): chosen devices and sizes. The two single-thread CPU versions can be checked next to the
-  devices to plot all three versions against size. It shows rate and time charts, p10/median/p90, and the kernels
+  devices to plot all three versions against size. It shows rate and time charts, mean, p10/median/p90, and the kernels
   the call dispatched (from the trace). *Execution* can differ from where the data is: data on `cpu:0` with
   `gpu` execution measures the copy-to-GPU-and-back path.
 - **Call breakdown** (on the op page): where the time of one call goes. The runner calls the op N times and wraps each call in its own
@@ -132,12 +132,15 @@ address bar keeps the page (`#kernels`, `#programs`, `#history`, `#op/<name>`), 
   MLP training step (forward, backward, concat, pad, dropout) on the chosen device. *Open trace file* loads any
   file written by `TraceCollector::write()`. The same files also open in chrome://tracing and in
   https://ui.perfetto.dev.
-- **History**: every run, filterable by op and device, with the median of repeated runs over time.
+- **History**: every run, filterable by op and device, with the mean of each run over time.
 
 ## Timing rules
 
-Each size gets one warm-up call. Timed calls then run until the minimum time has passed, with at least 5 and at
-most 5000 calls. Each timed call reads one element of its result, which waits for a GPU to finish. After
+Each size gets one warm-up call. Timed calls then run back to back for the sidebar's *Time per size* (seconds):
+as many calls as fit, with no cap, and at least one (so a call longer than the time still gets measured). The
+time shown is the mean of those calls; the sweep table also lists the call count, p10, median and p90 (from the
+first million calls). Rates (GB/s, GFLOP/s) use the mean. Each timed call reads one element of its result, which
+waits for a GPU to finish. After
 timing, one more call runs with the collector attached, so the trace hook never runs during the timed calls.
 GPU spans measure the time spent in the call, and the GPU may still be working when a span ends.
 
