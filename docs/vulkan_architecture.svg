@@ -1,0 +1,336 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="1600" height="1660" viewBox="0 0 1600 1660" role="img" aria-label="mensurflow's Vulkan backend: a matmul call goes through the op and dispatch() to VulkanBackend and the kernel in ops/matmul.cpp, which fills push constants, picks a grid and calls vk::launch with tensor bindings and specialization constants that match the GLSL shader. The kernel API in kernel.hpp hands this to the Stream, which records it into a batched command buffer using pipelines from the PipelineRegistry and buffers from the MemoryPool, owned by a Device created from an Instance through the run-time loader and RAII handles, on top of the Vulkan loader, the driver (MoltenVK on macOS) and the GPU. Bottom panels show one call over time, and ownership and buffer lifetimes.">
+  <style>
+.bg { fill: #ffffff; }
+.band { fill: #f0f3f6; }
+.box { fill: #ffffff; stroke: #c6ced7; stroke-width: 1.2; }
+.box-hot { fill: #ffffff; stroke: #0a7a72; stroke-width: 1.8; }
+.box-vk { fill: #fff8f9; stroke: #b3123a; stroke-width: 1.8; }
+.box-soft { fill: #f7f9fb; stroke: #c6ced7; stroke-width: 1; }
+.box-dash { fill: #ffffff; stroke: #9aa5b1; stroke-width: 1.2; stroke-dasharray: 5 4; }
+.blk-host { fill: #e3f1ef; stroke: #0a7a72; stroke-width: 1; }
+.blk-rec { fill: #fbf3e4; stroke: #b9842c; stroke-width: 1; }
+.blk-gpu { fill: #fbe7eb; stroke: #b3123a; stroke-width: 1; }
+.blk-dash { fill: #ffffff; stroke: #9aa5b1; stroke-width: 1; stroke-dasharray: 4 3; }
+.a-hot { stroke: #0a7a72; stroke-width: 2.6; fill: none; }
+.a-thin { stroke: #5d6875; stroke-width: 1.4; fill: none; }
+.a-vk { stroke: #b3123a; stroke-width: 2; fill: none; }
+.a-dash { stroke: #5d6875; stroke-width: 1.2; fill: none; stroke-dasharray: 5 4; }
+.lane { stroke: #c6ced7; stroke-width: 1; }
+.m-hot { fill: #0a7a72; }
+.m-thin { fill: #5d6875; }
+.m-vk { fill: #b3123a; }
+.badge { fill: #0a7a72; }
+text { fill: #15202b; font-family: "IBM Plex Sans", "Helvetica Neue", Helvetica, Arial, sans-serif; white-space: pre; }
+.title { font-size: 30px; font-weight: 700; letter-spacing: -0.01em; }
+.sub { font-size: 15px; fill: #5d6875; }
+.layer { font-size: 12.5px; font-weight: 700; letter-spacing: 0.12em; }
+.path { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #5d6875; }
+.h { font-size: 16px; font-weight: 600; }
+.h-sm { font-size: 14px; font-weight: 600; }
+.b { font-size: 13px; }
+.s { font-size: 12px; fill: #5d6875; }
+.m { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: 12px; }
+.mm { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #5d6875; }
+.lbl { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: 11px; fill: #5d6875; }
+.lbl-hot { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: 11.5px; fill: #0a7a72; font-weight: 500; }
+.lbl-vk { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: 11.5px; fill: #b3123a; font-weight: 500; }
+.badge-t { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #ffffff; }
+.cm { fill: #8a939d; }
+.bind { fill: #0a7a72; font-weight: 600; }
+.push { fill: #9a6a1c; font-weight: 600; }
+.spec { fill: #6a3fa0; font-weight: 600; }
+.vk-t { fill: #b3123a; font-weight: 600; }
+  </style>
+  <defs>
+    <marker id="ah-hot" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="m-hot" d="M0 0 L10 5 L0 10 z"/></marker>
+    <marker id="ah-thin" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="m-thin" d="M0 0 L10 5 L0 10 z"/></marker>
+    <marker id="ah-vk" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="m-vk" d="M0 0 L10 5 L0 10 z"/></marker>
+  </defs>
+  <rect class="bg" x="0" y="0" width="1600" height="1660"/>
+
+  <text class="title" x="24" y="46">The Vulkan backend: you write the math, the layers below write the Vulkan</text>
+  <text class="sub" x="24" y="72">One matmul from the public call to the GPU. A kernel is a GLSL shader plus a short C++ function; three colour-coded channels connect them: <tspan class="bind">bindings</tspan>, <tspan class="push">push constants</tspan>, <tspan class="spec">specialization constants</tspan>.</text>
+
+  <!-- ============================================================ LIBRARY -->
+  <rect class="band" x="16" y="92" width="1568" height="110" rx="6"/>
+  <text class="layer" x="30" y="120">LIBRARY</text>
+  <text class="path" x="30" y="138">src/ops, src/core</text>
+  <text class="path" x="30" y="154">(unchanged)</text>
+
+  <rect class="box" x="150" y="104" width="300" height="86" rx="6"/>
+  <text class="h-sm" x="166" y="128">your code</text>
+  <text class="m" x="166" y="152">c = matmul(a, b, Execution::GPU);</text>
+  <text class="s" x="166" y="174">a, b already on vulkan:0 (Tensor::to)</text>
+
+  <rect class="box" x="472" y="104" width="296" height="86" rx="6"/>
+  <text class="h-sm" x="488" y="128">matmul()  <tspan class="mm">src/ops/blas.cpp</tspan></text>
+  <text class="s" x="488" y="152">checks shapes and dtypes, allocates c,</text>
+  <text class="s" x="488" y="172">makes GPU inputs contiguous</text>
+
+  <rect class="box" x="790" y="104" width="360" height="86" rx="6"/>
+  <text class="h-sm" x="806" y="128">dispatch()  <tspan class="mm">src/core/dispatcher.cpp</tspan></text>
+  <text class="s" x="806" y="148">Registry: the backend that owns vulkan:0</text>
+  <text class="s" x="806" y="165">Dispatcher: the kernel for (Matmul, Vulkan, F32)</text>
+  <text class="s" x="806" y="182">+ the auto-tuner's tile settings, if stored</text>
+
+  <rect class="box-vk" x="1172" y="104" width="412" height="86" rx="6"/>
+  <text class="h-sm" x="1188" y="128">VulkanBackend  <tspan class="mm">backends/vulkan/backend.cpp</tspan></text>
+  <text class="s" x="1188" y="148">the detail::Backend the registry sees: device_count(),</text>
+  <text class="s" x="1188" y="165">allocate() → VulkanBuffer, stream() → vk::Stream,</text>
+  <text class="s" x="1188" y="182">register_kernels() → vk::register_matmul(...)</text>
+
+  <path class="a-hot" d="M450 147 L466 147" marker-end="url(#ah-hot)"/>
+  <path class="a-hot" d="M768 147 L784 147" marker-end="url(#ah-hot)"/>
+  <path class="a-thin" d="M1150 147 L1166 147" marker-end="url(#ah-thin)"/>
+
+  <!-- ============================================================ YOUR KERNEL -->
+  <rect class="band" x="16" y="214" width="1568" height="318" rx="6"/>
+  <text class="layer" x="30" y="242">YOUR KERNEL</text>
+  <text class="path" x="30" y="260">backends/vulkan/</text>
+  <text class="path" x="30" y="275">  ops/*.cpp</text>
+  <text class="path" x="30" y="290">  shaders/*.comp</text>
+  <text class="s" x="30" y="318">the only Vulkan</text>
+  <text class="s" x="30" y="334">code an op needs</text>
+
+  <path class="a-hot" d="M970 190 L970 210 L500 210 L500 220" marker-end="url(#ah-hot)"/>
+  <text class="lbl-hot" x="985" y="208">kernel(args, stream)</text>
+
+  <rect class="box-hot" x="150" y="224" width="712" height="298" rx="6"/>
+  <text class="h" x="166" y="250">ops/matmul.cpp</text>
+  <text class="s" x="300" y="250">C++: settings, push constants, grid, launch  (simplified)</text>
+  <text class="m" x="166" y="278"><tspan class="push">struct MatmulParams { uint32_t m, n, k, a_offset, b_offset, c_offset; };</tspan></text>
+  <text class="m" x="166" y="304">void matmul_kernel(const OpArgs&amp; args, detail::Stream&amp; stream) {</text>
+  <text class="m" x="166" y="322">    const Tensor&amp; a = args.inputs[0], &amp;b = args.inputs[1], &amp;c = args.outputs[0];</text>
+  <text class="m" x="166" y="340">    MatmulConfig t = ...;              <tspan class="cm">// defaults, or the tuner's choice</tspan></text>
+  <text class="m" x="166" y="358">    MatmulParams params{u32(m), u32(n), u32(k), offset(a), offset(b), offset(c)};</text>
+  <text class="m" x="166" y="376">    launch(stream, shaders::matmul,</text>
+  <text class="m" x="166" y="394">           groups_2d(m, n, t.bm, t.bn),       <tspan class="cm">// grid: a workgroup per tile of C</tspan></text>
+  <text class="m" x="166" y="412">           <tspan class="bind">{in(a), in(b), out(c)}</tspan>,            <tspan class="bind">// → bindings 0, 1, 2</tspan></text>
+  <text class="m" x="166" y="430">           <tspan class="push">params</tspan>,                            <tspan class="push">// → push constants</tspan></text>
+  <text class="m" x="166" y="448">           <tspan class="spec">{threads, t.bm, t.bn, t.bk, t.tm, t.tn}</tspan>);  <tspan class="spec">// → constant_id 0..5</tspan></text>
+  <text class="m" x="166" y="466">}</text>
+  <text class="m" x="166" y="490">dispatcher.register_kernel({Matmul, Vulkan, F32}, matmul_kernel);</text>
+  <text class="s" x="166" y="510">+ a TunableKernel (bm, bn, bk, tm, tn), so the auto-tuner and the dashboard can search tile shapes</text>
+
+  <rect class="box-hot" x="882" y="224" width="702" height="298" rx="6"/>
+  <text class="h" x="898" y="250">shaders/matmul.comp</text>
+  <text class="s" x="1078" y="250">GLSL: only the math</text>
+  <text class="m" x="898" y="278"><tspan class="spec">layout(local_size_x_id = 0) in;</tspan>              <tspan class="spec">// threads = constant 0</tspan></text>
+  <text class="m" x="898" y="296"><tspan class="spec">layout(constant_id = 1) const uint BM = 64;</tspan>  <tspan class="spec">// BN BK TM TN: 2..5</tspan></text>
+  <text class="m" x="898" y="314"><tspan class="bind">MF_INPUT(0, float, a)</tspan>                        <tspan class="bind">// set 0, binding 0</tspan></text>
+  <text class="m" x="898" y="332"><tspan class="bind">MF_INPUT(1, float, b)</tspan>                        <tspan class="bind">// binding 1</tspan></text>
+  <text class="m" x="898" y="350"><tspan class="bind">MF_OUTPUT(2, float, c)</tspan>                       <tspan class="bind">// binding 2</tspan></text>
+  <text class="m" x="898" y="368"><tspan class="push">layout(push_constant) uniform Params {</tspan></text>
+  <text class="m" x="898" y="386"><tspan class="push">    uint m, n, k, a_offset, b_offset, c_offset; } p;</tspan></text>
+  <text class="m" x="898" y="404">shared float As[BK * (BM + 1)], Bs[BK * BN];</text>
+  <text class="m" x="898" y="422">void main() {</text>
+  <text class="m" x="898" y="440">    for k0 in steps of BK: copy A, B slices → shared;  barrier();</text>
+  <text class="m" x="898" y="458">                           TM×TN fma per thread;       barrier();</text>
+  <text class="m" x="898" y="476">    store the TM×TN results (bounds-checked) }</text>
+  <text class="s" x="898" y="510">glslc → SPIR-V at build time → embedded as vk::shaders::matmul (cmake/embed_spirv.cmake)</text>
+
+
+  <!-- ============================================================ KERNEL API -->
+  <rect class="band" x="16" y="544" width="1568" height="122" rx="6"/>
+  <text class="layer" x="30" y="572">KERNEL API</text>
+  <text class="path" x="30" y="590">backends/vulkan/</text>
+  <text class="path" x="30" y="605">  kernel.hpp</text>
+
+  <path class="a-hot" d="M330 522 L330 552" marker-end="url(#ah-hot)"/>
+  <text class="lbl-hot" x="340" y="541">launch(...)</text>
+
+  <rect class="box" x="150" y="556" width="1434" height="100" rx="6"/>
+  <text class="h-sm" x="166" y="580">Arguments</text>
+  <text class="m" x="166" y="602"><tspan class="bind">in(t)  out(t)  inout(t)</tspan></text>
+  <text class="s" x="166" y="622">bind the tensor's whole VkBuffer as the next binding;</text>
+  <text class="s" x="166" y="640">the shader adds offset(t), so a view needs no copy</text>
+
+  <text class="h-sm" x="620" y="580">Values and grids</text>
+  <text class="m" x="620" y="602"><tspan class="push">u32(x)  offset(t)</tspan>   groups_1d  groups_2d</text>
+  <text class="s" x="620" y="622">push-constant values and workgroup counts, checked to fit 32 bits</text>
+  <text class="s" x="620" y="640"><tspan class="m">device_of(stream).caps()</tspan>: the device's limits, to pick a variant</text>
+
+  <text class="h-sm" x="1100" y="580">launch&lt;Params&gt;(stream, shader, grid, bindings, params, spec)</text>
+  <text class="s" x="1100" y="602">static checks: Params is plain data, at most 128 bytes</text>
+  <text class="s" x="1100" y="620">→ Stream::launch(LaunchDesc), everything below happens there</text>
+  <text class="s" x="1100" y="640"><tspan class="m">zero(stream, t)</tspan> → vkCmdFillBuffer</text>
+
+  <!-- ============================================================ CORE -->
+  <rect class="band" x="16" y="678" width="1568" height="432" rx="6"/>
+  <text class="layer" x="30" y="706">CORE</text>
+  <text class="path" x="30" y="724">backends/vulkan/</text>
+  <text class="path" x="30" y="739">  core/</text>
+  <text class="s" x="30" y="766">plumbing a kernel</text>
+  <text class="s" x="30" y="782">never touches</text>
+
+  <path class="a-hot" d="M330 656 L330 684" marker-end="url(#ah-hot)"/>
+
+  <rect class="box-vk" x="150" y="688" width="550" height="250" rx="6"/>
+  <text class="h" x="166" y="712">Stream  <tspan class="mm">stream.hpp · implements detail::Stream</tspan></text>
+  <text class="b" x="166" y="736">Records work into the open <tspan class="vk-t">batch</tspan>: one command buffer + one descriptor pool.</text>
+  <text class="b" x="166" y="756">launch() records, for each dispatch:</text>
+  <text class="m" x="182" y="777">pipeline ← registry.get(key)</text>
+  <text class="m" x="182" y="795">set      ← batch's pool; write the VkBuffers</text>
+  <text class="m" x="182" y="813">vkCmdPipelineBarrier     <tspan class="cm">// earlier writes done</tspan></text>
+  <text class="m" x="182" y="831">vkCmdBindPipeline, vkCmdBindDescriptorSets</text>
+  <text class="m" x="182" y="849">vkCmdPushConstants, vkCmdDispatch(grid)</text>
+  <text class="b" x="166" y="874"><tspan class="vk-t">flush()</tspan>: vkQueueSubmit; GPU signals timeline = batch number</text>
+  <text class="b" x="166" y="894"><tspan class="vk-t">wait(v)</tspan>: vkWaitSemaphores until the timeline reaches v</text>
+  <text class="b" x="166" y="914">copy_h2d / copy_d2h: memcpy if mapped, else staging + copy</text>
+  <text class="s" x="166" y="931">submitted when the host needs data or 256 launches are recorded</text>
+
+  <rect class="box" x="722" y="688" width="420" height="118" rx="6"/>
+  <text class="h" x="738" y="712">PipelineRegistry  <tspan class="mm">pipeline.hpp</tspan></text>
+  <text class="b" x="738" y="736">key: shader · #<tspan class="bind">bindings</tspan> · <tspan class="push">push bytes</tspan> · <tspan class="spec">spec values</tspan></text>
+  <text class="b" x="738" y="756">→ DescriptorSetLayout + PipelineLayout + Pipeline</text>
+  <text class="b" x="738" y="776">compiled at the first launch, kept for the device's life;</text>
+  <text class="b" x="738" y="796">every tuned tile shape is one specialised pipeline</text>
+
+  <rect class="box" x="1164" y="688" width="420" height="118" rx="6"/>
+  <text class="h" x="1180" y="712">MemoryPool  <tspan class="mm">memory.hpp</tspan></text>
+  <text class="b" x="1180" y="736">VkBuffer + VkDeviceMemory per allocation, sizes in</text>
+  <text class="b" x="1180" y="756">buckets (2ⁿ up to 1 MiB, then 2 MiB steps), cached</text>
+  <text class="b" x="1180" y="776">kinds: Device (tensors), Upload, Readback (staging)</text>
+  <text class="b" x="1180" y="796">unified memory: device-local + host-visible, mapped</text>
+
+  <rect class="box" x="722" y="820" width="862" height="118" rx="6"/>
+  <text class="h" x="738" y="844">VulkanBuffer  <tspan class="mm">memory.hpp · the detail::Buffer inside a Tensor's Storage</tspan></text>
+  <text class="b" x="738" y="868">native() = the VkBuffer.  host_ptr() = null: the host reads and writes only through the stream, after it waited.</text>
+  <text class="b" x="738" y="888"><tspan class="vk-t">last_use</tspan> = the last batch that used it. When the tensor dies, the allocation goes back to the pool stamped</text>
+  <text class="b" x="738" y="908">with last_use: the GPU may reuse it at once (stream order), the host waits for it first,</text>
+  <text class="b" x="738" y="928">and the driver gets it back only once the timeline has passed it.</text>
+
+  <path class="a-thin" d="M700 790 L716 760" marker-end="url(#ah-thin)"/>
+  <text class="lbl" x="704" y="745">get</text>
+  <path class="a-thin" d="M700 870 L716 870" marker-end="url(#ah-thin)"/>
+  <path class="a-thin" d="M1374 820 L1374 810" marker-end="url(#ah-thin)"/>
+  <text class="lbl" x="1384" y="817">acquire / release</text>
+
+  <rect class="box" x="150" y="952" width="712" height="70" rx="6"/>
+  <text class="h-sm" x="166" y="974">Device  <tspan class="mm">device.hpp</tspan></text>
+  <text class="b" x="166" y="994">VkDevice + one compute queue + DeviceCaps (workgroup, shared-memory and</text>
+  <text class="b" x="166" y="1012">push-constant limits, subgroup size, unified memory). Owns the three above.</text>
+
+  <rect class="box" x="882" y="952" width="702" height="70" rx="6"/>
+  <text class="h-sm" x="898" y="974">Instance  <tspan class="mm">device.hpp</tspan></text>
+  <text class="b" x="898" y="994">VkInstance (+ portability for MoltenVK). MENSURFLOW_VULKAN_VALIDATION=1 adds the</text>
+  <text class="b" x="898" y="1012">Khronos validation layer. Finds GPUs with compute and Vulkan 1.2, best first.</text>
+
+  <rect class="box-soft" x="150" y="1034" width="712" height="66" rx="6"/>
+  <text class="h-sm" x="166" y="1055">vulkan.hpp · loader.cpp</text>
+  <text class="b" x="166" y="1074">dlopen(libvulkan) at run time: no driver means no devices, not a crash.</text>
+  <text class="b" x="166" y="1092">vkXxx function pointers · check(r) → VulkanError · make&lt;T&gt;(sType)</text>
+
+  <rect class="box-soft" x="882" y="1034" width="702" height="66" rx="6"/>
+  <text class="h-sm" x="898" y="1055">handle.hpp</text>
+  <text class="b" x="898" y="1074">Owned&lt;VkPipeline, vkDestroyPipeline&gt;: one owner, move-only, destroyed in</text>
+  <text class="b" x="898" y="1092">reverse declaration order. No leaks, no double frees, no cleanup code.</text>
+
+  <!-- ============================================================ DRIVER -->
+  <rect class="band" x="16" y="1122" width="1568" height="80" rx="6"/>
+  <text class="layer" x="30" y="1150">DRIVER</text>
+  <text class="path" x="30" y="1168">not ours</text>
+
+  <path class="a-vk" d="M150 900 L120 900 L120 1150 C120 1160, 130 1160, 144 1160" marker-end="url(#ah-vk)"/>
+  <text class="lbl-vk" x="56" y="1110">submit</text>
+
+  <rect class="box" x="150" y="1132" width="380" height="60" rx="6"/>
+  <text class="h-sm" x="166" y="1155">Vulkan loader  <tspan class="mm">libvulkan</tspan></text>
+  <text class="s" x="166" y="1176">picks the driver (ICD), inserts layers</text>
+  <rect class="box" x="552" y="1132" width="520" height="60" rx="6"/>
+  <text class="h-sm" x="568" y="1155">ICD: MoltenVK → Metal on macOS</text>
+  <text class="s" x="568" y="1176">elsewhere NVIDIA, AMD, Intel, Mesa (RADV, ANV, lavapipe on the CPU)</text>
+  <rect class="box" x="1094" y="1132" width="490" height="60" rx="6"/>
+  <text class="h-sm" x="1110" y="1155">GPU</text>
+  <text class="s" x="1110" y="1176">runs the SPIR-V the driver compiled for it (MoltenVK: via MSL)</text>
+  <path class="a-thin" d="M530 1162 L546 1162" marker-end="url(#ah-thin)"/>
+  <path class="a-thin" d="M1072 1162 L1088 1162" marker-end="url(#ah-thin)"/>
+
+  <!-- ============================================================ ONE CALL OVER TIME -->
+  <rect class="band" x="16" y="1216" width="914" height="428" rx="6"/>
+  <text class="h" x="30" y="1244">One matmul over time  →</text>
+  <text class="s" x="30" y="1264">The kernel only records. Nothing reaches the GPU until the host asks for data, so many ops share one submit.</text>
+
+  <text class="h-sm" x="30" y="1314">host thread</text>
+  <text class="h-sm" x="30" y="1384">open batch 7</text>
+  <text class="s" x="30" y="1400">command buffer</text>
+  <text class="h-sm" x="30" y="1454">GPU queue</text>
+  <text class="h-sm" x="30" y="1524">timeline</text>
+  <text class="s" x="30" y="1540">semaphore</text>
+  <line class="lane" x1="160" y1="1310" x2="916" y2="1310"/>
+  <line class="lane" x1="160" y1="1380" x2="916" y2="1380"/>
+  <line class="lane" x1="160" y1="1450" x2="916" y2="1450"/>
+  <line class="lane" x1="160" y1="1520" x2="916" y2="1520"/>
+
+  <rect class="blk-host" x="166" y="1296" width="126" height="28" rx="4"/>
+  <text class="mm" x="174" y="1314">a, b = from_host</text>
+  <rect class="blk-host" x="302" y="1296" width="132" height="28" rx="4"/>
+  <text class="mm" x="310" y="1314">c = matmul(a, b)</text>
+  <text class="s" x="302" y="1342">returns after ~1 µs</text>
+  <rect class="blk-dash" x="444" y="1296" width="150" height="28" rx="4"/>
+  <text class="mm" x="452" y="1314">relu(c), add, ...</text>
+  <rect class="blk-host" x="604" y="1296" width="110" height="28" rx="4"/>
+  <text class="mm" x="612" y="1314">c.to_vector()</text>
+  <path class="a-dash" d="M716 1310 L826 1310"/>
+  <text class="s" x="742" y="1300">waits</text>
+  <rect class="blk-host" x="830" y="1296" width="80" height="28" rx="4"/>
+  <text class="mm" x="840" y="1314">memcpy</text>
+
+  <rect class="blk-rec" x="166" y="1366" width="126" height="28" rx="4"/>
+  <text class="mm" x="174" y="1384">copies (staging)</text>
+  <rect class="blk-rec" x="302" y="1366" width="132" height="28" rx="4"/>
+  <text class="mm" x="310" y="1384">barrier, dispatch</text>
+  <rect class="blk-dash" x="444" y="1366" width="150" height="28" rx="4"/>
+  <text class="mm" x="452" y="1384">more dispatches</text>
+  <rect class="blk-rec" x="604" y="1366" width="110" height="28" rx="4"/>
+  <text class="mm" x="612" y="1384">→ host, end</text>
+
+  <text class="s" x="200" y="1444">idle: nothing has been submitted</text>
+  <rect class="blk-gpu" x="726" y="1436" width="46" height="28" rx="4"/>
+  <text class="mm" x="732" y="1454">copy</text>
+  <rect class="blk-gpu" x="774" y="1436" width="50" height="28" rx="4"/>
+  <text class="mm" x="778" y="1454">matmul</text>
+
+  <text class="m" x="200" y="1524">6</text>
+  <line x1="214" y1="1520" x2="824" y2="1520" stroke="#b3123a" stroke-width="2"/>
+  <line x1="824" y1="1520" x2="824" y2="1506" stroke="#b3123a" stroke-width="2"/>
+  <line x1="824" y1="1506" x2="910" y2="1506" stroke="#b3123a" stroke-width="2"/>
+  <text class="m" x="900" y="1500">7</text>
+
+  <path class="a-vk" d="M660 1324 L660 1366"/>
+  <path class="a-vk" d="M714 1394 L736 1432" marker-end="url(#ah-vk)"/>
+  <text class="lbl-vk" x="620" y="1432">vkQueueSubmit</text>
+  <text class="lbl-vk" x="620" y="1446">(signal 7)</text>
+  <path class="a-vk" d="M870 1506 L870 1330" marker-end="url(#ah-vk)"/>
+  <text class="lbl-vk" x="640" y="1548">vkWaitSemaphores(≥ 7) wakes the host</text>
+
+  <text class="s" x="30" y="1578">Unified memory (Apple silicon, integrated GPUs): from_host and to_vector are memcpy into mapped memory, no staging copies.</text>
+  <text class="s" x="30" y="1596">Discrete GPUs: from_host fills a staging buffer and records a copy into the batch; to_vector records the copy back, then waits.</text>
+  <text class="s" x="30" y="1614">Each command is preceded by a barrier, so a dispatch sees every earlier write, also across batches (submission order).</text>
+  <text class="s" x="30" y="1632">The same batch number tells the pool when memory, command buffers and descriptor pools can be reused.</text>
+
+  <!-- ============================================================ OWNERSHIP AND LIFETIMES -->
+  <rect class="band" x="946" y="1216" width="638" height="428" rx="6"/>
+  <text class="h" x="960" y="1244">Who owns what, and when memory is freed</text>
+  <text class="m" x="960" y="1276">VulkanBackend</text>
+  <text class="m" x="960" y="1294">├─ Instance              <tspan class="cm">VkInstance, layers, GPU list</tspan></text>
+  <text class="m" x="960" y="1312">└─ Device (one per GPU)  <tspan class="cm">VkDevice, queue, DeviceCaps</tspan></text>
+  <text class="m" x="960" y="1330">   ├─ MemoryPool         <tspan class="cm">cached allocations</tspan></text>
+  <text class="m" x="960" y="1348">   ├─ PipelineRegistry   <tspan class="cm">shader modules, pipelines</tspan></text>
+  <text class="m" x="960" y="1366">   └─ Stream             <tspan class="cm">batches, timeline semaphore</tspan></text>
+  <text class="s" x="960" y="1390">Destroyed bottom-up: the Stream first (after waiting for the GPU), the VkDevice last.</text>
+
+  <text class="h-sm" x="960" y="1426">The life of a tensor's memory</text>
+  <circle class="badge" cx="970" cy="1450" r="9"/><text class="badge-t" x="966" y="1454">1</text>
+  <text class="b" x="988" y="1454"><tspan class="m">c = matmul(a, b)</tspan>: batch 7 uses a, b and c, so their last_use = 7</text>
+  <circle class="badge" cx="970" cy="1478" r="9"/><text class="badge-t" x="966" y="1482">2</text>
+  <text class="b" x="988" y="1482">a goes out of scope: its memory returns to the pool, stamped 7</text>
+  <circle class="badge" cx="970" cy="1506" r="9"/><text class="badge-t" x="966" y="1510">3</text>
+  <text class="b" x="988" y="1510">the next tensor of that size gets it at once: its GPU work runs</text>
+  <text class="b" x="988" y="1528">after batch 7 anyway (one queue, in order, barriers)</text>
+  <circle class="badge" cx="970" cy="1552" r="9"/><text class="badge-t" x="966" y="1556">4</text>
+  <text class="b" x="988" y="1556">a host write into it waits until the timeline reaches 7</text>
+  <circle class="badge" cx="970" cy="1580" r="9"/><text class="badge-t" x="966" y="1584">5</text>
+  <text class="b" x="988" y="1584">the driver gets the memory back only after the timeline passed 7</text>
+  <text class="s" x="960" y="1616">This is PyTorch's caching allocator with record_stream, on a Vulkan timeline semaphore.</text>
+</svg>

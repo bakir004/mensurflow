@@ -1,0 +1,106 @@
+#version 450
+// C = A B for row-major f32 matrices: A is m x k, B is k x n, C is m x n.
+//
+// Shared-memory tiling with a register micro-tile per thread:
+//
+//   - A workgroup computes one BM x BN tile of C. It walks k in steps of BK: the threads copy a
+//     BM x BK slice of A and a BK x BN slice of B into shared memory, wait, multiply them, wait.
+//   - Each of the (BM/TM) x (BN/TN) threads accumulates TM x TN results in registers. Thread
+//     (tr, tc) owns rows tr, tr + RT, tr + 2 RT, ... and columns tc, tc + CT, ... of the tile (an
+//     interleaved, not a blocked, micro-tile), so neighbouring threads read neighbouring shared
+//     memory words and write neighbouring words of C.
+//   - The A slice is stored transposed with one word of padding per row (AS = BM + 1), so the
+//     copy, where neighbouring threads walk k, does not hit one shared-memory bank repeatedly.
+//
+// The tile sizes are specialization constants: the host compiles one pipeline per configuration it
+// uses (the auto-tuner tries many), and the driver sees them as constants, so it fully unrolls the
+// inner loops and keeps acc[] in registers. Constant 0 is the workgroup size, (BM/TM) * (BN/TN).
+//
+// Every load and store is bounds-checked, so any m, n, k works; out-of-range elements of a slice
+// are loaded as zero and contribute nothing.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint BM = 64;
+layout(constant_id = 2) const uint BN = 64;
+layout(constant_id = 3) const uint BK = 16;
+layout(constant_id = 4) const uint TM = 4;
+layout(constant_id = 5) const uint TN = 4;
+
+MF_INPUT(0, float, a)
+MF_INPUT(1, float, b)
+MF_OUTPUT(2, float, c)
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+    uint k;
+    uint a_offset; // element offsets of each matrix in its buffer
+    uint b_offset;
+    uint c_offset;
+} p;
+
+const uint RT = BM / TM; // threads along the tile's rows
+const uint CT = BN / TN; // threads along the tile's columns
+const uint THREADS = RT * CT;
+const uint AS = BM + 1; // padded row length of the transposed A slice
+
+shared float As[BK * AS]; // As[kk * AS + row]: the A slice, transposed
+shared float Bs[BK * BN]; // Bs[kk * BN + col]
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tr = tid / CT;
+    const uint tc = tid % CT;
+    const uint row0 = gl_WorkGroupID.y * BM;
+    const uint col0 = gl_WorkGroupID.x * BN;
+
+    float acc[TM * TN];
+    for (uint i = 0; i < TM * TN; ++i) {
+        acc[i] = 0.0;
+    }
+    float ra[TM];
+    float rb[TN];
+
+    for (uint k0 = 0; k0 < p.k; k0 += BK) {
+        // Copy the slices; neighbouring threads read neighbouring addresses of A and of B.
+        for (uint i = tid; i < BM * BK; i += THREADS) {
+            const uint row = i / BK, kk = i % BK;
+            const uint r = row0 + row, q = k0 + kk;
+            As[kk * AS + row] = (r < p.m && q < p.k) ? a[p.a_offset + r * p.k + q] : 0.0;
+        }
+        for (uint i = tid; i < BK * BN; i += THREADS) {
+            const uint kk = i / BN, col = i % BN;
+            const uint q = k0 + kk, cc = col0 + col;
+            Bs[kk * BN + col] = (q < p.k && cc < p.n) ? b[p.b_offset + q * p.n + cc] : 0.0;
+        }
+        barrier();
+
+        // TM + TN shared loads feed TM * TN fused multiply-adds per step of k.
+        for (uint kk = 0; kk < BK; ++kk) {
+            for (uint i = 0; i < TM; ++i) {
+                ra[i] = As[kk * AS + tr + i * RT];
+            }
+            for (uint j = 0; j < TN; ++j) {
+                rb[j] = Bs[kk * BN + tc + j * CT];
+            }
+            for (uint i = 0; i < TM; ++i) {
+                for (uint j = 0; j < TN; ++j) {
+                    acc[i * TN + j] = fma(ra[i], rb[j], acc[i * TN + j]);
+                }
+            }
+        }
+        barrier(); // the next copy overwrites the slices
+    }
+
+    for (uint i = 0; i < TM; ++i) {
+        const uint r = row0 + tr + i * RT;
+        for (uint j = 0; j < TN; ++j) {
+            const uint cc = col0 + tc + j * CT;
+            if (r < p.m && cc < p.n) {
+                c[p.c_offset + r * p.n + cc] = acc[i * TN + j];
+            }
+        }
+    }
+}

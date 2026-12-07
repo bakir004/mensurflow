@@ -1,0 +1,372 @@
+// Batching, submission, synchronization and transfers (see stream.hpp).
+#include "backends/vulkan/core/stream.hpp"
+
+#include "backends/vulkan/core/device.hpp"
+#include "backends/vulkan/core/memory.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <string>
+
+namespace mensurflow::vk {
+
+namespace {
+
+// Descriptor sets per batch; a batch is submitted when it has used them all. Each launch uses one.
+constexpr std::uint32_t sets_per_batch = 256;
+// Storage-buffer descriptors per batch: room for kernels with up to 8 buffers on average.
+constexpr std::uint32_t buffers_per_batch = sets_per_batch * 8;
+// Batches recorded or in flight at once. With more, the stream waits for the oldest.
+constexpr std::size_t max_batches = 8;
+
+constexpr VkPipelineStageFlags gpu_stages =
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+constexpr VkAccessFlags gpu_writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+constexpr VkAccessFlags gpu_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+
+VulkanBuffer& vulkan(detail::Buffer& buffer) { return static_cast<VulkanBuffer&>(buffer); }
+
+const VulkanBuffer& vulkan(const detail::Buffer& buffer) {
+    return static_cast<const VulkanBuffer&>(buffer);
+}
+
+} // namespace
+
+Stream::Stream(Device& device) : device_(device) {
+    const VkDevice vk_device = device.handle();
+
+    auto pool = make<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+    pool.flags =
+        VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pool.queueFamilyIndex = device.queue_family();
+    VkCommandPool command_pool = VK_NULL_HANDLE;
+    check(vkCreateCommandPool(vk_device, &pool, nullptr, &command_pool), "vkCreateCommandPool");
+    command_pool_ = CommandPool(vk_device, command_pool);
+
+    auto type = make<VkSemaphoreTypeCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    type.initialValue = 0;
+    auto semaphore = make<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+    semaphore.pNext = &type;
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    check(vkCreateSemaphore(vk_device, &semaphore, nullptr, &timeline), "vkCreateSemaphore");
+    timeline_ = Semaphore(vk_device, timeline);
+}
+
+Stream::~Stream() {
+    // Nothing may be destroyed while the GPU still runs it. Errors are swallowed: a lost device
+    // must not turn into std::terminate during static destruction.
+    try {
+        synchronize();
+    } catch (...) {
+    }
+}
+
+std::uint64_t Stream::completed() const {
+    std::uint64_t value = 0;
+    check(vkGetSemaphoreCounterValue(device_.handle(), timeline_.get(), &value),
+          "vkGetSemaphoreCounterValue");
+    return value;
+}
+
+Stream::Stats Stream::stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+Stream::Batch& Stream::open_batch() {
+    if (open_ != nullptr) {
+        return *open_;
+    }
+    const VkDevice vk_device = device_.handle();
+    Batch* batch = nullptr;
+
+    // Reuse a batch the GPU has finished, or make a new one, or wait for the oldest.
+    const std::uint64_t done = completed();
+    for (auto& candidate : batches_) {
+        if (candidate->value <= done) {
+            batch = candidate.get();
+            break;
+        }
+    }
+    if (batch == nullptr && batches_.size() < max_batches) {
+        auto fresh = std::make_unique<Batch>();
+        auto info =
+            make<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        info.commandPool = command_pool_.get();
+        info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        info.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(vk_device, &info, &fresh->commands),
+              "vkAllocateCommandBuffers");
+
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, buffers_per_batch};
+        auto pool = make<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        pool.maxSets = sets_per_batch;
+        pool.poolSizeCount = 1;
+        pool.pPoolSizes = &size;
+        VkDescriptorPool descriptors = VK_NULL_HANDLE;
+        check(vkCreateDescriptorPool(vk_device, &pool, nullptr, &descriptors),
+              "vkCreateDescriptorPool");
+        fresh->descriptors = DescriptorPool(vk_device, descriptors);
+        batches_.push_back(std::move(fresh));
+        batch = batches_.back().get();
+    }
+    if (batch == nullptr) {
+        auto oldest = std::min_element(batches_.begin(), batches_.end(),
+                                       [](auto& a, auto& b) { return a->value < b->value; });
+        wait_locked((*oldest)->value);
+        batch = oldest->get();
+    }
+
+    check(vkResetCommandBuffer(batch->commands, 0), "vkResetCommandBuffer");
+    check(vkResetDescriptorPool(vk_device, batch->descriptors.get(), 0), "vkResetDescriptorPool");
+    batch->sets_used = 0;
+    batch->value = next_value_++;
+    auto begin = make<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(batch->commands, &begin), "vkBeginCommandBuffer");
+    open_ = batch;
+    return *batch;
+}
+
+void Stream::barrier(VkCommandBuffer commands) {
+    // Earlier commands (in this batch and, by submission order, in earlier batches) finish their
+    // writes before the next command reads or writes anything.
+    auto memory = make<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    memory.srcAccessMask = gpu_writes;
+    memory.dstAccessMask = gpu_access;
+    vkCmdPipelineBarrier(commands, gpu_stages, gpu_stages, 0, 1, &memory, 0, nullptr, 0, nullptr);
+}
+
+void Stream::submit_open() {
+    if (open_ == nullptr) {
+        return;
+    }
+    Batch& batch = *open_;
+    open_ = nullptr;
+
+    // Make the batch's writes visible to host reads that happen after the timeline wait.
+    auto to_host = make<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    to_host.srcAccessMask = gpu_writes;
+    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(batch.commands, gpu_stages, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0,
+                         nullptr, 0, nullptr);
+    check(vkEndCommandBuffer(batch.commands), "vkEndCommandBuffer");
+
+    auto timeline =
+        make<VkTimelineSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
+    timeline.signalSemaphoreValueCount = 1;
+    timeline.pSignalSemaphoreValues = &batch.value;
+    const VkSemaphore semaphore = timeline_.get();
+    auto submit = make<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+    submit.pNext = &timeline;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &batch.commands;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &semaphore;
+    {
+        // A VkQueue must not be used from two threads at once; the device may hand the same queue
+        // to several streams later.
+        std::lock_guard<std::mutex> queue_lock(device_.queue_mutex());
+        const VkResult result = vkQueueSubmit(device_.queue(), 1, &submit, VK_NULL_HANDLE);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            device_.mark_lost();
+        }
+        check(result, "vkQueueSubmit");
+    }
+    submitted_ = batch.value;
+    ++stats_.submits;
+}
+
+std::uint64_t Stream::flush() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    submit_open();
+    return submitted_;
+}
+
+void Stream::wait_locked(std::uint64_t value) {
+    if (value == 0) {
+        return;
+    }
+    if (open_ != nullptr && value >= open_->value) {
+        submit_open();
+    }
+    if (completed() >= value) {
+        return;
+    }
+    auto info = make<VkSemaphoreWaitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
+    const VkSemaphore semaphore = timeline_.get();
+    info.semaphoreCount = 1;
+    info.pSemaphores = &semaphore;
+    info.pValues = &value;
+    const VkResult result =
+        vkWaitSemaphores(device_.handle(), &info, std::numeric_limits<std::uint64_t>::max());
+    if (result == VK_ERROR_DEVICE_LOST) {
+        device_.mark_lost();
+    }
+    check(result, "vkWaitSemaphores");
+    ++stats_.waits;
+}
+
+void Stream::wait(std::uint64_t value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    wait_locked(value);
+}
+
+void Stream::synchronize() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    submit_open();
+    wait_locked(submitted_);
+}
+
+VkDescriptorSet Stream::allocate_set(VkDescriptorSetLayout layout) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        Batch& batch = open_batch();
+        if (batch.sets_used < sets_per_batch) {
+            auto info =
+                make<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+            info.descriptorPool = batch.descriptors.get();
+            info.descriptorSetCount = 1;
+            info.pSetLayouts = &layout;
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            const VkResult result = vkAllocateDescriptorSets(device_.handle(), &info, &set);
+            if (result == VK_SUCCESS) {
+                ++batch.sets_used;
+                return set;
+            }
+            if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) {
+                check(result, "vkAllocateDescriptorSets");
+            }
+        }
+        submit_open(); // the batch is full: send it and start a new one
+    }
+    throw std::runtime_error("Vulkan: a kernel binds more buffers than a descriptor pool holds");
+}
+
+void Stream::launch(const LaunchDesc& launch) {
+    device_.check_not_lost();
+    if (launch.grid.x == 0 || launch.grid.y == 0 || launch.grid.z == 0) {
+        return; // nothing to compute
+    }
+    const DeviceCaps& caps = device_.caps();
+    if (launch.grid.x > caps.max_group_count[0] || launch.grid.y > caps.max_group_count[1] ||
+        launch.grid.z > caps.max_group_count[2]) {
+        throw std::invalid_argument(std::string("Vulkan: ") + launch.shader->name +
+                                    " launched with more workgroups than the device allows");
+    }
+    if (launch.push_bytes > caps.max_push_constants) {
+        throw std::invalid_argument(std::string("Vulkan: ") + launch.shader->name +
+                                    " has more push-constant bytes than the device allows");
+    }
+
+    const ComputePipeline& pipeline = device_.pipelines().get(
+        {launch.shader, launch.binding_count, launch.push_bytes,
+         std::vector<std::uint32_t>(launch.specialization,
+                                    launch.specialization + launch.specialization_count)});
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const VkDescriptorSet set = allocate_set(pipeline.set_layout.get());
+    Batch& batch = *open_; // allocate_set opened it
+
+    std::vector<VkDescriptorBufferInfo> infos(launch.binding_count);
+    std::vector<VkWriteDescriptorSet> writes(launch.binding_count);
+    for (std::uint32_t i = 0; i < launch.binding_count; ++i) {
+        VulkanBuffer* buffer = launch.bindings[i].buffer;
+        if (buffer == nullptr || buffer->handle() == VK_NULL_HANDLE) {
+            throw std::invalid_argument(std::string("Vulkan: ") + launch.shader->name +
+                                        " was given an empty buffer as argument " +
+                                        std::to_string(i));
+        }
+        const VkDeviceSize range =
+            std::min<VkDeviceSize>(buffer->capacity(), caps.max_storage_buffer_range);
+        infos[i] = {buffer->handle(), 0, range};
+        writes[i] = make<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+        buffer->mark_used(batch.value);
+    }
+    vkUpdateDescriptorSets(device_.handle(), launch.binding_count, writes.data(), 0, nullptr);
+
+    barrier(batch.commands);
+    vkCmdBindPipeline(batch.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline.get());
+    vkCmdBindDescriptorSets(batch.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout.get(),
+                            0, 1, &set, 0, nullptr);
+    if (launch.push_bytes > 0) {
+        vkCmdPushConstants(batch.commands, pipeline.layout.get(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           launch.push_bytes, launch.push);
+    }
+    vkCmdDispatch(batch.commands, launch.grid.x, launch.grid.y, launch.grid.z);
+    ++stats_.dispatches;
+}
+
+void Stream::fill_zero(VulkanBuffer& dst, std::size_t offset, std::size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    Batch& batch = open_batch();
+    barrier(batch.commands);
+    vkCmdFillBuffer(batch.commands, dst.handle(), offset, bytes, 0);
+    dst.mark_used(batch.value);
+}
+
+void Stream::copy_h2d(detail::Buffer& base, std::size_t offset, const void* src,
+                      std::size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    device_.check_not_lost();
+    VulkanBuffer& dst = vulkan(base);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (void* mapped = dst.mapped()) {
+        // The host writes the memory itself, so the GPU must be done with what it holds now.
+        wait_locked(dst.last_use());
+        std::memcpy(static_cast<std::byte*>(mapped) + offset, src, bytes);
+        return;
+    }
+    // Staging: copy into host-visible memory now, let the GPU copy it over in order with the other
+    // commands. The staging buffer goes back to the pool stamped with this batch, so it is not
+    // reused before the GPU has read it.
+    auto staging = device_.memory().acquire(MemoryKind::Upload, bytes, completed());
+    std::memcpy(staging->mapped, src, bytes);
+    Batch& batch = open_batch();
+    barrier(batch.commands);
+    VkBufferCopy region{0, offset, bytes};
+    vkCmdCopyBuffer(batch.commands, staging->buffer.get(), dst.handle(), 1, &region);
+    dst.mark_used(batch.value);
+    device_.memory().release(std::move(staging), batch.value, completed());
+}
+
+void Stream::copy_d2h(void* dst, const detail::Buffer& base, std::size_t offset,
+                      std::size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    device_.check_not_lost();
+    const VulkanBuffer& src = vulkan(base);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (const void* mapped = src.mapped()) {
+        // The contract is "wait for all earlier work", not only the work on src.
+        submit_open();
+        wait_locked(submitted_);
+        std::memcpy(dst, static_cast<const std::byte*>(mapped) + offset, bytes);
+        return;
+    }
+    auto staging = device_.memory().acquire(MemoryKind::Readback, bytes, completed());
+    Batch& batch = open_batch();
+    barrier(batch.commands);
+    VkBufferCopy region{offset, 0, bytes};
+    vkCmdCopyBuffer(batch.commands, src.handle(), staging->buffer.get(), 1, &region);
+    const std::uint64_t value = batch.value;
+    submit_open();
+    wait_locked(value);
+    std::memcpy(dst, staging->mapped, bytes);
+    device_.memory().release(std::move(staging), value, completed());
+}
+
+} // namespace mensurflow::vk

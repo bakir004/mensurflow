@@ -22,6 +22,9 @@ Registry::Registry() {
 #ifdef MENSURFLOW_HAS_METAL
     try_register(register_metal_backend);
 #endif
+#ifdef MENSURFLOW_HAS_VULKAN
+    try_register(register_vulkan_backend);
+#endif
     (void)try_register; // Unused when only the CPU backend is built.
 }
 

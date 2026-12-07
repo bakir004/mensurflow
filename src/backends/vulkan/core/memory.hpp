@@ -1,0 +1,144 @@
+// Device memory for the Vulkan backend: raw allocations, a caching pool, and the Buffer that a
+// Tensor's Storage holds.
+//
+// Three ideas:
+//   1. One Allocation = one VkBuffer bound to its own VkDeviceMemory, of a size rounded up to a
+//      bucket. Host-visible memory stays mapped for its whole life.
+//   2. Allocating Vulkan memory is slow (and drivers cap the number of allocations), so freed
+//      allocations go back to a pool and are handed out again for the same bucket.
+//   3. The GPU may still be using memory the host has already let go of (a Tensor freed right
+//      after the op that reads it was queued). Every allocation therefore carries `last_use`, the
+//      timeline value of the last batch of GPU work that used it (PyTorch's record_stream idea):
+//        - tensor memory is reused right away, without waiting: the stream runs its commands in
+//          order with a barrier before each, so the new owner's GPU work starts after the old
+//          owner's. last_use moves to the new owner, so a host write into it still waits.
+//        - staging memory, which the host writes and reads directly, is reused only once the
+//          timeline has passed last_use.
+//        - memory goes back to the driver only once the timeline has passed last_use.
+#pragma once
+
+#include "backends/backend.hpp"
+#include "backends/vulkan/core/handle.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <utility>
+
+namespace mensurflow::vk {
+
+class Device;
+
+// What an allocation is for, which decides the memory type it lives in.
+enum class MemoryKind {
+    Device,   // tensor storage: device-local (and host-visible on unified-memory GPUs)
+    Upload,   // staging for host -> device: host-visible, write-combined is fine
+    Readback, // staging for device -> host: host-visible, cached when the device offers it
+};
+
+struct Allocation {
+    MemoryKind kind = MemoryKind::Device;
+    VkDeviceSize size = 0; // the bucket size, at least what was asked for
+    DeviceMemory memory;   // declared before buffer: the buffer is destroyed first
+    BufferHandle buffer;
+    void* mapped = nullptr;     // host address of byte 0, or null for device-only memory
+    std::uint64_t last_use = 0; // the last batch that used it (set when it is released)
+};
+
+class MemoryPool {
+  public:
+    // unified: the device's memory is also the host's (integrated GPUs, Apple silicon), so tensor
+    // storage is allocated host-visible and copies to and from it are memcpy.
+    MemoryPool(VkDevice device, const VkPhysicalDeviceMemoryProperties& properties, bool unified);
+    ~MemoryPool();
+    MemoryPool(const MemoryPool&) = delete;
+    MemoryPool& operator=(const MemoryPool&) = delete;
+
+    // An allocation of at least `bytes` bytes, from the cache when possible: tensor memory even if
+    // the GPU still uses it (its last_use tells the new owner), staging memory only once the GPU
+    // has finished with it (last_use <= `completed`). Throws std::bad_alloc when the device is out
+    // of memory even after the cache was emptied.
+    std::unique_ptr<Allocation> acquire(MemoryKind kind, VkDeviceSize bytes,
+                                        std::uint64_t completed);
+
+    // Takes an allocation back; `ready_after` is the last batch that used it (see above).
+    // `completed` is the timeline's value now: when the cache holds more than its limit, cached
+    // allocations the GPU has finished with are freed.
+    void release(std::unique_ptr<Allocation> allocation, std::uint64_t ready_after,
+                 std::uint64_t completed);
+
+    // Frees every cached allocation the GPU has finished with (all of them when `completed` is
+    // UINT64_MAX, which the device uses after vkDeviceWaitIdle).
+    void trim(std::uint64_t completed);
+
+    bool device_memory_mapped() const { return device_mapped_; }
+
+    struct Stats {
+        std::size_t live_allocations = 0;   // handed out and not yet released
+        std::size_t cached_allocations = 0; // in the pool
+        std::size_t cached_bytes = 0;
+        std::size_t vk_allocations = 0; // VkDeviceMemory objects that exist now
+    };
+
+    Stats stats() const;
+
+  private:
+    std::unique_ptr<Allocation> create(MemoryKind kind, VkDeviceSize size);
+    std::uint32_t memory_type(MemoryKind kind, std::uint32_t allowed_types) const;
+    void trim_locked(std::uint64_t completed, bool only_excess);
+
+    VkDevice device_;
+    VkPhysicalDeviceMemoryProperties properties_;
+    bool unified_;
+    bool device_mapped_ = false;
+
+    mutable std::mutex mutex_;
+    std::multimap<std::pair<MemoryKind, VkDeviceSize>, std::unique_ptr<Allocation>> cache_;
+    std::size_t cached_bytes_ = 0;
+    std::size_t live_ = 0;
+    std::size_t vk_allocations_ = 0;
+};
+
+// Rounds a request up to its bucket: powers of two up to 1 MiB (at least 256 bytes), then
+// multiples of 2 MiB. Wastes at most half for small buffers and 2 MiB for large ones.
+VkDeviceSize bucket_size(VkDeviceSize bytes);
+
+// The Buffer behind a Tensor on a Vulkan device.
+//
+// native() is the VkBuffer. host_ptr() is always null, even on unified memory where the bytes are
+// mapped: Tensor reads host_ptr() without waiting for the GPU, so the mapped address is only
+// used inside the stream's copies, after they have waited for the work that touches the buffer.
+class VulkanBuffer final : public detail::Buffer {
+  public:
+    VulkanBuffer(Device& device, std::size_t bytes);
+    ~VulkanBuffer() override;
+
+    std::size_t size() const override { return size_; }
+
+    void* native() const override;
+
+    VkBuffer handle() const { return allocation_ ? allocation_->buffer.get() : VK_NULL_HANDLE; }
+
+    VkDeviceSize capacity() const { return allocation_ ? allocation_->size : 0; }
+
+    void* mapped() const { return allocation_ ? allocation_->mapped : nullptr; }
+
+    Device& device() const { return *device_; }
+
+    // The timeline value of the last batch that reads or writes this buffer (0: none yet). The
+    // stream sets it whenever it records a command that uses the buffer.
+    std::uint64_t last_use() const { return last_use_.load(std::memory_order_acquire); }
+
+    void mark_used(std::uint64_t value) { last_use_.store(value, std::memory_order_release); }
+
+  private:
+    Device* device_;
+    std::size_t size_;
+    std::unique_ptr<Allocation> allocation_; // null when size_ == 0
+    std::atomic<std::uint64_t> last_use_{0};
+};
+
+} // namespace mensurflow::vk

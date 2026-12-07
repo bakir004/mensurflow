@@ -8,20 +8,20 @@
 :root {
   --bg: #f7f7f5; --panel: #ffffff; --ink: #1c1d1f; --muted: #6b6f76; --line: #e3e3df;
   --soft: #f0f0ec; --accent: #2a62d6; --bad: #c2410c; --good: #15803d;
-  --cpu: #2a62d6; --metal: #d9701c; --cuda: #1d9a5b; --other: #8a5cd1;
+  --cpu: #2a62d6; --metal: #d9701c; --cuda: #1d9a5b; --vulkan: #b3123a; --other: #8a5cd1;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #141517; --panel: #1c1e21; --ink: #e8e8e6; --muted: #9a9ea6; --line: #2e3136;
     --soft: #24272b; --accent: #6b9bff; --bad: #f08a4b; --good: #4ade80;
-    --cpu: #6b9bff; --metal: #f39a4a; --cuda: #4cc98a; --other: #b08cf0;
+    --cpu: #6b9bff; --metal: #f39a4a; --cuda: #4cc98a; --vulkan: #f0607e; --other: #b08cf0;
   }
 }
 :root[data-theme="dark"] {
   --bg: #141517; --panel: #1c1e21; --ink: #e8e8e6; --muted: #9a9ea6; --line: #2e3136;
   --soft: #24272b; --accent: #6b9bff; --bad: #f08a4b; --good: #4ade80;
-  --cpu: #6b9bff; --metal: #f39a4a; --cuda: #4cc98a; --other: #b08cf0;
+  --cpu: #6b9bff; --metal: #f39a4a; --cuda: #4cc98a; --vulkan: #f0607e; --other: #b08cf0;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
@@ -162,7 +162,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
       <option value="2">large (16M elems, N=1024)</option>
     </select></label>
     <label class="f">Threads<input type="number" id="threads" min="1" placeholder="all"></label>
-    <label class="f">Min time (s)<input type="number" id="min-time" value="0.25" step="0.05" min="0.02"></label>
+    <label class="f" title="Each size runs as many calls as fit in this many seconds, back to back; the time shown is their average.">Time per size (s)<input type="number" id="min-time" value="0.25" step="0.05" min="0.02"></label>
   </div>
   <div>
     <input type="text" id="side-filter" placeholder="Find an op">
@@ -184,7 +184,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
     <div class="panel scroll">
       <table id="k-table"></table>
     </div>
-    <p class="note">Each cell is the median time of one public call with data on that device (GPU devices
+    <p class="note">Each cell is the mean time of one public call (as many calls as fit in <i>Time per size</i>, back to back) with data on that device (GPU devices
       run with <span class="mono">Execution::GPU</span>), and the rate it implies: GB/s of inputs + output for
       memory-bound ops, GFLOP/s for matrix products. The fastest cell per op is marked. Greyed cells have no
       registered kernel. Click an op for its page: results, size sweep and call breakdown.<br>
@@ -381,7 +381,7 @@ function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 function deviceColor(device) {
   const type = String(device).split(":")[0];
-  return css("--" + (["cpu", "metal", "cuda"].includes(type) ? type : "other"));
+  return css("--" + (["cpu", "metal", "cuda", "vulkan"].includes(type) ? type : "other"));
 }
 const OP_COLORS = ["#4f7fe0", "#e08a3c", "#c4566e", "#8a6fd8", "#c9a227", "#3aa6b8", "#d16ba5", "#7b8a3a", "#a0674b"];
 function opColor(name) {
@@ -535,22 +535,24 @@ function columns() {
 const cpuColumns = () => columns().slice(0, 3);
 const otherDeviceColumns = () => columns().slice(3);
 function column(key) { return [...deviceColumns(), ...versionColumns()].find((c) => c.key === key); }
+// The time of a run: the mean of its calls (results stored before the mean existed: their median).
+const runMs = (r) => (r == null ? null : r.mean_ms ?? r.median_ms ?? null);
 function gain(a, b) {
-  if (!a || !b || a.median_ms == null || b.median_ms == null) return "<td></td>";
+  if (!a || !b || runMs(a) == null || runMs(b) == null) return "<td></td>";
   if (a.size !== b.size) return `<td class="num note" title="measured at different sizes">–</td>`;
-  const g = a.median_ms / b.median_ms;
+  const g = runMs(a) / runMs(b);
   const tone = g >= 1.5 ? "var(--good)" : g < 0.95 ? "var(--bad)" : "var(--muted)";
   return `<td class="num" style="color:${tone};font-weight:600">${g >= 10 ? g.toFixed(0) : g.toFixed(1)}×</td>`;
 }
-// One result cell: run button, median time and rate (or why it can't run).
+// One result cell: run button, mean time and rate (or why it can't run).
 function cellHtml(op, c, r, best) {
   const support = c.support(op);
   if (support !== "ok") return `<span class="missing" title="${esc(support)}">not registered</span>`;
   let inner = `<button class="run" ${state.running ? "disabled" : ""} data-op="${esc(op.name)}" data-col="${c.key}" title="run">▶</button>`;
   if (r && r.error) inner += `<span class="err" title="${esc(r.error)}">error</span>`;
   else if (r && r.pending) inner += '<span class="r">running…</span>';
-  else if (r) inner += `<span class="t">${fmtMs(r.median_ms)}</span><span class="r">${fmtRate(r.rate, r.rate_unit)}${r.size !== scaleSize(op) ? " @" + fmtSize(r.size) : ""}</span>`;
-  return `<div class="cell ${r && best != null && r.median_ms === best ? "best" : ""}">${inner}</div>`;
+  else if (r) inner += `<span class="t" title="${r.calls ?? "?"} calls${r.measured_s != null ? " in " + r.measured_s.toFixed(2) + " s" : ""}">${fmtMs(runMs(r))}</span><span class="r">${fmtRate(r.rate, r.rate_unit)}${r.size !== scaleSize(op) ? " @" + fmtSize(r.size) : ""}</span>`;
+  return `<div class="cell ${r && best != null && runMs(r) === best ? "best" : ""}">${inner}</div>`;
 }
 function renderKernels() {
   if (!state.info) { $("k-table").innerHTML = ""; return; }
@@ -577,7 +579,7 @@ function renderKernels() {
         extra.map(() => "<td></td>").join("") + "</tr>";
     }
     const cells = cols.map((c) => cellResult(op, c.key));
-    const times = cells.filter((r) => r && r.median_ms != null).map((r) => r.median_ms);
+    const times = cells.filter((r) => runMs(r) != null).map(runMs);
     const best = times.length > 1 ? Math.min(...times) : null;
     html += `<tr><td class="opcell" data-op="${esc(op.name)}"><a class="op" data-op="${esc(op.name)}">${esc(op.name)}</a></td><td class="mono">${fmtSize(scaleSize(op))}</td>`;
     cols.forEach((c, i) => { html += `<td>${cellHtml(op, c, cells[i], best)}</td>`; });
@@ -749,13 +751,16 @@ function renderSweep() {
   const unit = runs.flatMap((r) => r.results).find((x) => x.rate_unit)?.rate_unit || "GB/s";
   const xlabel = runs[0] ? runs[0].unit : "size";
   lineChart($("s-rate"), series("rate"), { xlog: true, ylog: false, xlabel, fmtX: fmtSize, fmtY: (v) => fmtRate(v, unit) });
-  lineChart($("s-time"), series("median_ms"), { xlog: true, ylog: true, xlabel, fmtX: fmtSize, fmtY: fmtMs });
-  let html = '<thead><tr><th>run</th><th class="num">threads</th><th class="num">size</th><th>inputs</th><th class="num">calls</th><th class="num">p10</th><th class="num">median</th><th class="num">p90</th><th class="num">rate</th><th>traced call (self time)</th></tr></thead><tbody>';
+  lineChart($("s-time"), runs.map((r) => ({
+    name: r.label, color: r.color, dash: !r.col.startsWith("v:") && r.execution !== (r.device.startsWith("cpu") ? "cpu" : "gpu"),
+    points: r.results.filter((x) => runMs(x) != null).map((x) => [x.size, runMs(x)]),
+  })), { xlog: true, ylog: true, xlabel, fmtX: fmtSize, fmtY: fmtMs });
+  let html = '<thead><tr><th>run</th><th class="num">threads</th><th class="num">size</th><th>inputs</th><th class="num">calls</th><th class="num">mean</th><th class="num">p10</th><th class="num">median</th><th class="num">p90</th><th class="num">rate</th><th>traced call (self time)</th></tr></thead><tbody>';
   for (const r of runs) for (const x of r.results) {
-    if (x.error) { html += `<tr><td>${esc(r.label)}</td><td class="num">${r.threads}</td><td class="num">${fmtSize(x.size)}</td><td colspan="7" class="err">${esc(x.error)}</td></tr>`; continue; }
+    if (x.error) { html += `<tr><td>${esc(r.label)}</td><td class="num">${r.threads}</td><td class="num">${fmtSize(x.size)}</td><td colspan="8" class="err">${esc(x.error)}</td></tr>`; continue; }
     const traced = !r.tracing ? '<span class="missing">tracing off</span>' :
       selfSummary(x.trace || []) || '<span class="missing">no dispatch</span>';
-    html += `<tr><td><span class="sw" style="background:${r.color}"></span>${esc(r.label)}</td><td class="num">${r.threads}</td><td class="num mono">${fmtSize(x.size)}</td><td class="mono">${shapes(x.inputs)}</td><td class="num">${x.calls}</td><td class="num">${fmtMs(x.p10_ms)}</td><td class="num"><b>${fmtMs(x.median_ms)}</b></td><td class="num">${fmtMs(x.p90_ms)}</td><td class="num">${fmtRate(x.rate, x.rate_unit)}</td><td>${traced}</td></tr>`;
+    html += `<tr><td><span class="sw" style="background:${r.color}"></span>${esc(r.label)}</td><td class="num">${r.threads}</td><td class="num mono">${fmtSize(x.size)}</td><td class="mono">${shapes(x.inputs)}</td><td class="num">${x.calls}</td><td class="num"><b>${fmtMs(runMs(x))}</b></td><td class="num">${fmtMs(x.p10_ms)}</td><td class="num">${fmtMs(x.median_ms)}</td><td class="num">${fmtMs(x.p90_ms)}</td><td class="num">${fmtRate(x.rate, x.rate_unit)}</td><td>${traced}</td></tr>`;
   }
   $("s-table").innerHTML = html + "</tbody>";
 }
@@ -1047,7 +1052,7 @@ $("t-file").addEventListener("change", async (e) => {
 function historyRows() {
   const rows = [];
   for (const run of state.history) for (const r of run.results || []) {
-    if (r.error || r.median_ms == null) continue;
+    if (r.error || runMs(r) == null) continue;
     const device = run.variant ? `${run.device} ${VERSIONS.find((v) => v.variant === run.variant)?.label || run.variant}` : run.device;
     rows.push({ time: run.time, op: run.op, device, execution: run.execution, threads: run.threads, ...r });
   }
@@ -1065,10 +1070,10 @@ function renderHistory() {
   const keys = Object.keys(groups).filter((k) => groups[k].length > 1).slice(0, 12);
   const el = $("h-chart");
   if (!keys.length) el.innerHTML = '<p class="note">Run the same op, device and size more than once to see a trend.</p>';
-  else lineChart(el, keys.map((k, i) => ({ name: k, color: OP_COLORS[i % OP_COLORS.length], points: groups[k].map((r, j) => [j + 1, r.median_ms]) })),
+  else lineChart(el, keys.map((k, i) => ({ name: k, color: OP_COLORS[i % OP_COLORS.length], points: groups[k].map((r, j) => [j + 1, runMs(r)]) })),
     { xlog: false, ylog: true, xlabel: "run #", fmtX: (v) => (Number.isInteger(v) ? String(v) : ""), fmtY: fmtMs });
-  $("h-table").innerHTML = '<thead><tr><th>when</th><th>op</th><th>device</th><th>exec</th><th class="num">threads</th><th class="num">size</th><th class="num">median</th><th class="num">min</th><th class="num">rate</th></tr></thead><tbody>' +
-    shown.slice().reverse().slice(0, 1000).map((r) => `<tr><td class="mono">${r.time ? new Date(r.time * 1000).toLocaleString() : "now"}</td><td>${esc(r.op)}</td><td>${r.device}</td><td>${r.execution}</td><td class="num">${r.threads ?? ""}</td><td class="num mono">${fmtSize(r.size)}</td><td class="num"><b>${fmtMs(r.median_ms)}</b></td><td class="num">${fmtMs(r.min_ms)}</td><td class="num">${fmtRate(r.rate, r.rate_unit)}</td></tr>`).join("") + "</tbody>";
+  $("h-table").innerHTML = '<thead><tr><th>when</th><th>op</th><th>device</th><th>exec</th><th class="num">threads</th><th class="num">size</th><th class="num">mean</th><th class="num">min</th><th class="num">rate</th></tr></thead><tbody>' +
+    shown.slice().reverse().slice(0, 1000).map((r) => `<tr><td class="mono">${r.time ? new Date(r.time * 1000).toLocaleString() : "now"}</td><td>${esc(r.op)}</td><td>${r.device}</td><td>${r.execution}</td><td class="num">${r.threads ?? ""}</td><td class="num mono">${fmtSize(r.size)}</td><td class="num"><b>${fmtMs(runMs(r))}</b></td><td class="num">${fmtMs(r.min_ms)}</td><td class="num">${fmtRate(r.rate, r.rate_unit)}</td></tr>`).join("") + "</tbody>";
 }
 async function loadHistory() {
   try { state.history = await api("/api/history"); } catch { state.history = []; }
@@ -1469,7 +1474,7 @@ function renderOpResults() {
   if (!op || !state.info) return;
   const cols = columns();
   const cells = cols.map((c) => cellResult(op, c.key));
-  const times = cells.filter((r) => r && r.median_ms != null).map((r) => r.median_ms);
+  const times = cells.filter((r) => runMs(r) != null).map(runMs);
   const best = times.length > 1 ? Math.min(...times) : null;
   const how = (c) => c.detail || (c.device.startsWith("cpu") ? "Execution::CPU" : "Execution::GPU");
   const row = (c, i) => `<tr><td><span class="sw" style="background:${c.color}"></span>${i < 3 ? "cpu:0 " : ""}${esc(c.label)}</td><td class="note">${esc(how(c))}</td><td>${cellHtml(op, c, cells[i], best)}</td></tr>`;
@@ -1499,7 +1504,7 @@ function renderSidebar() {
   for (const op of state.ops) {
     if (filter && !op.name.includes(filter) && !op.group.includes(filter)) continue;
     if (op.group !== group) { group = op.group; html += `<div class="side-group">${esc(group)}</div>`; }
-    const dots = state.info.devices.filter((d) => state.results[op.name + "|" + d]?.median_ms != null)
+    const dots = state.info.devices.filter((d) => runMs(state.results[op.name + "|" + d]) != null)
       .map((d) => `<i style="background:${deviceColor(d)}" title="${d}"></i>`).join("");
     html += `<a class="side-op ${op.name === state.current && currentPage() === "op" ? "active" : ""}" href="#op/${encodeURIComponent(op.name)}">${esc(op.name)}<span class="dots">${dots}</span></a>`;
   }
