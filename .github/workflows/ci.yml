@@ -23,8 +23,23 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Keep the matrix checks present for branch protection, even for Markdown-only changes.
+      - name: Check for changes outside Markdown
+        id: changes
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE_SHA" ]] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null &&
+             git diff --no-renames --quiet "$BASE_SHA" HEAD -- . ':(exclude,glob)**/*.md'; then
+            echo "skip_tests=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Configure
+        if: steps.changes.outputs.skip_tests != 'true'
         run: >
           cmake -S . -B build-ci
           -DCMAKE_BUILD_TYPE=Release
@@ -32,7 +47,9 @@ jobs:
           -DMENSURFLOW_METAL=OFF
 
       - name: Build
+        if: steps.changes.outputs.skip_tests != 'true'
         run: cmake --build build-ci --config Release --parallel
 
       - name: Test
+        if: steps.changes.outputs.skip_tests != 'true'
         run: ctest --test-dir build-ci -C Release --output-on-failure
