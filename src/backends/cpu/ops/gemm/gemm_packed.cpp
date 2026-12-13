@@ -1627,6 +1627,73 @@ static void row_times_packed(const float*, std::int64_t, const float*, std::int6
 
 #endif // MENSURFLOW_GEMM_X86 / MENSURFLOW_GEMM_NEON (special paths)
 
+#if defined(MENSURFLOW_GEMM_X86)
+// Small batches otherwise pay to pack B and pad A to six rows. Keep every output row in
+// registers across the depth, sharing each pair of B vectors between the rows. The additions
+// stay in increasing depth order, including for strided A and padded C.
+template <int Rows>
+MENSURFLOW_TARGET_AVX2 void few_rows_matrix(const float* a, std::int64_t rsa, std::int64_t csa,
+                                            const float* b, std::int64_t rsb, float* c,
+                                            std::int64_t ldc, std::int64_t n, std::int64_t k) {
+    std::int64_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        __m256 lo[Rows], hi[Rows];
+        for (int r = 0; r < Rows; ++r)
+            lo[r] = hi[r] = _mm256_setzero_ps();
+        for (std::int64_t p = 0; p < k; ++p) {
+            const __m256 b0 = _mm256_loadu_ps(b + p * rsb + j);
+            const __m256 b1 = _mm256_loadu_ps(b + p * rsb + j + 8);
+            for (int r = 0; r < Rows; ++r) {
+                const __m256 av = _mm256_broadcast_ss(a + r * rsa + p * csa);
+                lo[r] = _mm256_fmadd_ps(av, b0, lo[r]);
+                hi[r] = _mm256_fmadd_ps(av, b1, hi[r]);
+            }
+        }
+        for (int r = 0; r < Rows; ++r) {
+            _mm256_storeu_ps(c + r * ldc + j, lo[r]);
+            _mm256_storeu_ps(c + r * ldc + j + 8, hi[r]);
+        }
+    }
+    for (int r = 0; r < Rows; ++r) {
+        if (j < n)
+            row_times_matrix(a + r * rsa, csa, b + j, rsb, c + r * ldc + j, n - j, k);
+    }
+}
+#endif
+
+static bool direct_rows(std::int64_t m, std::int64_t n, std::int64_t k) {
+    if (special_paths && m == 1)
+        return true;
+#if defined(MENSURFLOW_GEMM_X86)
+    // Deep, wide products still favor packing (4096 x 4096 B in the boundary sweep).
+    return m >= 2 && m <= 5 && n >= 16 && k <= 1024;
+#else
+    return false;
+#endif
+}
+
+static void rows_matrix(const float* a, std::int64_t rsa, std::int64_t csa, const float* b,
+                        std::int64_t rsb, float* c, std::int64_t ldc, std::int64_t m,
+                        std::int64_t n, std::int64_t k) {
+#if defined(MENSURFLOW_GEMM_X86)
+    switch (m) {
+    case 2:
+        few_rows_matrix<2>(a, rsa, csa, b, rsb, c, ldc, n, k);
+        return;
+    case 3:
+        few_rows_matrix<3>(a, rsa, csa, b, rsb, c, ldc, n, k);
+        return;
+    case 4:
+        few_rows_matrix<4>(a, rsa, csa, b, rsb, c, ldc, n, k);
+        return;
+    case 5:
+        few_rows_matrix<5>(a, rsa, csa, b, rsb, c, ldc, n, k);
+        return;
+    }
+#endif
+    row_times_matrix(a, csa, b, rsb, c, n, k);
+}
+
 // The single-thread product. `pre` (optional) is B already packed by pack_b_f32 with depth blocks
 // of pre_kc; b, rsb and csb are then not used.
 static void gemm_single(const float* a, std::int64_t rsa, std::int64_t csa, const float* b,
@@ -1646,8 +1713,8 @@ static void gemm_single(const float* a, std::int64_t rsa, std::int64_t csa, cons
         matmul_strided_fallback(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, false);
         return;
     }
-    if (special_paths && pre == nullptr && m == 1 && csb == 1) {
-        row_times_matrix(a, csa, b, rsb, c, n, k);
+    if (pre == nullptr && direct_rows(m, n, k) && csb == 1) {
+        rows_matrix(a, rsa, csa, b, rsb, c, ldc, m, n, k);
         return;
     }
 
@@ -1794,8 +1861,9 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
     // 49-63 GFLOP/s on 24 threads against 54-104 on 12). The rule above gave 1 x 512 x 784 (1.6 MB
     // of B, 0.4M multiply-adds) a single thread, and the one-row path then at most n / 256 (section
     // 32 has the 5900X A/B).
-    const bool one_row = special_paths && pre == nullptr && m == 1 && csb == 1;
-    if (one_row && t_call.threads <= 0) {
+    // The 2-5 row path also streams B without packing; use the same bandwidth-based team.
+    const bool direct_product = pre == nullptr && direct_rows(m, n, k) && csb == 1;
+    if (direct_product && t_call.threads <= 0) {
         const double b_bytes = 4.0 * static_cast<double>(n) * static_cast<double>(k);
         threads = std::min<std::int64_t>(
             max_threads(), std::max<std::int64_t>(
@@ -1810,8 +1878,8 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
         gemm_single(a, rsa, csa, b, rsb, csb, c, ldc, m, n, k, pre, pre_kc);
         return;
     }
-    if (one_row) {
-        // One row (see row_times_matrix): each thread computes its own run of columns. At least 32
+    if (direct_product) {
+        // Direct rows: each thread computes its own run of columns. At least 32
         // columns per thread; on the pool, or on this thread alone when the pool is taken.
         const std::int64_t team = std::min<std::int64_t>(threads, n / one_row_min_cols);
         if (team > 1 && blocking_state().pool != 0) {
@@ -1820,13 +1888,13 @@ static void gemm_parallel(const float* a, std::int64_t rsa, std::int64_t csa, co
                 const std::int64_t tid = worker == team ? skip : worker;
                 const std::int64_t j0 = n * tid / team / 16 * 16;
                 const std::int64_t j1 = tid + 1 == team ? n : n * (tid + 1) / team / 16 * 16;
-                row_times_matrix(a, csa, b + j0, rsb, c + j0, j1 - j0, k);
+                rows_matrix(a, rsa, csa, b + j0, rsb, c + j0, ldc, m, j1 - j0, k);
             };
             if (pool_run(static_cast<int>(team) + (skip != 0 ? 1 : 0), body, skip)) {
                 return;
             }
         }
-        row_times_matrix(a, csa, b, rsb, c, n, k);
+        rows_matrix(a, rsa, csa, b, rsb, c, ldc, m, n, k);
         return;
     }
 

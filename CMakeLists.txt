@@ -44,6 +44,8 @@ add_library(mensurflow
     src/core/tuning.cpp
     src/ops/blas.cpp
     src/ops/conv.cpp
+    src/ops/recurrent.cpp
+    src/ops/prepacked.cpp
     src/ops/elementwise.cpp
     src/ops/attention.cpp
     src/ops/indexing.cpp
@@ -276,6 +278,8 @@ mensurflow_add_test(axis_reductions_test tests/ops/axis_reductions_test.cpp)
 mensurflow_add_test(sort_test tests/ops/sort_test.cpp)
 mensurflow_add_test(pool_upsample_test tests/ops/pool_upsample_test.cpp)
 mensurflow_add_test(conv_grouped_test tests/ops/conv_grouped_test.cpp)
+mensurflow_add_test(recurrent_test tests/ops/recurrent_test.cpp)
+mensurflow_add_test(prepacked_test tests/ops/prepacked_test.cpp)
 mensurflow_add_test(segment_test tests/ops/segment_test.cpp)
 mensurflow_add_test(einsum_test tests/ops/einsum_test.cpp)
 mensurflow_add_test(shape_ops_test tests/ops/shape_ops_test.cpp)
@@ -428,6 +432,7 @@ mensurflow_add_benchmark(movement_benchmark benchmarks/movement_benchmark.cpp)
 mensurflow_add_benchmark(random_indexing_benchmark benchmarks/random_indexing_benchmark.cpp)
 mensurflow_add_benchmark(softmax_loss_benchmark benchmarks/softmax_loss_benchmark.cpp)
 mensurflow_add_benchmark(train_step_benchmark benchmarks/train_step_benchmark.cpp)
+mensurflow_add_benchmark(recurrent_benchmark benchmarks/recurrent_benchmark.cpp)
 mensurflow_add_benchmark(axis_ops_benchmark benchmarks/blas/axis_ops_benchmark.cpp)
 mensurflow_add_benchmark(conv_extra_benchmark benchmarks/conv/conv_extra_benchmark.cpp)
 mensurflow_add_benchmark(shape_indexing_benchmark benchmarks/shape_indexing_benchmark.cpp)

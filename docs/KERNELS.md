@@ -105,6 +105,10 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`avg_pool2d`|`*_sequential` and `*_parallel` (one task per output row; backward gathers per input row, adding in the sequential scatter's order), float32 NCHW; same bits at every thread count; kernel, stride (default = kernel) and zero padding per dimension; padding counts in the divisor (`count_include_pad = true`), `ceil_mode = false`; forward, backward and CPU autograd|—|—|
 |`conv2d` with dilation / groups, depthwise|`conv2d_grouped_*_sequential` and `*_parallel`, float32 NCHW: tasks of (image, group, tile of output pixels), each a dilated im2col of its tile and the single-threaded packed GEMM; stride-1 data gradient as the forward pass with the flipped weight; groups of at most 16 output channels a direct AVX2 kernel on padded phase planes (no im2col, no GEMM); `groups == C_in` (depthwise, any multiplier) AVX2 over padded planes split into stride phases (no im2col); forward, backward data and weight, CPU autograd; exactly the sequential bits at every thread count|—|—|
 |`conv1d`|`conv2d` on `[N, C, 1, L]` views (every `conv2d` path, autograd through the views); stride, padding, dilation, groups|—|—|
+|`conv_transpose1d`|`conv_transpose2d` on `[N,C,1,L]` views; stride, padding, output padding, dilation, groups, bias and CPU autograd; direct reference, finite differences and PyTorch forward/backward checks|—|—|
+|`rnn_cell`, `lstm_cell`, `gru_cell`|CPU F32 batched cells composed from matmul and differentiable elementwise operations; PyTorch weight and gate layouts, optional input/recurrent biases; tanh RNN, input/forget/candidate/output LSTM, reset-after GRU; scalar references and every-argument gradient checks|—|—|
+|`PrepackedMatrix`, `matmul(a, packed)`|CPU F32 inference API; immutable shared snapshot of a strided right-hand matrix, packing outside repeated calls; rejects gradient inputs; dense-layer weight reuse with allocated outputs|—|—|
+|`matmul`, 2-5 rows|Direct AVX2/FMA for K <= 1024, N >= 16 and contiguous B rows; C held in registers, shared B loads, strided A and padded C, scalar/vector column tails; bandwidth-based parallel column split; deeper products retain packing after measured boundary regressions; [December 13 results](benchmarks/asja-ryzen9-5900x-2026-12-13.md)|—|—|
 |`conv_transpose2d`|`conv2d_backward_data` of the matching convolution (plain or grouped kernels); stride, padding, output padding, dilation, groups, bias; CPU autograd for x, weight, bias|—|—|
 |`adaptive_avg_pool2d`, `global_avg_pool2d`, `global_max_pool2d`|`*_sequential` and `*_parallel` (output rows, input rows or planes per task), float32 NCHW; PyTorch's adaptive bins, sums in double; global max with `max_pool2d`'s tie and NaN rules and indices; forward, backward, CPU autograd; exactly the sequential bits|—|—|
 |`upsample_nearest2d`, `upsample_bilinear2d`|`*_sequential` and `*_parallel`, float32 NCHW, any output size or a scale factor; PyTorch's index rules (`align_corners` either way); nearest backward a gather in double, bilinear backward a scatter per plane; CPU autograd; exactly the sequential bits|—|—|
@@ -924,7 +928,8 @@ taken whenever `groups == C_in` (channel multiplier any).
 * \[x] Transposed convolution (`conv\_transpose2d`) — decoders and U-Net
 upsampling — the data gradient of the matching `conv2d`, with stride, padding, output padding,
 dilation and groups.
-* \[ ] `conv\_transpose1d` (backlog).
+* \[x] `conv\_transpose1d` — lowered to transposed 2D convolution with height 1;
+stride, padding, output padding (below stride), dilation, groups and autograd.
 * \[ ] 3D convolution, 3D transposed convolution, and 3D pooling — video and
 medical imaging.
 * \[ ] Deformable convolution — learned sampling offsets; detection models.
@@ -967,8 +972,12 @@ evaluation), with CPU autograd.
 
 ### Recurrent networks
 
-* \[ ] Vanilla RNN, LSTM, and GRU cells — composed from GEMM, sigmoid, and tanh;
-a fused cell kernel is optional.
+* \[x] Vanilla RNN, LSTM, and GRU cells — `rnn_cell`, `lstm_cell`, `gru_cell`,
+composed from GEMM, sigmoid, and tanh, with autograd. Inputs `[N,I]`, states `[N,H]`,
+weights `[G*H,I]` and `[G*H,H]`, optional independent biases `[G*H]`; gate order
+matches PyTorch (LSTM i/f/g/o, GRU r/z/n). GRU applies reset after the recurrent
+candidate affine, including its bias. LSTM returns both hidden and cell states.
+A fused cell kernel is optional. See the [December 13 results](benchmarks/asja-ryzen9-5900x-2026-12-13.md).
 
 **Acceptance demo:** a small CNN inference graph. Training it requires the matching
 backward operations; forward-only support is not sufficient.

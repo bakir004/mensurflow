@@ -16,6 +16,7 @@
 #include "mensurflow/ops/optimizers.hpp"
 #include "mensurflow/ops/random.hpp"
 #include "mensurflow/ops/reduction.hpp"
+#include "mensurflow/ops/recurrent.hpp"
 #include "mensurflow/ops/segment.hpp"
 #include "mensurflow/ops/softmax.hpp"
 #include "mensurflow/ops/sort.hpp"

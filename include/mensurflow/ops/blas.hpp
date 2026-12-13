@@ -6,7 +6,29 @@
 #include "mensurflow/execution.hpp"
 #include "mensurflow/tensor.hpp"
 
+#include <memory>
+
 namespace mensurflow {
+
+// An immutable snapshot of a CPU F32 right-hand matrix [K,N], packed once for inference.
+// Construct from weight.transpose(0,1) for a dense layer; changing the original weight
+// does not update the snapshot. Reconstruct after changing weights. Copies share the pack.
+// Empty matrices and tensors requiring gradients are rejected. Changing the kernel tile
+// width after packing can invalidate the pack (matmul then throws invalid_argument).
+class PrepackedMatrix {
+public:
+    explicit PrepackedMatrix(const Tensor& b);
+
+private:
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+    friend Tensor matmul(const Tensor&, const PrepackedMatrix&, Execution);
+};
+
+// CPU inference only: accepts strided A [M,K], allocates [M,N], and reuses packed B.
+// Rejects requires_grad inputs and Execution::GPU rather than silently dropping gradients.
+Tensor matmul(const Tensor& a, const PrepackedMatrix& b,
+              Execution execution = Execution::Auto);
 
 // Inner product of two 1-D tensors of the same length, dtype, and device. Returns a scalar
 // (0-d) tensor on that device; use result.item<float>() to read it. Empty inputs give 0.

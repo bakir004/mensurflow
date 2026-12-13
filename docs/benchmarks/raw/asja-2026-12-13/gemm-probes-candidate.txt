@@ -1,0 +1,23 @@
+=== Neural-network shaped products C[m,n] = A[m,k] * B[k,n] vs reference BLAS, float32 ===
+cpu: AMD Ryzen 9 5900X 12-Core Processor | hardware threads: 24 | OpenMP threads: 24
+compiler: msvc 1951 | OpenMP: yes (2.0) | AVX2: yes | build: Release
+timing: 1 warm-up call(s), median of 7 samples (3 if a call takes over 0.2 s), each sample at least 2 ms
+for comparable numbers: plugged in, High performance power plan, other programs closed, run twice
+OpenBLAS: OpenBLAS 0.3.34 DYNAMIC_ARCH NO_AFFINITY Zen MAX_THREADS=64, core Zen
+api: mensurflow::matmul on tensors (new output tensor per call)
+before each library's timing: 500 ms pause, then 0 ms of calls (settle=, warm=)
+GFLOP/s are medians over 2 rounds; * = best thread count of that library; /name = ours* / theirs* (above 1.00: we are faster)
+
+shape                                   m      n      k pool |   our1   obl1   api1 |  our12  obl12  api12 |   our*   obl*   api* |   /obl   /api
+custom                                  1    512    784    1 |     40      3     35 |     42      3     83 |     42      3     83 |  13.68   0.51
+custom                                  2     16   1024    1 |     54      6     25 |     54      6     25 |     54      6     25 |   9.36   2.17
+custom                                  3     67     35    1 |     33      7      8 |     34      7      8 |     34      7      8 |   4.58   4.35
+custom                                  4    512     32    1 |     64     12     42 |     64     12     42 |     64     12     42 |   5.13   1.54
+custom                                  5   1024    256    1 |     49     14     50 |    203     17    186 |    203     17    186 |  12.10   1.09
+custom                                  2   4096   4096    1 |     11      6     11 |     80     26     90 |     80     26     90 |   3.10   0.89
+custom                                  5   4096   4096    1 |     26     13     27 |    206     60    231 |    206     60    231 |   3.41   0.89
+
+best-vs-best (ours* / theirs*):
+  obl                    geometric mean 6.280, lowest 3.10, we are faster on 7 of 7 shapes
+  api                    geometric mean 1.302, lowest 0.51, we are faster on 4 of 7 shapes
+  fastest of the above   geometric mean 6.280, lowest 3.10, we are faster on 7 of 7 shapes
