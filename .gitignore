@@ -1,6 +1,7 @@
 # Generated CMake build directories are not source.
 build/
 build-*/
+bench/
 # Generated Python bytecode and caches.
 __pycache__/
 *.py[cod]

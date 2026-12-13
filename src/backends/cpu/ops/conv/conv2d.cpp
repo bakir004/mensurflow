@@ -670,8 +670,9 @@ constexpr std::int64_t short_reuse = 64;
 
 // The rule for Auto. All strategies give the same bits, so it may depend on the thread count.
 // Measured at batch 1 and 32, 12 and 24 threads, on 18 layers of ResNet-18/50 and VGG
-// (conv2d_benchmark --compare --more, 152 cases: Auto within 10% of the fastest strategy in 137
-// before the last two refinements below):
+// (conv2d_benchmark --compare --more, 152 cases: Auto within 10% of the fastest strategy in 145
+// before the pointwise K <= 64 limit for tiles; the misses are listed in the 2026-11-15 result
+// file):
 // - Whole images or tiles run on at most one thread per core (image_threads), each pinned to its
 //   own core (per_core_for).
 // - Small images (under per_image_limit multiply-adds), at least one per thread: whole images per
@@ -682,8 +683,9 @@ constexpr std::int64_t short_reuse = 64;
 // - Forward, tiles of output pixels (conv2d_tiles) where a product over a whole image or a folded
 //   chunk is memory-bound and a tile's working set stays in L2, if every thread gets at least
 //   min_tile_columns pixels:
-//     - a short depth, any layer and batch: batch 32, 12 threads: conv1 (K = 147) 24.0 -> 10.8
-//       ms; 1x1 64>256 8.3 (per image) -> 6.3; batch 1: 1x1 64>64 0.098 -> 0.057;
+//     - a short depth, any batch (K <= 64 for a pointwise layer): batch 32, 12 threads: conv1
+//       (K = 147) 24.0 -> 10.8 ms; 1x1 64>256 8.3 (per image) -> 6.3; batch 1: 1x1 64>64
+//       0.098 -> 0.057;
 //     - few output channels with an im2col: layer1 (c_out 64) at batch 32 17.1 -> 14.3;
 //     - a batch smaller than the core count with an im2col: Folded writes one column matrix of
 //       several MB by rows on every thread and reads it by columns across both chiplets. Batch 1,
@@ -721,9 +723,11 @@ Conv2dStrategy choose_strategy(const Conv2dShape& s, bool forward) {
     // Forward: tiles when the product is memory-bound for a whole image or a folded chunk (a short
     // depth K, or few output channels for a layer with an im2col) or the batch is small, provided
     // every thread gets min_tile_columns pixels.
+    // A pointwise layer has no im2col for tiles to save, only the output's locality: there only the
+    // shortest depths gain (1x1 64>256 at batch 1: 0.23 -> 0.20 ms; 128>512: 0.152 -> 0.195).
     const bool wide = s.n * s.h_out * s.w_out / threads >= min_tile_columns;
     const bool short_depth = k * max_tile_columns <= short_depth_floats;
-    if (wide && short_depth) {
+    if (wide && short_depth && (!pointwise || k <= short_reuse)) {
         return Conv2dStrategy::Tiles;
     }
     if (pointwise) {
