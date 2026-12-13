@@ -80,6 +80,8 @@ class Instance {
 // count to fail on misuse of the API.
 std::size_t validation_errors();
 bool validation_enabled();
+// Whether synchronization validation (hazards between commands: missing barriers) is on as well.
+bool sync_validation_enabled();
 
 class Device {
   public:

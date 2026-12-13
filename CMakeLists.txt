@@ -155,7 +155,7 @@ endif()
 # libvulkan), so a machine without a Vulkan driver still runs the library, without the backend.
 # Shaders in src/backends/vulkan/shaders are compiled to SPIR-V by glslc at build time and embedded
 # into the library (cmake/embed_spirv.cmake). docs/VULKAN.md explains the design.
-set(MENSURFLOW_VULKAN_SHADERS matmul)
+set(MENSURFLOW_VULKAN_SHADERS matmul axpby)
 if(NOT MENSURFLOW_VULKAN STREQUAL "OFF")
     find_path(MENSURFLOW_VULKAN_INCLUDE vulkan/vulkan.h
               HINTS ENV VULKAN_SDK /opt/homebrew /usr/local PATH_SUFFIXES include)
@@ -296,6 +296,11 @@ if(MENSURFLOW_HAS_VULKAN)
         list(APPEND vulkan_test_env "DYLD_FALLBACK_LIBRARY_PATH=${loader_dir}")
     endif()
     set_tests_properties(vulkan_test PROPERTIES ENVIRONMENT "${vulkan_test_env}")
+    # Again on the discrete-GPU path (staging buffers and transfer commands), which unified-memory
+    # machines never take otherwise.
+    add_test(NAME vulkan_test_staging COMMAND vulkan_test)
+    set_tests_properties(vulkan_test_staging PROPERTIES
+                         ENVIRONMENT "${vulkan_test_env};MENSURFLOW_VULKAN_STAGING=1")
 endif()
 
 # Benchmarks are not tests: run them by hand, e.g. ./elementwise_benchmark.

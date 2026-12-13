@@ -52,6 +52,7 @@ class MemoryPool {
   public:
     // unified: the device's memory is also the host's (integrated GPUs, Apple silicon), so tensor
     // storage is allocated host-visible and copies to and from it are memcpy.
+    // MENSURFLOW_VULKAN_STAGING=1 turns that off (see memory.cpp).
     MemoryPool(VkDevice device, const VkPhysicalDeviceMemoryProperties& properties, bool unified);
     ~MemoryPool();
     MemoryPool(const MemoryPool&) = delete;
@@ -71,7 +72,7 @@ class MemoryPool {
                  std::uint64_t completed);
 
     // Frees every cached allocation the GPU has finished with (all of them when `completed` is
-    // UINT64_MAX, which the device uses after vkDeviceWaitIdle).
+    // UINT64_MAX, which the device uses once its queue is idle).
     void trim(std::uint64_t completed);
 
     bool device_memory_mapped() const { return device_mapped_; }
@@ -132,13 +133,14 @@ class VulkanBuffer final : public detail::Buffer {
     // stream sets it whenever it records a command that uses the buffer.
     std::uint64_t last_use() const { return last_use_.load(std::memory_order_acquire); }
 
-    void mark_used(std::uint64_t value) { last_use_.store(value, std::memory_order_release); }
+    // Const: reading a buffer on the GPU (a copy's source) still extends how long it must live.
+    void mark_used(std::uint64_t value) const { last_use_.store(value, std::memory_order_release); }
 
   private:
     Device* device_;
     std::size_t size_;
     std::unique_ptr<Allocation> allocation_; // null when size_ == 0
-    std::atomic<std::uint64_t> last_use_{0};
+    mutable std::atomic<std::uint64_t> last_use_{0};
 };
 
 } // namespace mensurflow::vk

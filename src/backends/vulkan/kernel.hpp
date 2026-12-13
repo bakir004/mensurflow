@@ -63,6 +63,13 @@ inline Binding out(const Tensor& t) { return {&buffer_of(t), Access::Write}; }
 
 inline Binding inout(const Tensor& t) { return {&buffer_of(t), Access::ReadWrite}; }
 
+// The same for a raw device buffer (the minimal API in api.hpp works without Tensors).
+inline Binding in(VulkanBuffer& b) { return {&b, Access::Read}; }
+
+inline Binding out(VulkanBuffer& b) { return {&b, Access::Write}; }
+
+inline Binding inout(VulkanBuffer& b) { return {&b, Access::ReadWrite}; }
+
 // ---- push-constant helpers ------------------------------------------------------------------------
 // Shaders index with 32-bit integers; these reject sizes that do not fit instead of wrapping.
 

@@ -6,7 +6,17 @@
 //   - long chains of dispatches (several command-buffer batches) whose intermediate tensors are
 //     freed while the GPU still uses them: the results stay right and the memory is recycled
 //   - invalid tile configurations are rejected
-//   - with MENSURFLOW_VULKAN_VALIDATION=1 (CTest sets it), the validation layer reports no error
+//   - the minimal API (api.hpp): upload, record, one explicit submit, Completion, readback; the
+//     stream counters show that recording neither submits nor waits
+//   - each synchronization direction (transfer -> compute, compute -> compute, compute -> transfer,
+//     transfer -> transfer) on a chain whose results depend on every link
+//   - a buffer dropped by the host while recorded work still reads it stays valid, even when its
+//     memory is handed out again at once
+//   - with MENSURFLOW_VULKAN_VALIDATION=1 (CTest sets it), the validation layer, including
+//     synchronization validation, reports no error
+//   - CTest runs everything twice: as is, and with MENSURFLOW_VULKAN_STAGING=1, which forces the
+//     discrete-GPU path (staging buffers and transfer commands) on unified-memory machines
+#include "backends/vulkan/api.hpp"
 #include "backends/vulkan/core/device.hpp"
 #include "core/dispatcher.hpp"
 #include "core/registry.hpp"
@@ -217,6 +227,145 @@ void test_long_chain(Device device) {
     test::require(after.live_allocations <= before.live_allocations + 1, "intermediates released");
 }
 
+// The push constants of shaders/axpby.comp: d = alpha a + beta b.
+struct Axpby {
+    std::uint32_t n, a_offset, b_offset, d_offset;
+    float alpha, beta;
+};
+
+void record_axpby(vk::Stream& stream, vk::VulkanBuffer& a, vk::VulkanBuffer& b, vk::VulkanBuffer& d,
+                  std::uint32_t n, float alpha, float beta) {
+    vk::record(stream, vk::shaders::axpby, vk::groups_1d(n, 256),
+               {vk::in(a), vk::in(b), vk::out(d)}, Axpby{n, 0, 0, 0, alpha, beta}, {256});
+}
+
+void require_equal(const std::vector<float>& got, const std::vector<float>& want,
+                   const std::string& what) {
+    test::require(got.size() == want.size(), what + ": wrong size");
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        test::require(got[i] == want[i], what + ": entry " + std::to_string(i) + " got " +
+                                             std::to_string(got[i]) + ", want " +
+                                             std::to_string(want[i]));
+    }
+}
+
+// upload A, B -> record C = A + B, D = 2C - B -> one submit -> wait -> readback D = 2A + B.
+void test_minimal_api(Device id) {
+    vk::Device& gpu = vk::device(id.index);
+    vk::Stream& stream = gpu.stream();
+    const std::uint32_t n = 1000; // not a multiple of 256: the last workgroup is partial
+    const auto host_a = make_input(n, 41), host_b = make_input(n, 42);
+
+    vk::DeviceBuffer a = vk::upload(gpu, host_a);
+    vk::DeviceBuffer b = vk::upload(gpu, host_b);
+    vk::DeviceBuffer c = vk::allocate(gpu, n * sizeof(float));
+    vk::DeviceBuffer d = vk::allocate(gpu, n * sizeof(float));
+    const auto before = stream.stats();
+
+    record_axpby(stream, *a, *b, *c, n, 1.0f, 1.0f);  // C = A + B
+    record_axpby(stream, *c, *b, *d, n, 2.0f, -1.0f); // D = 2C - B, reads C: compute -> compute
+    const auto recorded = stream.stats();
+    test::require(recorded.dispatches == before.dispatches + 2, "two dispatches recorded");
+    test::require(recorded.submits == before.submits, "recording does not submit");
+    test::require(recorded.waits == before.waits, "recording does not wait");
+    test::require(recorded.compute_to_compute >= before.compute_to_compute + 1,
+                  "a compute -> compute barrier between the dispatches");
+
+    const vk::Completion done = vk::submit(stream);
+    const auto submitted = stream.stats();
+    test::require(submitted.submits == before.submits + 1, "one submit for the whole batch");
+    test::require(submitted.waits == before.waits, "submitting does not wait");
+    done.wait();
+    test::require(done.ready(), "the completion is ready after wait()");
+    test::require(vk::Completion{}.ready(), "an empty completion is ready");
+    test::require(stream.flush().value() == done.value(), "an empty flush submits nothing");
+
+    std::vector<float> want(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        want[i] = 2 * host_a[i] + host_b[i]; // exact: multiples of 0.25
+    }
+    require_equal(vk::readback<float>(stream, *d, n), want, "D = 2A + B");
+    // A readback from partway into a buffer.
+    const auto tail = vk::readback<float>(stream, *c, 10, n - 10);
+    for (std::size_t i = 0; i < 10; ++i) {
+        test::require(tail[i] == host_a[n - 10 + i] + host_b[n - 10 + i], "C tail readback");
+    }
+    test::require_throws<std::out_of_range>([&] { vk::readback<float>(stream, *c, 11, n - 10); },
+                                            "readback past the end");
+}
+
+// Every barrier direction, in one batch: X -copy-> Y -axpby-> Z -copy-> W -copy-> Y -axpby-> Z.
+void test_sync_directions(Device id) {
+    vk::Device& gpu = vk::device(id.index);
+    vk::Stream& stream = gpu.stream();
+    const std::uint32_t n = 4099;
+    const std::size_t bytes = n * sizeof(float);
+    const auto host_x = make_input(n, 51);
+    vk::DeviceBuffer x = vk::upload(gpu, host_x);
+    vk::DeviceBuffer y = vk::allocate(gpu, bytes), z = vk::allocate(gpu, bytes),
+                     w = vk::allocate(gpu, bytes), v = vk::allocate(gpu, bytes);
+    const auto before = stream.stats();
+
+    vk::record_copy(stream, *x, *y, bytes);           // Y = X
+    record_axpby(stream, *y, *y, *z, n, 1.0f, 1.0f);  // Z = 2X        transfer -> compute
+    vk::record_copy(stream, *z, *w, bytes);           // W = 2X        compute -> transfer
+    vk::record_copy(stream, *w, *y, bytes);           // Y = 2X        transfer -> transfer
+    record_axpby(stream, *y, *x, *z, n, 1.0f, 1.0f);  // Z = 3X        transfer -> compute
+    record_axpby(stream, *z, *x, *v, n, 1.0f, -1.0f); // V = 2X        compute -> compute
+    const vk::Completion done = vk::submit(stream);
+
+    const auto after = stream.stats();
+    test::require(after.transfers == before.transfers + 3, "three copies recorded");
+    test::require(after.transfer_to_compute >= before.transfer_to_compute + 2,
+                  "transfer -> compute barriers");
+    test::require(after.compute_to_transfer >= before.compute_to_transfer + 1,
+                  "compute -> transfer barrier");
+    test::require(after.transfer_to_transfer >= before.transfer_to_transfer + 1,
+                  "transfer -> transfer barrier");
+    test::require(after.compute_to_compute >= before.compute_to_compute + 1,
+                  "compute -> compute barrier");
+    test::require(after.submits == before.submits + 1, "the chain is one submit");
+    done.wait();
+
+    std::vector<float> two(n), three(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        two[i] = 2 * host_x[i];
+        three[i] = 3 * host_x[i];
+    }
+    require_equal(vk::readback<float>(stream, *w, n), two, "W = 2X");
+    require_equal(vk::readback<float>(stream, *y, n), two, "Y = 2X");
+    require_equal(vk::readback<float>(stream, *z, n), three, "Z = 3X");
+    require_equal(vk::readback<float>(stream, *v, n), two, "V = 2X");
+}
+
+// The host drops a buffer right after recording a kernel that reads it, and the pool hands the
+// same memory to a new buffer, which the host fills with other data before anything is submitted.
+// The kernel must still see the old contents.
+void test_lifetime(Device id) {
+    vk::Device& gpu = vk::device(id.index);
+    vk::Stream& stream = gpu.stream();
+    const std::uint32_t n = 1500000; // 6 MB: a pool bucket no other test uses
+    const auto host_x = make_input(n, 61);
+    vk::DeviceBuffer out = vk::allocate(gpu, n * sizeof(float));
+    VkBuffer old_handle = VK_NULL_HANDLE;
+    {
+        vk::DeviceBuffer tmp = vk::upload(gpu, host_x);
+        old_handle = tmp->handle();
+        record_axpby(stream, *tmp, *tmp, *out, n, 1.0f, 1.0f); // OUT = 2X, not yet submitted
+    } // tmp released here, while only recorded
+    vk::DeviceBuffer reused = vk::upload(gpu, std::vector<float>(n, -7.0f));
+    test::require(reused->handle() == old_handle, "the pool handed the memory out again");
+    vk::submit(stream).wait();
+
+    std::vector<float> want(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        want[i] = 2 * host_x[i];
+    }
+    require_equal(vk::readback<float>(stream, *out, n), want, "the kernel saw the old contents");
+    require_equal(vk::readback<float>(stream, *reused, n), std::vector<float>(n, -7.0f),
+                  "the new owner's data");
+}
+
 } // namespace
 
 int main() {
@@ -228,11 +377,20 @@ int main() {
             }
             std::cout << to_string(device) << ": "
                       << detail::Registry::instance().get(device).info(device.index).name
-                      << (vk::validation_enabled() ? " (validation on)" : "") << '\n';
+                      << (vk::sync_validation_enabled() ? " (validation + sync validation on)"
+                          : vk::validation_enabled()    ? " (validation on)"
+                                                        : "")
+                      << (vk::device(device.index).memory().device_memory_mapped()
+                              ? ", unified memory"
+                              : ", staging transfers")
+                      << '\n';
             test_transfers(device);
             test_matmul(device);
             test_configs(device);
             test_long_chain(device);
+            test_minimal_api(device);
+            test_sync_directions(device);
+            test_lifetime(device);
             ++tested;
         }
         if (tested == 0) {
