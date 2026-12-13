@@ -15,6 +15,7 @@ namespace {
 
 std::atomic<std::size_t> validation_error_count{0};
 std::atomic<bool> validation_on{false};
+bool sync_validation_on = false; // set while the instance is created, read after
 
 bool env_flag(const char* name) {
     const char* value = std::getenv(name);
@@ -27,12 +28,17 @@ bool has_extension(const std::vector<VkExtensionProperties>& list, const char* n
     });
 }
 
-std::vector<VkExtensionProperties> instance_extensions() {
+// The instance extensions of the implementation, or (layer != null) the ones a layer adds.
+std::vector<VkExtensionProperties> instance_extensions(const char* layer = nullptr) {
     std::uint32_t count = 0;
-    vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+    vkEnumerateInstanceExtensionProperties(layer, &count, nullptr);
     std::vector<VkExtensionProperties> list(count);
-    vkEnumerateInstanceExtensionProperties(nullptr, &count, list.data());
+    vkEnumerateInstanceExtensionProperties(layer, &count, list.data());
     return list;
+}
+
+bool layer_has_extension(const char* layer, const char* name) {
+    return has_extension(instance_extensions(layer), name);
 }
 
 std::vector<VkExtensionProperties> device_extensions(VkPhysicalDevice device) {
@@ -162,6 +168,8 @@ std::size_t validation_errors() { return validation_error_count.load(); }
 
 bool validation_enabled() { return validation_on.load(); }
 
+bool sync_validation_enabled() { return validation_on.load() && sync_validation_on; }
+
 Instance::Instance() {
     if (!load_vulkan()) {
         throw std::runtime_error("Vulkan: no loader found");
@@ -203,6 +211,21 @@ Instance::Instance() {
     info.ppEnabledExtensionNames = extensions.data();
     info.enabledLayerCount = static_cast<std::uint32_t>(layers.size());
     info.ppEnabledLayerNames = layers.data();
+    // With validation, also turn on synchronization validation: it reports missing or wrong
+    // barriers (read-after-write and write-after-read hazards between commands).
+    const VkValidationFeatureEnableEXT validation_features[] = {
+        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
+    auto features = make<VkValidationFeaturesEXT>(VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT);
+    features.enabledValidationFeatureCount = 1;
+    features.pEnabledValidationFeatures = validation_features;
+    if (validation && layer_has_extension("VK_LAYER_KHRONOS_validation",
+                                          VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+        extensions.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+        info.enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
+        info.ppEnabledExtensionNames = extensions.data(); // push_back may have moved the array
+        info.pNext = &features;
+        sync_validation_on = true;
+    }
     VkInstance instance = VK_NULL_HANDLE;
     VkResult result = vkCreateInstance(&info, nullptr, &instance);
     if (validation && result == VK_ERROR_LAYER_NOT_PRESENT) {
@@ -212,7 +235,12 @@ Instance::Instance() {
         std::fprintf(stderr, "mensurflow: the Vulkan validation layer did not load; running "
                              "without validation\n");
         validation = false;
-        extensions.pop_back();
+        extensions.pop_back(); // debug utils
+        if (sync_validation_on) {
+            extensions.pop_back(); // validation features
+            sync_validation_on = false;
+            info.pNext = nullptr;
+        }
         info.enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
         info.enabledLayerCount = 0;
         result = vkCreateInstance(&info, nullptr, &instance);
@@ -315,10 +343,24 @@ Device::Device(const Instance& instance, const Instance::PhysicalDevice& physica
 }
 
 Device::~Device() {
-    stream_.reset(); // waits for the GPU
-    if (device_.get() != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device_.get());
+    // Drain the GPU, then destroy. The stream is the only one that submits to the queue, and
+    // synchronize() waits on its timeline for the last batch it submitted: after it, nothing runs
+    // on the device. Only when that fails (a lost device) is the queue waited on directly.
+    // (vkDeviceWaitIdle or vkQueueWaitIdle here would be redundant, and on MoltenVK the validation
+    // layer's synchronization checks, layers 1.4.363, crash inside both.)
+    bool drained = false;
+    if (stream_) {
+        try {
+            stream_->synchronize(); // submits whatever is still only recorded, then waits
+            drained = true;
+        } catch (...) {
+        }
     }
+    if (!drained && queue_ != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        vkQueueWaitIdle(queue_);
+    }
+    stream_.reset();
     pipelines_.reset();
     memory_.reset(); // the GPU is idle, so every cached allocation is freed
 }

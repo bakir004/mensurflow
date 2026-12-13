@@ -41,6 +41,7 @@ namespace mensurflow::vk {
     X(vkDestroyDevice)                                                                             \
     X(vkGetDeviceQueue)                                                                            \
     X(vkDeviceWaitIdle)                                                                            \
+    X(vkQueueWaitIdle)                                                                             \
     X(vkCreateBuffer)                                                                              \
     X(vkDestroyBuffer)                                                                             \
     X(vkGetBufferMemoryRequirements)                                                               \

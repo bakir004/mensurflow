@@ -13,11 +13,27 @@
 // may be reused (memory.hpp) and when a batch's command buffer and descriptor pool may be recorded
 // again.
 //
-// Barriers. Each command waits for every earlier command to finish its memory writes (a global
-// memory barrier between compute and transfer stages). That is always correct and costs little
-// next to a dispatch; a finer version would track which buffers each command touches. The end of
-// each batch makes the GPU's writes visible to the host, so after waiting on the timeline the host
-// can read mapped memory directly.
+// Completion handles. flush() returns a Completion: the timeline value of what was submitted, with
+// ready() (never blocks) and wait() (blocks). The host keeps working after flush() and waits or
+// reads back only when it needs the result.
+//
+// Synchronization. The stream records two kinds of GPU work: compute (dispatches) and transfer
+// (buffer copies, fills, staging uploads and readbacks). Before each command it records a memory
+// barrier from the kind of the previous command to the kind of this one, with exactly those
+// pipeline stages and access types:
+//
+//     transfer -> compute    TRANSFER / TRANSFER_WRITE     ->  COMPUTE_SHADER / SHADER_READ|WRITE
+//     compute  -> compute    COMPUTE_SHADER / SHADER_WRITE ->  COMPUTE_SHADER / SHADER_READ|WRITE
+//     compute  -> transfer   COMPUTE_SHADER / SHADER_WRITE ->  TRANSFER / TRANSFER_READ|WRITE
+//     transfer -> transfer   TRANSFER / TRANSFER_WRITE     ->  TRANSFER / TRANSFER_READ|WRITE
+//
+// The previous command may sit in an earlier batch: a barrier covers everything submitted to the
+// queue before it. Every command thus waits for the writes of the one before it, which orders the
+// whole stream (it does not track which buffers each command touches, so independent dispatches
+// are serialized too). The end of each batch makes the GPU's writes visible to the host, so after
+// waiting on the timeline the host reads mapped memory directly. Host writes into mapped memory
+// first wait for the GPU work that uses the buffer, and vkQueueSubmit makes them visible to the
+// GPU work submitted after them.
 #pragma once
 
 #include "backends/backend.hpp"
@@ -37,6 +53,9 @@ class VulkanBuffer;
 // How a kernel uses one of its buffers. The stream records the buffer's use either way; the
 // access is kept for finer barriers later and for readable kernel code.
 enum class Access { Read, Write, ReadWrite };
+
+// The two kinds of GPU work the stream orders against each other (see the top of this file).
+enum class Work { None, Compute, Transfer };
 
 struct Binding {
     VulkanBuffer* buffer;
@@ -58,6 +77,30 @@ struct LaunchDesc {
     std::uint32_t push_bytes = 0;
     const std::uint32_t* specialization = nullptr;
     std::uint32_t specialization_count = 0;
+};
+
+class Stream;
+
+// Marks a point on a stream's timeline: done once the GPU has finished every command recorded on
+// the stream before it was made. Cheap to copy; must not outlive its stream. A default-constructed
+// Completion is always ready.
+class Completion {
+  public:
+    Completion() = default;
+
+    Completion(Stream& stream, std::uint64_t value) : stream_(&stream), value_(value) {}
+
+    // Whether the GPU has finished. Never blocks.
+    bool ready() const;
+
+    // Blocks until the GPU has finished (submitting the work first, if it is still only recorded).
+    void wait() const;
+
+    std::uint64_t value() const { return value_; }
+
+  private:
+    Stream* stream_ = nullptr;
+    std::uint64_t value_ = 0;
 };
 
 class Stream final : public detail::Stream {
@@ -86,14 +129,18 @@ class Stream final : public detail::Stream {
     // binding each buffer of the launch in order, pushes the constants, and dispatches the grid.
     void launch(const LaunchDesc& launch);
 
-    // Records dst[offset, offset + bytes) = 0. bytes and offset must be multiples of 4.
+    // Records dst[offset, offset + bytes) = 0. bytes and offset must be multiples of 4. Transfer.
     void fill_zero(VulkanBuffer& dst, std::size_t offset, std::size_t bytes);
+
+    // Records a GPU-side copy dst[dst_offset ..] = src[src_offset ..] of `bytes` bytes. Transfer.
+    void copy(const VulkanBuffer& src, std::size_t src_offset, VulkanBuffer& dst,
+              std::size_t dst_offset, std::size_t bytes);
 
     // ---- timeline -------------------------------------------------------------------------------
 
-    // Submits the open batch, if any. Returns the value the GPU signals when everything recorded
-    // so far has finished.
-    std::uint64_t flush();
+    // Submits the open batch, if any, and returns at once. The Completion is done when everything
+    // recorded so far has finished.
+    Completion flush();
 
     // Blocks until the timeline reaches `value`, submitting the open batch first if it is part of
     // what has to finish.
@@ -105,9 +152,15 @@ class Stream final : public detail::Stream {
     Device& device() const { return device_; }
 
     struct Stats {
-        std::uint64_t dispatches = 0;
-        std::uint64_t submits = 0;
-        std::uint64_t waits = 0;
+        std::uint64_t dispatches = 0; // compute commands recorded
+        std::uint64_t transfers = 0;  // transfer commands recorded (copies, fills, staging)
+        std::uint64_t submits = 0;    // vkQueueSubmit calls
+        std::uint64_t waits = 0;      // host waits that blocked on the GPU
+        // Barriers recorded, by the kind of work before and after them.
+        std::uint64_t transfer_to_compute = 0;
+        std::uint64_t compute_to_compute = 0;
+        std::uint64_t compute_to_transfer = 0;
+        std::uint64_t transfer_to_transfer = 0;
     };
 
     Stats stats() const;
@@ -125,7 +178,8 @@ class Stream final : public detail::Stream {
     Batch& open_batch();
     void submit_open();
     void wait_locked(std::uint64_t value);
-    void barrier(VkCommandBuffer commands);
+    // Orders the next command, of kind `next`, after the previous one (see the top of this file).
+    void barrier(VkCommandBuffer commands, Work next);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);
 
     Device& device_;
@@ -135,6 +189,7 @@ class Stream final : public detail::Stream {
     Batch* open_ = nullptr;
     std::uint64_t next_value_ = 1;
     std::uint64_t submitted_ = 0; // the value of the last submitted batch
+    Work last_work_ = Work::None; // the kind of the last recorded command, in any batch
     Stats stats_;
     mutable std::mutex mutex_;
 };

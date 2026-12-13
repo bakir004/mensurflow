@@ -88,9 +88,72 @@ batch (`vkQueueSubmit`, signal 7), waits for the timeline to reach 7 (`vkWaitSem
 copies the result out. The dashboard's *Call breakdown* shows exactly this: a ~1 µs `kernel` span,
 and the GPU time inside `Tensor::copy_to_host`.
 
-Correctness across commands comes from a barrier before every command: each one waits for every
-earlier write, including writes in earlier batches (submission order). A finer version would track
-which buffers each command reads and writes, and leave out barriers between independent dispatches.
+## Synchronization
+
+The stream records two kinds of GPU work: **compute** (dispatches) and **transfer** (buffer
+copies, fills, staging uploads and readbacks). Before each command it records a memory barrier from
+the kind of the previous command to the kind of this one. Each barrier names exactly those pipeline
+stages and access types:
+
+| Previous → next | Source stage / access | Destination stage / access | Example |
+|---|---|---|---|
+| transfer → compute | `TRANSFER` / `TRANSFER_WRITE` | `COMPUTE_SHADER` / `SHADER_READ \| WRITE` | an upload, then the kernel that reads it |
+| compute → compute | `COMPUTE_SHADER` / `SHADER_WRITE` | `COMPUTE_SHADER` / `SHADER_READ \| WRITE` | a kernel, then a kernel that reads its output |
+| compute → transfer | `COMPUTE_SHADER` / `SHADER_WRITE` | `TRANSFER` / `TRANSFER_READ \| WRITE` | a kernel, then the readback of its output |
+| transfer → transfer | `TRANSFER` / `TRANSFER_WRITE` | `TRANSFER` / `TRANSFER_READ \| WRITE` | two copies in a row |
+
+The previous command may be in an earlier batch, because a barrier covers everything submitted to
+the queue before it. The end of every batch adds a barrier to `HOST` / `HOST_READ`, so after a
+timeline wait the host can read mapped memory. Host writes into mapped memory first wait for the
+GPU work that uses the buffer. `vkQueueSubmit` makes them visible to later work.
+
+Every command waits for the writes of the one before it, so the stream runs in order. It does not
+track which buffers each command touches, so two independent dispatches are serialized as well. A
+finer version would leave those barriers out. `Stream::stats()` counts the barriers of each kind,
+along with dispatches, transfers, submits and host waits. The tests check those counters.
+
+## The minimal API: upload, record, submit, readback
+
+`backends/vulkan/api.hpp` drives the GPU on raw device buffers, without Tensors. It is meant for
+tests, demos and multi-kernel pipelines that want one explicit submit.
+
+```cpp
+#include "backends/vulkan/api.hpp"
+using namespace mensurflow;
+
+vk::Device& gpu = vk::device(0);
+vk::Stream& stream = gpu.stream();
+
+vk::DeviceBuffer a = vk::upload(gpu, host_a);      // 1. upload (allocate + host -> GPU)
+vk::DeviceBuffer b = vk::upload(gpu, host_b);
+vk::DeviceBuffer d = vk::allocate(gpu, n * sizeof(float));
+
+struct Axpby { std::uint32_t n, a_offset, b_offset, d_offset; float alpha, beta; };
+vk::record(stream, vk::shaders::axpby, vk::groups_1d(n, 256),   // 2. record: nothing runs yet
+           {vk::in(*a), vk::in(*b), vk::out(*d)}, Axpby{n, 0, 0, 0, 1.0f, 1.0f}, {256});
+
+vk::Completion done = vk::submit(stream);          // 3. submit: one vkQueueSubmit, no wait
+/* ... the CPU keeps working ... */
+done.wait();                                       //    explicit wait (done.ready() never blocks)
+std::vector<float> out = vk::readback<float>(stream, *d, n);   // 4. readback
+```
+
+| Step | Function | What happens |
+|---|---|---|
+| Upload | `vk::upload(device, vector)`, `vk::upload(stream, buffer, ptr, count)` | Unified memory: waits for GPU work on the buffer, then `memcpy`. Discrete GPU: `memcpy` into a staging buffer and record a copy (transfer). |
+| Record | `vk::record(...)` (a dispatch), `vk::record_copy(...)` (a GPU-side copy) | Recorded into the open batch, with the barrier from the table above. Nothing is submitted and the host never waits. |
+| Submit | `vk::submit(stream)` → `vk::Completion` | One `vkQueueSubmit` of the open batch. Returns at once. |
+| Wait | `Completion::wait()`, `Completion::ready()` | Blocks on the timeline semaphore, or polls it without blocking. |
+| Readback | `vk::readback<T>(stream, buffer, count, offset)` | Waits for everything recorded so far, then copies out (`memcpy`, or a recorded copy into a readback buffer). |
+
+**Lifetimes.** A `DeviceBuffer` is a `shared_ptr`. Dropping it while recorded work still uses it is
+safe: the memory goes back to the pool stamped with `last_use` (next section). Descriptor sets
+belong to their batch's descriptor pool. That pool is reset only when the batch is recorded again,
+which happens after the timeline has passed it. Pipelines are cached for the life of the device.
+
+`shaders/axpby.comp` (`d = alpha a + beta b`) is the example kernel. It is bounds-checked, so the
+partial last workgroup returns early, and each invocation works in local temporaries. Tensor ops do
+not use it, so it is not registered with the dispatcher.
 
 ## Memory: why `last_use` exists
 
@@ -196,11 +259,24 @@ Vectorised `vec4` loads and double-buffered shared memory are the other usual st
 - **Build.** CMake builds the backend when it finds `vulkan/vulkan.h` and `glslc`
   (`-DMENSURFLOW_VULKAN=AUTO|ON|OFF`). On macOS: `brew install vulkan-headers vulkan-loader
   molten-vk shaderc`. Elsewhere, install the Vulkan SDK.
-- **Test.** `ctest -R vulkan_test` runs transfers, matmul on many shapes and views, eight tile
-  shapes, a 600-dispatch chain (several batches, buffer reuse), and checks that the validation
-  layer saw no error. CTest sets `MENSURFLOW_VULKAN_VALIDATION=1`; install
-  `vulkan-validationlayers` to make that check real.
-- **Environment.** `MENSURFLOW_VULKAN_VALIDATION=1` turns on the validation layer.
+- **CPU-only builds.** Without the Vulkan headers or `glslc`, `AUTO` (the default) configures with
+  the backend disabled. No Vulkan file is compiled and nothing needs the SDK. `ON` stops with an
+  error that says what is missing.
+- **Test.** `ctest -R vulkan` runs `vulkan_test` twice. `vulkan_test` covers transfers, matmul on
+  many shapes and views, eight tile shapes, and a 600-dispatch chain (several batches, buffer
+  reuse). It also covers the minimal API with its stream counters, every barrier direction, and a
+  buffer dropped while recorded work still reads it. `vulkan_test_staging` runs the same tests with
+  `MENSURFLOW_VULKAN_STAGING=1`. CTest sets `MENSURFLOW_VULKAN_VALIDATION=1`, and both fail on any
+  validation error. Install `vulkan-validationlayers` to make that check real.
+- **Synchronization validation.** With validation on, the layer also runs its synchronization
+  checks, which report read-after-write and write-after-read hazards between commands. To confirm
+  they work, we disabled the barriers: the layer reported read-after-write hazards and the results
+  were wrong. With the barriers in place it reports nothing. On MoltenVK, layer 1.4.363 crashes
+  inside these checks in `vkDeviceWaitIdle` and `vkQueueWaitIdle`. Device teardown therefore waits
+  on the stream's timeline instead, which gives the same guarantee for its one queue.
+- **Environment.** `MENSURFLOW_VULKAN_VALIDATION=1` turns on the validation layer, including
+  synchronization validation. `MENSURFLOW_VULKAN_STAGING=1` keeps tensor memory unmapped even on
+  unified memory, so uploads and readbacks take the discrete-GPU path.
   `MENSURFLOW_VULKAN_VERBOSE=1` prints why Vulkan is unavailable. `MENSURFLOW_VULKAN_ALLOW_CPU=1`
   allows CPU implementations such as lavapipe. `MENSURFLOW_VULKAN_LOADER=<path>` picks the loader.
   `MENSURFLOW_DEVICE=vulkan:0` makes Vulkan the default device.

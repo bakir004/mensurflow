@@ -5,6 +5,7 @@
 #include "backends/vulkan/core/stream.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <new>
 
@@ -39,7 +40,12 @@ MemoryPool::MemoryPool(VkDevice device, const VkPhysicalDeviceMemoryProperties& 
                        bool unified)
     : device_(device), properties_(properties), unified_(unified) {
     // Whether tensor storage can be mapped: find the type it would use for any buffer.
-    if (unified_) {
+    // MENSURFLOW_VULKAN_STAGING=1 keeps it unmapped even on unified memory, so uploads and
+    // readbacks take the discrete-GPU path (staging buffers and transfer commands); the tests use
+    // it to run that path on any machine.
+    const char* staging = std::getenv("MENSURFLOW_VULKAN_STAGING");
+    const bool force_staging = staging != nullptr && staging[0] != '\0' && staging[0] != '0';
+    if (unified_ && !force_staging) {
         for (std::uint32_t i = 0; i < properties_.memoryTypeCount; ++i) {
             const auto flags = properties_.memoryTypes[i].propertyFlags;
             if ((flags & (device_local | host_visible)) == (device_local | host_visible)) {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace mensurflow::vk {
@@ -23,8 +24,22 @@ constexpr std::size_t max_batches = 8;
 constexpr VkPipelineStageFlags gpu_stages =
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
 constexpr VkAccessFlags gpu_writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-constexpr VkAccessFlags gpu_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+
+// The pipeline stage of a kind of work, what it writes, and everything it may access.
+struct Scope {
+    VkPipelineStageFlags stage;
+    VkAccessFlags writes;
+    VkAccessFlags access;
+};
+
+Scope scope(Work work) {
+    if (work == Work::Compute) {
+        return {VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    }
+    return {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+}
 
 VulkanBuffer& vulkan(detail::Buffer& buffer) { return static_cast<VulkanBuffer&>(buffer); }
 
@@ -69,6 +84,14 @@ std::uint64_t Stream::completed() const {
     check(vkGetSemaphoreCounterValue(device_.handle(), timeline_.get(), &value),
           "vkGetSemaphoreCounterValue");
     return value;
+}
+
+bool Completion::ready() const { return stream_ == nullptr || stream_->completed() >= value_; }
+
+void Completion::wait() const {
+    if (stream_ != nullptr) {
+        stream_->wait(value_);
+    }
 }
 
 Stream::Stats Stream::stats() const {
@@ -131,13 +154,24 @@ Stream::Batch& Stream::open_batch() {
     return *batch;
 }
 
-void Stream::barrier(VkCommandBuffer commands) {
-    // Earlier commands (in this batch and, by submission order, in earlier batches) finish their
+void Stream::barrier(VkCommandBuffer commands, Work next) {
+    // The previous command (in this batch or, by submission order, in an earlier one) finishes its
     // writes before the next command reads or writes anything.
+    const Work previous = last_work_;
+    last_work_ = next;
+    if (previous == Work::None) {
+        return; // the first GPU command of the stream: nothing to wait for
+    }
+    const Scope src = scope(previous), dst = scope(next);
     auto memory = make<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-    memory.srcAccessMask = gpu_writes;
-    memory.dstAccessMask = gpu_access;
-    vkCmdPipelineBarrier(commands, gpu_stages, gpu_stages, 0, 1, &memory, 0, nullptr, 0, nullptr);
+    memory.srcAccessMask = src.writes;
+    memory.dstAccessMask = dst.access;
+    vkCmdPipelineBarrier(commands, src.stage, dst.stage, 0, 1, &memory, 0, nullptr, 0, nullptr);
+    if (previous == Work::Transfer) {
+        ++(next == Work::Compute ? stats_.transfer_to_compute : stats_.transfer_to_transfer);
+    } else {
+        ++(next == Work::Compute ? stats_.compute_to_compute : stats_.compute_to_transfer);
+    }
 }
 
 void Stream::submit_open() {
@@ -180,10 +214,10 @@ void Stream::submit_open() {
     ++stats_.submits;
 }
 
-std::uint64_t Stream::flush() {
+Completion Stream::flush() {
     std::lock_guard<std::mutex> lock(mutex_);
     submit_open();
-    return submitted_;
+    return Completion(*this, submitted_);
 }
 
 void Stream::wait_locked(std::uint64_t value) {
@@ -292,7 +326,7 @@ void Stream::launch(const LaunchDesc& launch) {
     }
     vkUpdateDescriptorSets(device_.handle(), launch.binding_count, writes.data(), 0, nullptr);
 
-    barrier(batch.commands);
+    barrier(batch.commands, Work::Compute);
     vkCmdBindPipeline(batch.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline.get());
     vkCmdBindDescriptorSets(batch.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout.get(),
                             0, 1, &set, 0, nullptr);
@@ -310,9 +344,29 @@ void Stream::fill_zero(VulkanBuffer& dst, std::size_t offset, std::size_t bytes)
     }
     std::lock_guard<std::mutex> lock(mutex_);
     Batch& batch = open_batch();
-    barrier(batch.commands);
+    barrier(batch.commands, Work::Transfer);
     vkCmdFillBuffer(batch.commands, dst.handle(), offset, bytes, 0);
     dst.mark_used(batch.value);
+    ++stats_.transfers;
+}
+
+void Stream::copy(const VulkanBuffer& src, std::size_t src_offset, VulkanBuffer& dst,
+                  std::size_t dst_offset, std::size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    device_.check_not_lost();
+    if (src_offset + bytes > src.size() || dst_offset + bytes > dst.size()) {
+        throw std::out_of_range("Vulkan: a buffer copy reaches past the end of a buffer");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    Batch& batch = open_batch();
+    barrier(batch.commands, Work::Transfer);
+    VkBufferCopy region{src_offset, dst_offset, bytes};
+    vkCmdCopyBuffer(batch.commands, src.handle(), dst.handle(), 1, &region);
+    src.mark_used(batch.value);
+    dst.mark_used(batch.value);
+    ++stats_.transfers;
 }
 
 void Stream::copy_h2d(detail::Buffer& base, std::size_t offset, const void* src,
@@ -335,10 +389,11 @@ void Stream::copy_h2d(detail::Buffer& base, std::size_t offset, const void* src,
     auto staging = device_.memory().acquire(MemoryKind::Upload, bytes, completed());
     std::memcpy(staging->mapped, src, bytes);
     Batch& batch = open_batch();
-    barrier(batch.commands);
+    barrier(batch.commands, Work::Transfer);
     VkBufferCopy region{0, offset, bytes};
     vkCmdCopyBuffer(batch.commands, staging->buffer.get(), dst.handle(), 1, &region);
     dst.mark_used(batch.value);
+    ++stats_.transfers;
     device_.memory().release(std::move(staging), batch.value, completed());
 }
 
@@ -359,9 +414,10 @@ void Stream::copy_d2h(void* dst, const detail::Buffer& base, std::size_t offset,
     }
     auto staging = device_.memory().acquire(MemoryKind::Readback, bytes, completed());
     Batch& batch = open_batch();
-    barrier(batch.commands);
+    barrier(batch.commands, Work::Transfer);
     VkBufferCopy region{offset, 0, bytes};
     vkCmdCopyBuffer(batch.commands, src.handle(), staging->buffer.get(), 1, &region);
+    ++stats_.transfers;
     const std::uint64_t value = batch.value;
     submit_open();
     wait_locked(value);
