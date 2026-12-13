@@ -254,6 +254,21 @@ The Metal kernel uses simdgroup matrix instructions. The Vulkan equivalent is
 `VK_KHR_cooperative_matrix`, which is the natural next variant on NVIDIA, AMD and Intel.
 Vectorised `vec4` loads and double-buffered shared memory are the other usual steps.
 
+## Asja's integrated A/B-to-matmul and independent-D demo
+
+`vulkan_test --fork-join-demo --require-validation` runs the December 15 plan's
+GPU-resident workflow on two rectangular cases crossing 64x64x16 tile boundaries.
+The existing axpby shader produces separate A and B buffers consumed directly by
+the existing tiled matmul C; D uses separate buffers. Four dispatches are recorded
+without a host wait or intermediate readback, then one explicit flush submits the
+compute batch. CPU reference preparation follows submission; final C and D are
+checked against CPU references. Upload/readback transfer submissions are reported
+separately. The strict option requires a device and synchronization validation.
+
+The default Vulkan test suite also exercises these cases. See the
+[validated RTX 3060 run and reproduction command](benchmarks/asja-rtx3060-vulkan-2026-12-13.md)
+for bindings, shapes, counters, validation output and Vedad's handoff.
+
 ## Building, testing, debugging
 
 - **Build.** CMake builds the backend when it finds `vulkan/vulkan.h` and `glslc`

@@ -1,0 +1,7 @@
+vulkan:0: NVIDIA GeForce RTX 3060, staging transfers
+vulkan_test.exe : vulkan_test FAILED: synchronization validation is required for this run
+At line:4 char:1
++ & build-vulkan-asja/Release/vulkan_test.exe --fork-join-demo --requir ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (vulkan_test FAI...ed for this run:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError

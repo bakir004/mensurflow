@@ -16,6 +16,9 @@
 //     synchronization validation, reports no error
 //   - CTest runs everything twice: as is, and with MENSURFLOW_VULKAN_STAGING=1, which forces the
 //     discrete-GPU path (staging buffers and transfer commands) on unified-memory machines
+//   - A and B produced on the GPU feed tiled matmul C; an independent D branch, two
+//     rectangular cases, one explicit compute flush, no intermediate host waits/readbacks.
+//     --fork-join-demo isolates that handoff; --require-validation makes missing validation fail.
 #include "backends/vulkan/api.hpp"
 #include "backends/vulkan/core/device.hpp"
 #include "core/dispatcher.hpp"
@@ -338,6 +341,99 @@ void test_sync_directions(Device id) {
     require_equal(vk::readback<float>(stream, *v, n), two, "V = 2X");
 }
 
+// December 15 plan: A and B are produced on the GPU and consumed directly by tiled
+// matmul C. D has disjoint inputs/output. One flush submits the entire compute batch;
+// upload/readback transfers are counted separately. No physical overlap is assumed.
+void test_fork_join_demo(Device id) {
+    auto& gpu = vk::device(id.index);
+    auto& stream = gpu.stream();
+    struct MatmulParams {
+        std::uint32_t m, n, k, a_offset, b_offset, c_offset;
+    };
+    for (const auto& shape : {Shape3{65, 130, 17}, Shape3{129, 67, 33}}) {
+        stream.synchronize(); // isolate this case from earlier tests
+        const auto errors_before = vk::validation_errors();
+        const auto start = stream.stats();
+        const auto x = make_input(shape.m * shape.k, 71);
+        const auto y = make_input(shape.m * shape.k, 72);
+        const auto u = make_input(shape.k * shape.n, 73);
+        const auto v = make_input(shape.k * shape.n, 74);
+        constexpr std::uint32_t d_size = 1003; // bounds-check the partial workgroup
+        const auto dx = make_input(d_size, 75), dy = make_input(d_size, 76);
+        auto gx = vk::upload(gpu, x), gy = vk::upload(gpu, y);
+        auto gu = vk::upload(gpu, u), gv = vk::upload(gpu, v);
+        auto gdx = vk::upload(gpu, dx), gdy = vk::upload(gpu, dy);
+        auto a = vk::allocate(gpu, x.size() * sizeof(float));
+        auto b = vk::allocate(gpu, u.size() * sizeof(float));
+        auto c = vk::allocate(gpu, shape.m * shape.n * sizeof(float));
+        auto d = vk::allocate(gpu, d_size * sizeof(float));
+        test::require(d->handle() != a->handle() && d->handle() != b->handle() &&
+                          d->handle() != c->handle(),
+                      "D uses a separate output allocation");
+        const auto uploaded = stream.stats();
+
+        record_axpby(stream, *gx, *gy, *a, vk::u32(x.size()), 1.0f, 1.0f);
+        record_axpby(stream, *gu, *gv, *b, vk::u32(u.size()), 1.0f, -0.5f);
+        vk::record(stream, vk::shaders::matmul, vk::groups_2d(shape.m, shape.n, 64, 64),
+                   {vk::in(*a), vk::in(*b), vk::out(*c)},
+                   MatmulParams{vk::u32(shape.m), vk::u32(shape.n), vk::u32(shape.k), 0, 0, 0},
+                   {256, 64, 64, 16, 4, 4});
+        record_axpby(stream, *gdx, *gdy, *d, d_size, 2.0f, 1.0f);
+        const auto recorded = stream.stats();
+        test::require(recorded.dispatches - uploaded.dispatches == 4,
+                      "fork/join records A, B, C and D");
+        test::require(recorded.submits == uploaded.submits && recorded.waits == uploaded.waits,
+                      "no submission or host wait between compute dispatches");
+        test::require(recorded.transfers == uploaded.transfers,
+                      "no intermediate transfers/readbacks between compute dispatches");
+        test::require(recorded.compute_to_compute - uploaded.compute_to_compute >= 3,
+                      "compute dependencies are ordered");
+
+        const auto done = stream.flush(); // the only explicit compute submission
+        const auto submitted = stream.stats();
+        test::require(submitted.submits == recorded.submits + 1,
+                      "one flush submits the compute batch");
+        test::require(submitted.waits == recorded.waits, "flush does not block the CPU");
+
+        // Useful CPU work after submission, before either result is needed. These are
+        // independent references, not GPU intermediates copied back to the host.
+        std::vector<float> host_a(x.size()), host_b(u.size()), host_d(d_size);
+        for (std::size_t i = 0; i < x.size(); ++i)
+            host_a[i] = x[i] + y[i];
+        for (std::size_t i = 0; i < u.size(); ++i)
+            host_b[i] = u[i] - 0.5f * v[i];
+        for (std::size_t i = 0; i < d_size; ++i)
+            host_d[i] = 2.0f * dx[i] + dy[i];
+        test::require(stream.stats().waits == submitted.waits,
+                      "CPU reference preparation does not wait on the GPU");
+
+        done.wait(); // first explicit host wait, when results are needed
+        test::require(done.ready(), "fork/join completion is ready after wait");
+        check(vk::readback<float>(stream, *c, shape.m * shape.n), host_a, host_b, shape,
+              "fork/join C " + name(shape));
+        require_equal(vk::readback<float>(stream, *d, d_size), host_d, "independent D");
+        const auto read = stream.stats();
+        test::require(vk::validation_errors() == errors_before,
+                      "fork/join has no validation errors");
+        std::cout << "fork_join shape=" << name(shape) << " tile=64x64x16 D=" << d_size
+                  << " C=PASS D=PASS\n"
+                  << "  uploads: transfers=" << uploaded.transfers - start.transfers
+                  << " submits=" << uploaded.submits - start.submits
+                  << " waits=" << uploaded.waits - start.waits << '\n'
+                  << "  recording: dispatches=" << recorded.dispatches - uploaded.dispatches
+                  << " submits=" << recorded.submits - uploaded.submits
+                  << " waits=" << recorded.waits - uploaded.waits
+                  << " transfers=" << recorded.transfers - uploaded.transfers << '\n'
+                  << "  flush: submits=" << submitted.submits - recorded.submits
+                  << " waits=" << submitted.waits - recorded.waits << " completion=" << done.value()
+                  << " cpu_reference_after_flush=PASS\n"
+                  << "  result phase: transfers=" << read.transfers - submitted.transfers
+                  << " submits=" << read.submits - submitted.submits
+                  << " waits=" << read.waits - submitted.waits
+                  << " validation_errors=" << vk::validation_errors() - errors_before << '\n';
+    }
+}
+
 // The host drops a buffer right after recording a kernel that reads it, and the pool hands the
 // same memory to a new buffer, which the host fills with other data before anything is submitted.
 // The kernel must still see the old contents.
@@ -368,8 +464,20 @@ void test_lifetime(Device id) {
 
 } // namespace
 
-int main() {
-    return test::run("vulkan_test", [] {
+int main(int argc, char** argv) {
+    bool demo_only = false, require_validation = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string option = argv[i];
+        if (option == "--fork-join-demo")
+            demo_only = true;
+        else if (option == "--require-validation")
+            require_validation = true;
+        else {
+            std::cerr << "unknown Vulkan test option: " << option << '\n';
+            return 2;
+        }
+    }
+    return test::run("vulkan_test", [=] {
         int tested = 0;
         for (Device device : list_devices()) {
             if (device.type != DeviceType::Vulkan) {
@@ -384,16 +492,28 @@ int main() {
                               ? ", unified memory"
                               : ", staging transfers")
                       << '\n';
+            if (require_validation) {
+                test::require(vk::sync_validation_enabled(),
+                              "synchronization validation is required for this run");
+            }
+            if (demo_only) {
+                test_fork_join_demo(device);
+                ++tested;
+                continue;
+            }
             test_transfers(device);
             test_matmul(device);
             test_configs(device);
             test_long_chain(device);
             test_minimal_api(device);
             test_sync_directions(device);
+            test_fork_join_demo(device);
             test_lifetime(device);
             ++tested;
         }
         if (tested == 0) {
+            test::require(!demo_only && !require_validation,
+                          "a real Vulkan device is required for the demo/validated run");
             std::cout << "no Vulkan device: skipped\n";
         }
         test::require(vk::validation_errors() == 0,
