@@ -20,6 +20,7 @@
 //     cases (two rectangular, one single-row with a deep K), one explicit compute flush,
 //     no intermediate host waits/readbacks.
 //     --fork-join-demo isolates that handoff; --require-validation makes missing validation fail.
+//   - shared-memory partial sums for full and partial workgroups (--workgroup-sum).
 #include "backends/vulkan/api.hpp"
 #include "backends/vulkan/core/device.hpp"
 #include "core/dispatcher.hpp"
@@ -28,9 +29,11 @@
 #include "reference/blas.hpp"
 #include "test_util.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -437,6 +440,45 @@ void test_fork_join_demo(Device id) {
     }
 }
 
+void test_workgroup_sum(Device id) {
+    auto& gpu = vk::device(id.index);
+    auto& stream = gpu.stream();
+    constexpr std::uint32_t workgroup_size = 64; // workgroup_sum.comp
+    struct WorkgroupSumParams {
+        std::uint32_t n;
+    };
+
+    for (const std::uint32_t n : {128u, 129u, 141u}) {
+        const auto grid = vk::groups_1d(n, workgroup_size);
+        // Nonzero padding makes an accidental read past logical n affect the last sum.
+        std::vector<float> input(grid.x * workgroup_size, -500.0f);
+        std::iota(input.begin(), input.begin() + n, -63.0f);
+
+        // Sum each contiguous chunk on the CPU. These small integers sum exactly in float32.
+        std::vector<float> expected;
+        for (std::uint32_t begin = 0; begin < n; begin += workgroup_size) {
+            const auto count = std::min(workgroup_size, n - begin);
+            expected.push_back(
+                std::accumulate(input.begin() + begin, input.begin() + begin + count, 0.0f));
+        }
+
+        const auto x = vk::upload(gpu, input);
+        const auto partials = vk::upload(gpu, std::vector<float>(expected.size(), 0.0f));
+        vk::record(stream, vk::shaders::workgroup_sum, grid, {vk::in(*x), vk::out(*partials)},
+                   WorkgroupSumParams{n});
+        vk::submit(stream);
+        const auto actual = vk::readback<float>(stream, *partials, expected.size());
+        const std::string label = "workgroup_sum n=" + std::to_string(n);
+        require_equal(actual, expected, label);
+
+        std::cout << label << " groups=" << actual.size() << " partials=[";
+        for (std::size_t group = 0; group < actual.size(); ++group) {
+            std::cout << (group == 0 ? "" : ", ") << actual[group];
+        }
+        std::cout << "] PASS\n";
+    }
+}
+
 // The host drops a buffer right after recording a kernel that reads it, and the pool hands the
 // same memory to a new buffer, which the host fills with other data before anything is submitted.
 // The kernel must still see the old contents.
@@ -468,15 +510,19 @@ void test_lifetime(Device id) {
 } // namespace
 
 int main(int argc, char** argv) {
-    bool demo_only = false, require_validation = false;
+    enum class Mode { All, ForkJoin, WorkgroupSum };
+    Mode mode = Mode::All;
+    bool require_validation = false;
     for (int i = 1; i < argc; ++i) {
         const std::string option = argv[i];
-        if (option == "--fork-join-demo")
-            demo_only = true;
+        if (option == "--fork-join-demo" && mode != Mode::WorkgroupSum)
+            mode = Mode::ForkJoin;
+        else if (option == "--workgroup-sum" && mode != Mode::ForkJoin)
+            mode = Mode::WorkgroupSum;
         else if (option == "--require-validation")
             require_validation = true;
         else {
-            std::cerr << "unknown Vulkan test option: " << option << '\n';
+            std::cerr << "unknown or conflicting Vulkan test option: " << option << '\n';
             return 2;
         }
     }
@@ -499,9 +545,13 @@ int main(int argc, char** argv) {
                 test::require(vk::sync_validation_enabled(),
                               "synchronization validation is required for this run");
             }
-            if (demo_only) {
+            ++tested;
+            if (mode == Mode::ForkJoin) {
                 test_fork_join_demo(device);
-                ++tested;
+                continue;
+            }
+            if (mode == Mode::WorkgroupSum) {
+                test_workgroup_sum(device);
                 continue;
             }
             test_transfers(device);
@@ -511,12 +561,12 @@ int main(int argc, char** argv) {
             test_minimal_api(device);
             test_sync_directions(device);
             test_fork_join_demo(device);
+            test_workgroup_sum(device);
             test_lifetime(device);
-            ++tested;
         }
         if (tested == 0) {
-            test::require(!demo_only && !require_validation,
-                          "a real Vulkan device is required for the demo/validated run");
+            test::require(mode == Mode::All && !require_validation,
+                          "a Vulkan device is required for a focused or validated run");
             std::cout << "no Vulkan device: skipped\n";
         }
         test::require(vk::validation_errors() == 0,

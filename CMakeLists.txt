@@ -157,7 +157,7 @@ endif()
 # libvulkan), so a machine without a Vulkan driver still runs the library, without the backend.
 # Shaders in src/backends/vulkan/shaders are compiled to SPIR-V by glslc at build time and embedded
 # into the library (cmake/embed_spirv.cmake). docs/VULKAN.md explains the design.
-set(MENSURFLOW_VULKAN_SHADERS matmul axpby)
+set(MENSURFLOW_VULKAN_SHADERS matmul axpby workgroup_sum)
 if(NOT MENSURFLOW_VULKAN STREQUAL "OFF")
     find_path(MENSURFLOW_VULKAN_INCLUDE vulkan/vulkan.h
               HINTS ENV VULKAN_SDK /opt/homebrew /usr/local PATH_SUFFIXES include)

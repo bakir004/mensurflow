@@ -272,6 +272,34 @@ for bindings, shapes, counters, validation output and Vedad's handoff. Vedad's
 exactly and added a third case, `1x65x257` (one live row of the 64-row tile, 16 full K slices plus
 one).
 
+## Standalone workgroup reduction
+
+`vulkan_test --workgroup-sum --require-validation` isolates the shared-memory reduction.
+It also runs as part of both Vulkan CTest entries. Enable validation with
+`MENSURFLOW_VULKAN_VALIDATION=1` and use `MENSURFLOW_VULKAN_STAGING=1` to exercise
+staging transfers on unified-memory devices.
+
+`shaders/workgroup_sum.comp` reads F32 values from binding 0 and writes one F32
+partial sum per workgroup to binding 1. The push constant `n` is the logical
+input length. Dispatch `ceil(n / 64)` groups along X and allocate that many
+output elements. Each 64-invocation workgroup reduces its contiguous chunk in
+`shared` memory. Invocations beyond `n` contribute zero and reach every barrier.
+
+The test sums the same chunks on the CPU with input starting at `-63` and
+increasing by one. It compares every output exactly. The physical input buffer
+contains nonzero padding beyond the logical end to catch accidental reads.
+
+| Input length | Active invocations in the final group | Expected partial sums |
+|---:|---:|---|
+| 128 | 64 | -2016, 2080 |
+| 129 | 1 | -2016, 2080, 65 |
+| 141 | 13 | -2016, 2080, 923 |
+
+All three cases matched on Intel HD Graphics 520 on Windows with Khronos
+validation layer 1.4.363 and synchronization validation enabled. The standalone
+test passed with unified memory and forced staging. Both Vulkan CTest entries
+passed on the same setup.
+
 ## Building, testing, debugging
 
 - **Build.** CMake builds the backend when it finds `vulkan/vulkan.h` and `glslc`
