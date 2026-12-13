@@ -267,7 +267,10 @@ separately. The strict option requires a device and synchronization validation.
 
 The default Vulkan test suite also exercises these cases. See the
 [validated RTX 3060 run and reproduction command](benchmarks/asja-rtx3060-vulkan-2026-12-13.md)
-for bindings, shapes, counters, validation output and Vedad's handoff.
+for bindings, shapes, counters, validation output and Vedad's handoff. Vedad's
+[independent RX 5700 rerun](benchmarks/vgastan-rx5700-2026-12-13-vulkan-rerun.md) reproduced it
+exactly and added a third case, `1x65x257` (one live row of the 64-row tile, 16 full K slices plus
+one).
 
 ## Building, testing, debugging
 
@@ -286,7 +289,13 @@ for bindings, shapes, counters, validation output and Vedad's handoff.
 - **Synchronization validation.** With validation on, the layer also runs its synchronization
   checks, which report read-after-write and write-after-read hazards between commands. To confirm
   they work, we disabled the barriers: the layer reported read-after-write hazards and the results
-  were wrong. With the barriers in place it reports nothing. On MoltenVK, layer 1.4.363 crashes
+  were wrong. With the barriers in place it reports nothing. On Windows (RX 5700, layer 1.4.363),
+  removing only the compute -> compute barrier made the fork/join demo's C wrong while the layer
+  reported **nothing** with its default settings. With
+  `VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true` (SPIR-V analysis of shader
+  accesses) it reported the two read-after-write hazards, on the matmul's bindings 0 and 1. CTest
+  therefore sets that variable next to `MENSURFLOW_VULKAN_VALIDATION=1`
+  ([details](benchmarks/vgastan-rx5700-2026-12-13-vulkan-rerun.md)). On MoltenVK, layer 1.4.363 crashes
   inside these checks in `vkDeviceWaitIdle` and `vkQueueWaitIdle`. Device teardown therefore waits
   on the stream's timeline instead, which gives the same guarantee for its one queue.
 - **Environment.** `MENSURFLOW_VULKAN_VALIDATION=1` turns on the validation layer, including
@@ -294,6 +303,10 @@ for bindings, shapes, counters, validation output and Vedad's handoff.
   unified memory, so uploads and readbacks take the discrete-GPU path.
   `MENSURFLOW_VULKAN_VERBOSE=1` prints why Vulkan is unavailable. `MENSURFLOW_VULKAN_ALLOW_CPU=1`
   allows CPU implementations such as lavapipe. `MENSURFLOW_VULKAN_LOADER=<path>` picks the loader.
+  On Windows the build no longer compiles in the path CMake found: that is the SDK's import library
+  `vulkan-1.lib`, and loading it raised a modal "Bad Image" (0xc000012f) popup in every Vulkan test.
+  The loader is `vulkan-1.dll` by name. `-DMENSURFLOW_VULKAN_LOADER=...vulkan-1.dll` is no longer
+  needed.
   `MENSURFLOW_DEVICE=vulkan:0` makes Vulkan the default device.
 - **Dashboard.** `vulkan:0` shows up as a column of the Kernels table, a row on each op page, a
   sweep device and an autotune target. Nothing in `observability/` names the backend except its

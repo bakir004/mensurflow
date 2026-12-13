@@ -1,0 +1,14 @@
+﻿# 2026-12-13T18:26:26.8143608+01:00  commit 173ef31
+vulkan:0: AMD Radeon RX 5700 (validation + sync validation on), staging transfers
+fork_join shape=65x130x17 tile=64x64x16 D=1003 C=PASS D=PASS
+  uploads: transfers=6 submits=0 waits=0
+  recording: dispatches=4 submits=0 waits=0 transfers=0
+  flush: submits=1 waits=0 completion=1 cpu_reference_after_flush=PASS
+  result phase: transfers=2 submits=2 waits=3 validation_errors=0
+fork_join shape=129x67x33 tile=64x64x16 D=1003 C=PASS D=PASS
+  uploads: transfers=6 submits=0 waits=0
+  recording: dispatches=4 submits=0 waits=0 transfers=0
+  flush: submits=1 waits=0 completion=4 cpu_reference_after_flush=PASS
+  result phase: transfers=2 submits=2 waits=3 validation_errors=0
+vulkan_test passed
+# exit 0

@@ -16,8 +16,9 @@
 //     synchronization validation, reports no error
 //   - CTest runs everything twice: as is, and with MENSURFLOW_VULKAN_STAGING=1, which forces the
 //     discrete-GPU path (staging buffers and transfer commands) on unified-memory machines
-//   - A and B produced on the GPU feed tiled matmul C; an independent D branch, two
-//     rectangular cases, one explicit compute flush, no intermediate host waits/readbacks.
+//   - A and B produced on the GPU feed tiled matmul C; an independent D branch, three
+//     cases (two rectangular, one single-row with a deep K), one explicit compute flush,
+//     no intermediate host waits/readbacks.
 //     --fork-join-demo isolates that handoff; --require-validation makes missing validation fail.
 #include "backends/vulkan/api.hpp"
 #include "backends/vulkan/core/device.hpp"
@@ -350,7 +351,9 @@ void test_fork_join_demo(Device id) {
     struct MatmulParams {
         std::uint32_t m, n, k, a_offset, b_offset, c_offset;
     };
-    for (const auto& shape : {Shape3{65, 130, 17}, Shape3{129, 67, 33}}) {
+    // Shape3 is {m, n, k}. Asja's two rectangular cases, then Vedad's: a single-row A (batch-1
+    // inference; 63 of the 64 tile rows are empty) with a deep K, 16 full slices plus 1.
+    for (const auto& shape : {Shape3{65, 130, 17}, Shape3{129, 67, 33}, Shape3{1, 65, 257}}) {
         stream.synchronize(); // isolate this case from earlier tests
         const auto errors_before = vk::validation_errors();
         const auto start = stream.stats();

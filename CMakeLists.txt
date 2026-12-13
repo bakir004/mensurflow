@@ -198,7 +198,10 @@ if(NOT MENSURFLOW_VULKAN STREQUAL "OFF")
             ${generated_dir}/vulkan_shaders.cpp)
         target_include_directories(mensurflow PRIVATE ${MENSURFLOW_VULKAN_INCLUDE} ${generated_dir})
         target_compile_definitions(mensurflow PRIVATE MENSURFLOW_HAS_VULKAN=1)
-        if(MENSURFLOW_VULKAN_LOADER)
+        # On Windows find_library returns the SDK's import library (Lib/vulkan-1.lib), which is not
+        # loadable: LoadLibrary on it raises a modal "Bad Image" (0xc000012f) popup. The loader
+        # DLL is vulkan-1.dll in System32, found by name, so no path is baked in there.
+        if(MENSURFLOW_VULKAN_LOADER AND NOT WIN32)
             # Tried first at run time (dlopen does not search Homebrew's prefix on its own).
             get_filename_component(loader_path "${MENSURFLOW_VULKAN_LOADER}" REALPATH)
             set_source_files_properties(src/backends/vulkan/core/loader.cpp PROPERTIES
@@ -294,7 +297,12 @@ if(MENSURFLOW_HAS_VULKAN)
     # Any misuse of the API the validation layer sees fails the test (when the layer is installed).
     # On macOS the layer's manifest names its dylib without a path, so let dyld look next to the
     # loader CMake found (Homebrew's lib/).
-    set(vulkan_test_env "MENSURFLOW_VULKAN_VALIDATION=1")
+    # Synchronization validation of layer 1.4.363 reports a dispatch reading another dispatch's
+    # output without a barrier only with its SPIR-V shader-access analysis on (checked on an RX 5700
+    # by removing the compute -> compute barrier: off, no report; on, the two read-after-write hazards
+    # of the 2026-12-15 demo). Unknown to older layers, which ignore it.
+    set(vulkan_test_env "MENSURFLOW_VULKAN_VALIDATION=1"
+                        "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true")
     if(APPLE AND MENSURFLOW_VULKAN_LOADER)
         get_filename_component(loader_dir "${MENSURFLOW_VULKAN_LOADER}" DIRECTORY)
         list(APPEND vulkan_test_env "DYLD_FALLBACK_LIBRARY_PATH=${loader_dir}")

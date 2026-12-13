@@ -19,7 +19,13 @@ namespace {
 
 void* open_library(const std::string& path) {
 #ifdef _WIN32
-    return reinterpret_cast<void*>(LoadLibraryA(path.c_str()));
+    // A candidate that is not a loadable DLL (a wrong MENSURFLOW_VULKAN_LOADER) must fail quietly
+    // and let the next one be tried, not stop the process on a modal "Bad Image" popup.
+    DWORD previous_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &previous_mode);
+    void* library = reinterpret_cast<void*>(LoadLibraryA(path.c_str()));
+    SetThreadErrorMode(previous_mode, nullptr);
+    return library;
 #else
     return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
