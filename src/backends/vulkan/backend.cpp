@@ -38,7 +38,8 @@ class VulkanBackend final : public Backend {
         }
         for (const auto& physical : instance_->devices()) {
             try {
-                devices_.push_back(std::make_unique<vk::Device>(*instance_, physical));
+                devices_.push_back(std::make_unique<vk::Device>(*instance_, physical,
+                                                                static_cast<int>(devices_.size())));
             } catch (const std::exception& e) {
                 if (verbose) {
                     std::fprintf(stderr, "mensurflow: skipping a Vulkan device: %s\n", e.what());

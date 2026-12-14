@@ -16,6 +16,7 @@
 #pragma once
 
 #include "backends/vulkan/core/handle.hpp"
+#include "mensurflow/device.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -56,7 +57,8 @@ struct ComputePipeline {
 
 class PipelineRegistry {
   public:
-    explicit PipelineRegistry(VkDevice device);
+    // id: the device as mensurflow names it, for the trace span of a compile.
+    PipelineRegistry(VkDevice device, mensurflow::Device id);
     PipelineRegistry(const PipelineRegistry&) = delete;
     PipelineRegistry& operator=(const PipelineRegistry&) = delete;
 
@@ -70,6 +72,7 @@ class PipelineRegistry {
     VkShaderModule module(const ShaderCode& shader);
 
     VkDevice device_;
+    mensurflow::Device id_;
     PipelineCache cache_; // lets the driver reuse compiled code between similar pipelines
     mutable std::mutex mutex_;
     std::map<const ShaderCode*, ShaderModule> modules_;

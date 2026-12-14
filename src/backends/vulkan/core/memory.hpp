@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 
 namespace mensurflow::vk {
@@ -46,6 +47,7 @@ struct Allocation {
     BufferHandle buffer;
     void* mapped = nullptr;     // host address of byte 0, or null for device-only memory
     std::uint64_t last_use = 0; // the last batch that used it (set when it is released)
+    bool from_cache = false;    // set by acquire: handed out again rather than newly allocated
 };
 
 class MemoryPool {
@@ -106,6 +108,9 @@ class MemoryPool {
 // Rounds a request up to its bucket: powers of two up to 1 MiB (at least 256 bytes), then
 // multiples of 2 MiB. Wastes at most half for small buffers and 2 MiB for large ones.
 VkDeviceSize bucket_size(VkDeviceSize bytes);
+
+// "512 B", "12.0 KiB", "4.00 MiB": byte counts in trace details.
+std::string format_bytes(std::uint64_t bytes);
 
 // The Buffer behind a Tensor on a Vulkan device.
 //

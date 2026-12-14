@@ -301,13 +301,17 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   <section id="trace" hidden>
     <h2 class="sec" style="margin-top:0">Programs</h2>
     <div class="bar">
+      <label class="f">Program<select id="t-prog">
+        <option value="mlp">MLP training step</option>
+        <option value="gpu_chain">GPU chain: C = A B, E = C D</option>
+      </select></label>
       <label class="f">Device<select id="t-device"></select></label>
       <label class="f">Execution<select id="t-exec">
         <option value="default">where the data is</option>
         <option value="auto">auto</option><option value="cpu">cpu</option><option value="gpu">gpu</option>
       </select></label>
       <label class="f">Iterations<input type="number" id="t-iter" value="3" min="1" max="50"></label>
-      <button class="b primary" id="t-run">Trace demo program</button>
+      <button class="b primary" id="t-run">Trace program</button>
       <label class="b" style="cursor:pointer">Open trace file…<input type="file" id="t-file" accept=".json" hidden></label>
       <label class="f">Zoom<input type="range" id="t-zoom" min="1" max="40" value="1"></label>
       <span class="progress" id="t-progress"></span>
@@ -317,7 +321,12 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
       <div id="timeline"></div>
       <p class="note">One bar per span, one lane per thread: the top row is the dispatcher (named after the op), and
         under it are the <span class="mono">kernel</span>, allocations and copies. Gaps are time spent outside the library.
-        The demo is one MLP training step (forward, backward, concat, pad, dropout). Files written by
+        <b>MLP training step</b>: forward, backward, concat, pad, dropout. <b>GPU chain</b>: A, B and D go up, C = A B and
+        E = C D run without C ever leaving the device, and only E comes back. On a Vulkan device every
+        <span class="mono">vk::</span> span says what moved and why (hover it): allocations from the pool, uploads,
+        dispatches recorded into a batch and the barrier before each, the submit, the host's wait, the readback.
+        Run <span class="mono">serve.py</span> with <span class="mono">MENSURFLOW_VULKAN_STAGING=1</span> to see the
+        discrete-GPU path, where uploads and readbacks are transfer commands too. Files written by
         <span class="mono">observe::TraceCollector::write()</span> open here, in chrome://tracing and in Perfetto.</p>
     </div>
     <div class="panel" id="t-code-panel" hidden>
@@ -919,12 +928,39 @@ function renderCall() {
 // ---------- trace tab ----------
 // Which span names a line of the demo calls: identifiers followed by "(", matched to dispatch spans by name
 // ("sum" also matches "sum_axis").
+// A call written with template arguments (to_vector<float>()) counts too.
+const CALL = /([A-Za-z_]\w*)\s*(?:<[^<>()]*>)?\s*\(/g;
 function lineOps(text) {
-  return [...text.matchAll(/([A-Za-z_]\w*)\s*\(/g)].map((m) => m[1]);
+  return [...text.matchAll(CALL)].map((m) => m[1]);
 }
+// The span a call on a line produces: Tensor methods are traced as "Tensor::<name>", and reading a
+// tensor back (to_vector) as Tensor::copy_to_host.
+const CALL_SPAN = { to_vector: "copy_to_host", item: "copy_to_host" };
+function callMatches(name, op) {
+  const bare = name.replace(/^Tensor::/, "");
+  const want = CALL_SPAN[op] || op;
+  return bare === want || bare.startsWith(want + "_");
+}
+// A span belongs to a line when it, or a span it runs inside (a vk::upload inside Tensor::to), matches.
 function spanMatchesLine(e, ops) {
-  const top = e.name === "kernel" && e._parent ? e._parent.name : e.name;
-  return ops.some((op) => top === op || top.startsWith(op + "_"));
+  for (let s = e; s; s = s._parent) if (ops.some((op) => callMatches(s.name, op))) return true;
+  return false;
+}
+// Bytes moved per direction, from the backend's spans (vk::upload, vk::readback, vk::copy), and the
+// submits and host waits behind them.
+function movementStats(ev) {
+  const sum = (name) => ev.filter((e) => e.name === name).reduce((s, e) => s + (e.args?.bytes || 0), 0);
+  const count = (name) => ev.filter((e) => e.name === name).length;
+  const out = [];
+  if (count("vk::upload")) out.push([fmtBytes(sum("vk::upload")) + " in " + count("vk::upload"), "host → GPU"]);
+  if (count("vk::readback")) out.push([fmtBytes(sum("vk::readback")) + " in " + count("vk::readback"), "GPU → host"]);
+  if (count("vk::copy")) out.push([fmtBytes(sum("vk::copy")), "GPU → GPU copies"]);
+  if (count("vk::dispatch")) out.push([count("vk::dispatch") + " in " + count("vk::submit") + " submit" + (count("vk::submit") === 1 ? "" : "s"), "dispatches"]);
+  if (count("vk::wait")) out.push([fmtUs(ev.filter((e) => e.name === "vk::wait").reduce((s, e) => s + e.dur, 0)), "host waiting on the GPU"]);
+  return out;
+}
+function fmtBytes(n) {
+  return n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KiB" : (n / 1048576).toFixed(2) + " MiB";
 }
 function renderSource() {
   const src = state.traceMeta?.source;
@@ -933,8 +969,8 @@ function renderSource() {
   $("t-code-file").textContent = `${src.file}, lines ${src.first_line}–${src.first_line + src.lines.length - 1}`;
   const names = new Set(state.trace.map((e) => e.name));
   $("t-code").innerHTML = src.lines.map((text, i) => {
-    const ops = lineOps(text).filter((op) => [...names].some((n) => n === op || n.startsWith(op + "_")));
-    const html = esc(text).replace(/([A-Za-z_]\w*)(\s*\()/g, (m, id, paren) => (ops.includes(id) ? `<b>${id}</b>${paren}` : m));
+    const ops = lineOps(text).filter((op) => [...names].some((n) => callMatches(n, op)));
+    const html = esc(text).replace(/([A-Za-z_]\w*)(\s*(?:&lt;[^&]*&gt;)?\s*\()/g, (m, id, paren) => (ops.includes(id) ? `<b>${id}</b>${paren}` : m));
     return `<div class="${ops.length ? "hit" : ""}" data-ops="${ops.join(" ")}"><i>${src.first_line + i}</i>${html || " "}</div>`;
   }).join("");
   $("t-code").querySelectorAll("div.hit").forEach((line) => {
@@ -999,7 +1035,7 @@ function renderTrace() {
     const e = ev[Number(r.dataset.i)];
     r.addEventListener("mouseenter", () => markLineFor(e));
     r.addEventListener("mouseleave", () => markLineFor(null));
-    r.addEventListener("mousemove", (m) => showTip(m, `<b>${esc(label(e))}</b> · ${fmtUs(e.dur)} (self ${fmtUs(e._self)})<br>${esc(e.args?.device || "")} ${esc(e.args?.dtype || "")}<br><span class="mono">${shapes(e.args?.inputs)} → ${shapes(e.args?.outputs)}</span><br>at ${fmtUs(e.ts - t0)}`));
+    r.addEventListener("mousemove", (m) => showTip(m, `<b>${esc(label(e))}</b> · ${fmtUs(e.dur)} (self ${fmtUs(e._self)})${e.args?.bytes != null ? " · " + fmtBytes(e.args.bytes) : ""}<br>${esc(e.args?.device || "")} ${esc(e.args?.dtype || "")}<br>${e.args?.detail ? `<span style="display:inline-block;max-width:460px">${esc(e.args.detail).replaceAll(" · ", "<br>")}</span><br>` : `<span class="mono">${shapes(e.args?.inputs)} → ${shapes(e.args?.outputs)}</span><br>`}at ${fmtUs(e.ts - t0)}`));
     r.addEventListener("mouseleave", hideTip);
   });
   // stats + aggregate
@@ -1010,6 +1046,8 @@ function renderTrace() {
     [dispatches, "kernel calls"], [ev.length, "spans"], [fmtUs(span), "first to last"], [fmtUs(busy), "inside the library"],
     [(100 * busy / span).toFixed(0) + "%", "library share of span"],
     ...(meta.total_ms ? [[fmtMs(meta.total_ms), "program wall time"]] : []),
+    ...movementStats(ev),
+    ...(meta.check ? [[meta.check.ok ? (meta.check.max_abs_error === 0 ? "exact" : "ok, max error " + meta.check.max_abs_error.toPrecision(2)) : "WRONG, max error " + meta.check.max_abs_error.toPrecision(3), `result vs ${meta.check.against}`]] : []),
     ...(meta.label ? [[meta.label, "source"]] : []),
   ].map(([v, l]) => `<div class="stat"><b>${esc(v)}</b><span>${l}</span></div>`).join("") +
     (meta.error ? `<div class="err">${esc(meta.error)}</div>` : "");
@@ -1017,22 +1055,29 @@ function renderTrace() {
   for (const e of ev) {
     const a = (agg[label(e)] = agg[label(e)] || { n: 0, total: 0, self: 0, max: 0, devices: new Set() });
     a.n++; a.total += e.dur; a.self += e._self; a.max = Math.max(a.max, e.dur); if (e.args?.device) a.devices.add(e.args.device);
+    if (e.args?.bytes != null) a.bytes = (a.bytes || 0) + e.args.bytes;
   }
-  $("t-agg").innerHTML = '<thead><tr><th>span</th><th class="num">count</th><th class="num">self time</th><th class="num">incl. inner</th><th class="num">mean</th><th class="num">max</th><th>share (self)</th><th>devices</th></tr></thead><tbody>' +
+  $("t-agg").innerHTML = '<thead><tr><th>span</th><th class="num">count</th><th class="num">self time</th><th class="num">incl. inner</th><th class="num">mean</th><th class="num">max</th><th>share (self)</th><th class="num">bytes</th><th>devices</th></tr></thead><tbody>' +
     Object.entries(agg).sort((a, b) => b[1].self - a[1].self).map(([name, a]) =>
-      `<tr><td><span class="sw" style="background:${color(name)}"></span>${esc(name)}</td><td class="num">${a.n}</td><td class="num"><b>${fmtUs(a.self)}</b></td><td class="num">${fmtUs(a.total)}</td><td class="num">${fmtUs(a.total / a.n)}</td><td class="num">${fmtUs(a.max)}</td><td style="min-width:180px"><div style="display:flex;align-items:center;gap:8px"><div style="flex:1"><div style="background:${color(name)};height:8px;border-radius:2px;width:${(100 * a.self / busy).toFixed(1)}%"></div></div><span class="note" style="width:44px;text-align:right">${(100 * a.self / busy).toFixed(1)}%</span></div></td><td class="mono">${[...a.devices].join(", ")}</td></tr>`).join("") + "</tbody>";
+      `<tr><td><span class="sw" style="background:${color(name)}"></span>${esc(name)}</td><td class="num">${a.n}</td><td class="num"><b>${fmtUs(a.self)}</b></td><td class="num">${fmtUs(a.total)}</td><td class="num">${fmtUs(a.total / a.n)}</td><td class="num">${fmtUs(a.max)}</td><td style="min-width:180px"><div style="display:flex;align-items:center;gap:8px"><div style="flex:1"><div style="background:${color(name)};height:8px;border-radius:2px;width:${(100 * a.self / busy).toFixed(1)}%"></div></div><span class="note" style="width:44px;text-align:right">${(100 * a.self / busy).toFixed(1)}%</span></div></td><td class="num">${a.bytes != null ? fmtBytes(a.bytes) : ""}</td><td class="mono">${[...a.devices].join(", ")}</td></tr>`).join("") + "</tbody>";
   renderSource();
-  $("t-events").innerHTML = '<thead><tr><th class="num">start</th><th class="num">duration</th><th>span</th><th>device</th><th>dtype</th><th>inputs</th><th>outputs</th><th class="num">thread</th></tr></thead><tbody>' +
-    ev.slice(0, 2000).map((e) => `<tr><td class="num">${fmtUs(e.ts - t0)}</td><td class="num">${fmtUs(e.dur)}</td><td>${"· ".repeat(e._depth)}${esc(label(e))}</td><td>${esc(e.args?.device || "")}</td><td>${esc(e.args?.dtype || "")}</td><td class="mono">${shapes(e.args?.inputs)}</td><td class="mono">${shapes(e.args?.outputs)}</td><td class="num">${e.tid}</td></tr>`).join("") + "</tbody>";
+  $("t-events").innerHTML = '<thead><tr><th class="num">start</th><th class="num">duration</th><th>span</th><th>device</th><th>dtype</th><th>inputs</th><th>outputs</th><th class="num">bytes</th><th>what happened</th><th class="num">thread</th></tr></thead><tbody>' +
+    ev.slice(0, 2000).map((e) => `<tr><td class="num">${fmtUs(e.ts - t0)}</td><td class="num">${fmtUs(e.dur)}</td><td>${"· ".repeat(e._depth)}${esc(label(e))}</td><td>${esc(e.args?.device || "")}</td><td>${esc(e.args?.dtype || "")}</td><td class="mono">${shapes(e.args?.inputs)}</td><td class="mono">${shapes(e.args?.outputs)}</td><td class="num">${e.args?.bytes != null ? fmtBytes(e.args.bytes) : ""}</td><td class="note">${esc(e.args?.detail || "")}</td><td class="num">${e.tid}</td></tr>`).join("") + "</tbody>";
 }
 $("t-zoom").addEventListener("input", renderTrace);
+$("t-prog").addEventListener("change", () => {
+  if ($("t-prog").value !== "gpu_chain") return;
+  const vulkan = [...$("t-device").options].find((o) => o.value.startsWith("vulkan"));
+  if (vulkan) $("t-device").value = vulkan.value;
+});
 function showProgram(data) {
-  setTrace(data.traceEvents, { total_ms: data.total_ms, error: data.error, label: `demo on ${data.device} (${data.execution})`, source: data.source });
+  const name = $("t-prog").querySelector(`option[value="${data.program || "mlp"}"]`)?.textContent || data.program || "demo";
+  setTrace(data.traceEvents, { total_ms: data.total_ms, error: data.error, check: data.check, label: `${name} on ${data.device} (${data.execution})`, source: data.source });
 }
 $("t-run").addEventListener("click", async () => {
   $("t-run").disabled = true; $("t-progress").textContent = "running…";
   try {
-    const data = await api("/api/program", { device: $("t-device").value, execution: $("t-exec").value,
+    const data = await api("/api/program", { program: $("t-prog").value, device: $("t-device").value, execution: $("t-exec").value,
       iterations: Number($("t-iter").value) || 3, threads: Number($("threads").value) || null });
     showProgram(data);
     $("t-progress").textContent = "";

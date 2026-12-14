@@ -173,13 +173,16 @@ class Stream final : public detail::Stream {
         DescriptorPool descriptors;
         std::uint32_t sets_used = 0;
         std::uint64_t value = 0;
+        std::uint32_t dispatches = 0; // commands recorded into it, for trace details
+        std::uint32_t transfers = 0;
     };
 
     Batch& open_batch();
     void submit_open();
     void wait_locked(std::uint64_t value);
     // Orders the next command, of kind `next`, after the previous one (see the top of this file).
-    void barrier(VkCommandBuffer commands, Work next);
+    // Returns the barrier's name for trace details, e.g. "transfer -> compute".
+    const char* barrier(VkCommandBuffer commands, Work next);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);
 
     Device& device_;

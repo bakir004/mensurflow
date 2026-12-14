@@ -15,8 +15,12 @@
 //       split into "<op>()" (the function returning) and "read result" (waiting for the device), with
 //       the library's spans inside: the dispatch, the kernel, allocations and copies. Also times the
 //       same calls with tracing detached, so the tracing overhead is visible.
-//   observe program --device cpu:0 [--execution ...] [--iterations 3]
-//       runs a small MLP step (forward and backward) and returns its full trace.
+//   observe program [--name mlp|gpu_chain] --device cpu:0 [--execution ...] [--iterations 3]
+//       runs a demo program and returns its full trace:
+//         mlp        a small MLP training step (forward and backward)
+//         gpu_chain  C = A B, then E = C D, with C staying on the device; only A, B and D go up
+//                    and only E comes back. On a Vulkan device the trace shows every allocation,
+//                    upload, recorded dispatch, barrier, submit, wait and readback.
 //   observe tune --op NAME --device cpu:0 [--execution ...] [--size N] [--file tuning.txt]
 //                [--retune 0|1] [--min-time 0.05] [--search binary|exhaustive]
 //                [--give-up 1.3]
@@ -778,8 +782,13 @@ int cmd_call(const std::vector<OpSpec>& ops, const std::map<std::string, std::st
     return 0;
 }
 
-// One training step of a small MLP: the kind of program the trace view is for.
+// The demo programs the Trace tab runs. serve.py shows the lines between a program's
+// "demo:begin <name>" and "demo:end <name>" markers next to its trace.
 int cmd_program(const std::map<std::string, std::string>& flags) {
+    const std::string name = get(flags, "name", "mlp");
+    if (name != "mlp" && name != "gpu_chain") {
+        throw std::invalid_argument("unknown program " + name + " (mlp or gpu_chain)");
+    }
     const Device device = parse_device(get(flags, "device", "cpu:0"));
     const Execution e = parse_execution(get(flags, "execution", "default"), device);
     const int iterations = std::stoi(get(flags, "iterations", "3"));
@@ -787,43 +796,92 @@ int cmd_program(const std::map<std::string, std::string>& flags) {
     observe::TraceCollector collector;
     collector.stop();
     std::string error;
+    std::string check;         // JSON: the result against a CPU reference, when the program has one
     auto begin = Clock::now(); // reset when the traced part starts, after the inputs are made
-    try {
-        // demo:begin (serve.py shows the lines between these markers in the Trace tab)
-        Tensor x = rnd({256, 512}, 1, device);
-        Tensor w1 = rnd({512, 1024}, 2, device);
-        Tensor b1 = rnd({1024}, 3, device);
-        Tensor w2 = rnd({1024, 64}, 4, device);
-        w1.set_requires_grad();
-        w2.set_requires_grad();
-        begin = Clock::now();
-        collector.start();
-        for (int i = 0; i < iterations; ++i) {
-            Tensor h = relu(bias_add(matmul(x, w1, e), b1, e), e);
-            Tensor logits = matmul(h, w2, e);
-            Tensor p = exp(logits, e);
-            Tensor z = sum(p, 1, true, e);
-            Tensor loss = mean(div(p, z, e), e);
-            wait_for(loss);
-            try {
-                loss.backward();
-                wait_for(w1.grad());
-            } catch (const std::exception& backward_error) {
-                error = std::string("backward: ") + backward_error.what();
+    Clock::time_point finished{}; // when the traced part ended (before any checking)
+    if (name == "gpu_chain") {
+        try {
+            const Device cpu{DeviceType::CPU, 0};
+            std::vector<float> result;
+            // demo:begin gpu_chain
+            // A, B and D start on the host. Their shapes are not multiples of the GPU's 64 x 64
+            // tiles, so every product has partial tiles.
+            const Tensor A_host = rnd({512, 300}, 11, cpu);
+            const Tensor B_host = rnd({300, 384}, 12, cpu);
+            const Tensor D_host = rnd({384, 200}, 13, cpu);
+            begin = Clock::now();
+            collector.start();
+            for (int i = 0; i < iterations; ++i) {
+                Tensor A = A_host.to(device); // host -> GPU: the only uploads
+                Tensor B = B_host.to(device);
+                Tensor D = D_host.to(device);
+                Tensor C = matmul(A, B, e);    // C = A B: recorded, stays on the GPU
+                Tensor E = matmul(C, D, e);    // E = C D: reads C in place, no copy
+                result = E.to_vector<float>(); // GPU -> host: the only readback
             }
-            Tensor joined = concat({h, h}, 1, e);
-            wait_for(pad(joined, {1, 1}, 0.0f, e));
-            wait_for(dropout(h, 0.1f, true, 7, 0, e).output);
+            // demo:end gpu_chain
+            finished = Clock::now();
+            collector.stop();
+            // Outside the trace: the same chain on the CPU.
+            const std::vector<float> want =
+                matmul(matmul(A_host, B_host), D_host).to_vector<float>();
+            double max_error = 0, max_value = 0;
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                max_error = std::max(max_error, std::abs(static_cast<double>(result[i]) - want[i]));
+                max_value = std::max(max_value, std::abs(static_cast<double>(want[i])));
+            }
+            check = "{\"against\":\"cpu:0\",\"elements\":" + std::to_string(want.size()) +
+                    ",\"max_abs_error\":" + num(max_error) +
+                    ",\"max_abs_value\":" + num(max_value) +
+                    ",\"ok\":" + (max_error <= 1e-4 * std::max(1.0, max_value) ? "true" : "false") +
+                    "}";
+        } catch (const std::exception& run_error) {
+            error = run_error.what();
         }
-        // demo:end
-    } catch (const std::exception& run_error) {
-        error = run_error.what();
+    } else {
+        try {
+            // demo:begin mlp
+            Tensor x = rnd({256, 512}, 1, device);
+            Tensor w1 = rnd({512, 1024}, 2, device);
+            Tensor b1 = rnd({1024}, 3, device);
+            Tensor w2 = rnd({1024, 64}, 4, device);
+            w1.set_requires_grad();
+            w2.set_requires_grad();
+            begin = Clock::now();
+            collector.start();
+            for (int i = 0; i < iterations; ++i) {
+                Tensor h = relu(bias_add(matmul(x, w1, e), b1, e), e);
+                Tensor logits = matmul(h, w2, e);
+                Tensor p = exp(logits, e);
+                Tensor z = sum(p, 1, true, e);
+                Tensor loss = mean(div(p, z, e), e);
+                wait_for(loss);
+                try {
+                    loss.backward();
+                    wait_for(w1.grad());
+                } catch (const std::exception& backward_error) {
+                    error = std::string("backward: ") + backward_error.what();
+                }
+                Tensor joined = concat({h, h}, 1, e);
+                wait_for(pad(joined, {1, 1}, 0.0f, e));
+                wait_for(dropout(h, 0.1f, true, 7, 0, e).output);
+            }
+            // demo:end mlp
+            finished = Clock::now();
+        } catch (const std::exception& run_error) {
+            error = run_error.what();
+        }
     }
     collector.stop();
-    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
-    std::cout << "{" << header_json() << ",\"device\":\"" << to_string(device)
-              << "\",\"execution\":\"" << execution_label(e) << "\",\"total_ms\":" << num(total_ms)
-              << ",\"error\":\"" << json_escape(error) << "\",\"traceEvents\":"
+    if (finished < begin) {
+        finished = Clock::now(); // the program threw
+    }
+    const double total_ms = std::chrono::duration<double, std::milli>(finished - begin).count();
+    std::cout << "{" << header_json() << ",\"program\":\"" << name << "\",\"device\":\""
+              << to_string(device) << "\",\"execution\":\"" << execution_label(e)
+              << "\",\"check\":" << (check.empty() ? "null" : check)
+              << ",\"total_ms\":" << num(total_ms) << ",\"error\":\"" << json_escape(error)
+              << "\",\"traceEvents\":"
               << collector.events_json(
                      std::chrono::duration_cast<std::chrono::nanoseconds>(begin.time_since_epoch())
                          .count())

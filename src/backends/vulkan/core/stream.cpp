@@ -3,6 +3,7 @@
 
 #include "backends/vulkan/core/device.hpp"
 #include "backends/vulkan/core/memory.hpp"
+#include "mensurflow/trace.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -103,6 +104,7 @@ Stream::Batch& Stream::open_batch() {
     if (open_ != nullptr) {
         return *open_;
     }
+    MENSURFLOW_TRACE("vk::open batch", device_.id());
     const VkDevice vk_device = device_.handle();
     Batch* batch = nullptr;
 
@@ -111,6 +113,10 @@ Stream::Batch& Stream::open_batch() {
     for (auto& candidate : batches_) {
         if (candidate->value <= done) {
             batch = candidate.get();
+            MENSURFLOW_TRACE_DETAIL(candidate->value == 0
+                                        ? std::string("reused an idle command buffer")
+                                        : "reused the command buffer of finished batch " +
+                                              std::to_string(candidate->value));
             break;
         }
     }
@@ -135,10 +141,16 @@ Stream::Batch& Stream::open_batch() {
         fresh->descriptors = DescriptorPool(vk_device, descriptors);
         batches_.push_back(std::move(fresh));
         batch = batches_.back().get();
+        MENSURFLOW_TRACE_DETAIL("new command buffer and descriptor pool (" +
+                                std::to_string(batches_.size()) + " of " +
+                                std::to_string(max_batches) + ")");
     }
     if (batch == nullptr) {
         auto oldest = std::min_element(batches_.begin(), batches_.end(),
                                        [](auto& a, auto& b) { return a->value < b->value; });
+        MENSURFLOW_TRACE_DETAIL("all " + std::to_string(max_batches) +
+                                " command buffers in flight: waits for the oldest, batch " +
+                                std::to_string((*oldest)->value));
         wait_locked((*oldest)->value);
         batch = oldest->get();
     }
@@ -146,7 +158,11 @@ Stream::Batch& Stream::open_batch() {
     check(vkResetCommandBuffer(batch->commands, 0), "vkResetCommandBuffer");
     check(vkResetDescriptorPool(vk_device, batch->descriptors.get(), 0), "vkResetDescriptorPool");
     batch->sets_used = 0;
+    batch->dispatches = 0;
+    batch->transfers = 0;
     batch->value = next_value_++;
+    MENSURFLOW_TRACE_DETAIL("this is batch " + std::to_string(batch->value) +
+                            "; commands are recorded into it until it is submitted");
     auto begin = make<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(batch->commands, &begin), "vkBeginCommandBuffer");
@@ -154,13 +170,13 @@ Stream::Batch& Stream::open_batch() {
     return *batch;
 }
 
-void Stream::barrier(VkCommandBuffer commands, Work next) {
+const char* Stream::barrier(VkCommandBuffer commands, Work next) {
     // The previous command (in this batch or, by submission order, in an earlier one) finishes its
     // writes before the next command reads or writes anything.
     const Work previous = last_work_;
     last_work_ = next;
     if (previous == Work::None) {
-        return; // the first GPU command of the stream: nothing to wait for
+        return "no barrier (first command of the stream)";
     }
     const Scope src = scope(previous), dst = scope(next);
     auto memory = make<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
@@ -169,9 +185,11 @@ void Stream::barrier(VkCommandBuffer commands, Work next) {
     vkCmdPipelineBarrier(commands, src.stage, dst.stage, 0, 1, &memory, 0, nullptr, 0, nullptr);
     if (previous == Work::Transfer) {
         ++(next == Work::Compute ? stats_.transfer_to_compute : stats_.transfer_to_transfer);
-    } else {
-        ++(next == Work::Compute ? stats_.compute_to_compute : stats_.compute_to_transfer);
+        return next == Work::Compute ? "barrier transfer -> compute"
+                                     : "barrier transfer -> transfer";
     }
+    ++(next == Work::Compute ? stats_.compute_to_compute : stats_.compute_to_transfer);
+    return next == Work::Compute ? "barrier compute -> compute" : "barrier compute -> transfer";
 }
 
 void Stream::submit_open() {
@@ -180,6 +198,12 @@ void Stream::submit_open() {
     }
     Batch& batch = *open_;
     open_ = nullptr;
+    MENSURFLOW_TRACE("vk::submit", device_.id());
+    MENSURFLOW_TRACE_DETAIL("batch " + std::to_string(batch.value) + ": " +
+                            std::to_string(batch.dispatches) + " dispatches, " +
+                            std::to_string(batch.transfers) +
+                            " transfers; vkQueueSubmit returns at once, the GPU signals timeline " +
+                            "value " + std::to_string(batch.value) + " when it finishes");
 
     // Make the batch's writes visible to host reads that happen after the timeline wait.
     auto to_host = make<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
@@ -227,9 +251,14 @@ void Stream::wait_locked(std::uint64_t value) {
     if (open_ != nullptr && value >= open_->value) {
         submit_open();
     }
-    if (completed() >= value) {
+    const std::uint64_t now = completed();
+    if (now >= value) {
         return;
     }
+    // The host blocks: this span's length is GPU time the host could not hide.
+    MENSURFLOW_TRACE("vk::wait", device_.id());
+    MENSURFLOW_TRACE_DETAIL("host blocks until the timeline reaches " + std::to_string(value) +
+                            " (the GPU has finished up to " + std::to_string(now) + ")");
     auto info = make<VkSemaphoreWaitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
     const VkSemaphore semaphore = timeline_.get();
     info.semaphoreCount = 1;
@@ -280,6 +309,7 @@ VkDescriptorSet Stream::allocate_set(VkDescriptorSetLayout layout) {
 }
 
 void Stream::launch(const LaunchDesc& launch) {
+    MENSURFLOW_TRACE("vk::dispatch", device_.id());
     device_.check_not_lost();
     if (launch.grid.x == 0 || launch.grid.y == 0 || launch.grid.z == 0) {
         return; // nothing to compute
@@ -326,7 +356,14 @@ void Stream::launch(const LaunchDesc& launch) {
     }
     vkUpdateDescriptorSets(device_.handle(), launch.binding_count, writes.data(), 0, nullptr);
 
-    barrier(batch.commands, Work::Compute);
+    [[maybe_unused]] const char* sync = barrier(batch.commands, Work::Compute);
+    MENSURFLOW_TRACE_DETAIL(std::string(launch.shader->name) + ", " +
+                            std::to_string(launch.grid.x) + "x" + std::to_string(launch.grid.y) +
+                            "x" + std::to_string(launch.grid.z) + " workgroups, " +
+                            std::to_string(launch.binding_count) + " buffers bound in place");
+    MENSURFLOW_TRACE_DETAIL("recorded into batch " + std::to_string(batch.value) +
+                            " (not yet running)");
+    MENSURFLOW_TRACE_DETAIL(sync);
     vkCmdBindPipeline(batch.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline.get());
     vkCmdBindDescriptorSets(batch.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout.get(),
                             0, 1, &set, 0, nullptr);
@@ -336,18 +373,25 @@ void Stream::launch(const LaunchDesc& launch) {
     }
     vkCmdDispatch(batch.commands, launch.grid.x, launch.grid.y, launch.grid.z);
     ++stats_.dispatches;
+    ++batch.dispatches;
 }
 
 void Stream::fill_zero(VulkanBuffer& dst, std::size_t offset, std::size_t bytes) {
     if (bytes == 0) {
         return;
     }
+    MENSURFLOW_TRACE("vk::fill", device_.id());
+    MENSURFLOW_TRACE_BYTES(bytes);
     std::lock_guard<std::mutex> lock(mutex_);
     Batch& batch = open_batch();
-    barrier(batch.commands, Work::Transfer);
+    [[maybe_unused]] const char* sync = barrier(batch.commands, Work::Transfer);
+    MENSURFLOW_TRACE_DETAIL("vkCmdFillBuffer with zeros, recorded into batch " +
+                            std::to_string(batch.value));
+    MENSURFLOW_TRACE_DETAIL(sync);
     vkCmdFillBuffer(batch.commands, dst.handle(), offset, bytes, 0);
     dst.mark_used(batch.value);
     ++stats_.transfers;
+    ++batch.transfers;
 }
 
 void Stream::copy(const VulkanBuffer& src, std::size_t src_offset, VulkanBuffer& dst,
@@ -359,14 +403,20 @@ void Stream::copy(const VulkanBuffer& src, std::size_t src_offset, VulkanBuffer&
     if (src_offset + bytes > src.size() || dst_offset + bytes > dst.size()) {
         throw std::out_of_range("Vulkan: a buffer copy reaches past the end of a buffer");
     }
+    MENSURFLOW_TRACE("vk::copy", device_.id());
+    MENSURFLOW_TRACE_BYTES(bytes);
     std::lock_guard<std::mutex> lock(mutex_);
     Batch& batch = open_batch();
-    barrier(batch.commands, Work::Transfer);
+    [[maybe_unused]] const char* sync = barrier(batch.commands, Work::Transfer);
+    MENSURFLOW_TRACE_DETAIL("GPU to GPU, vkCmdCopyBuffer recorded into batch " +
+                            std::to_string(batch.value));
+    MENSURFLOW_TRACE_DETAIL(sync);
     VkBufferCopy region{src_offset, dst_offset, bytes};
     vkCmdCopyBuffer(batch.commands, src.handle(), dst.handle(), 1, &region);
     src.mark_used(batch.value);
     dst.mark_used(batch.value);
     ++stats_.transfers;
+    ++batch.transfers;
 }
 
 void Stream::copy_h2d(detail::Buffer& base, std::size_t offset, const void* src,
@@ -375,10 +425,18 @@ void Stream::copy_h2d(detail::Buffer& base, std::size_t offset, const void* src,
         return;
     }
     device_.check_not_lost();
+    MENSURFLOW_TRACE("vk::upload", device_.id());
+    MENSURFLOW_TRACE_BYTES(bytes);
     VulkanBuffer& dst = vulkan(base);
     std::lock_guard<std::mutex> lock(mutex_);
     if (void* mapped = dst.mapped()) {
         // The host writes the memory itself, so the GPU must be done with what it holds now.
+        MENSURFLOW_TRACE_DETAIL("host -> GPU, unified memory: memcpy straight into the buffer, "
+                                "no GPU command");
+        if (dst.last_use() > completed()) {
+            MENSURFLOW_TRACE_DETAIL("first waits for batch " + std::to_string(dst.last_use()) +
+                                    ", which still uses this buffer");
+        }
         wait_locked(dst.last_use());
         std::memcpy(static_cast<std::byte*>(mapped) + offset, src, bytes);
         return;
@@ -389,11 +447,16 @@ void Stream::copy_h2d(detail::Buffer& base, std::size_t offset, const void* src,
     auto staging = device_.memory().acquire(MemoryKind::Upload, bytes, completed());
     std::memcpy(staging->mapped, src, bytes);
     Batch& batch = open_batch();
-    barrier(batch.commands, Work::Transfer);
+    [[maybe_unused]] const char* sync = barrier(batch.commands, Work::Transfer);
+    MENSURFLOW_TRACE_DETAIL("host -> GPU via staging: memcpy into an upload buffer, then "
+                            "vkCmdCopyBuffer recorded into batch " +
+                            std::to_string(batch.value) + " (the host does not wait)");
+    MENSURFLOW_TRACE_DETAIL(sync);
     VkBufferCopy region{0, offset, bytes};
     vkCmdCopyBuffer(batch.commands, staging->buffer.get(), dst.handle(), 1, &region);
     dst.mark_used(batch.value);
     ++stats_.transfers;
+    ++batch.transfers;
     device_.memory().release(std::move(staging), batch.value, completed());
 }
 
@@ -403,10 +466,14 @@ void Stream::copy_d2h(void* dst, const detail::Buffer& base, std::size_t offset,
         return;
     }
     device_.check_not_lost();
+    MENSURFLOW_TRACE("vk::readback", device_.id());
+    MENSURFLOW_TRACE_BYTES(bytes);
     const VulkanBuffer& src = vulkan(base);
     std::lock_guard<std::mutex> lock(mutex_);
     if (const void* mapped = src.mapped()) {
         // The contract is "wait for all earlier work", not only the work on src.
+        MENSURFLOW_TRACE_DETAIL("GPU -> host, unified memory: submit what is recorded, wait for "
+                                "the GPU, then memcpy out of the buffer");
         submit_open();
         wait_locked(submitted_);
         std::memcpy(dst, static_cast<const std::byte*>(mapped) + offset, bytes);
@@ -414,10 +481,15 @@ void Stream::copy_d2h(void* dst, const detail::Buffer& base, std::size_t offset,
     }
     auto staging = device_.memory().acquire(MemoryKind::Readback, bytes, completed());
     Batch& batch = open_batch();
-    barrier(batch.commands, Work::Transfer);
+    [[maybe_unused]] const char* sync = barrier(batch.commands, Work::Transfer);
+    MENSURFLOW_TRACE_DETAIL("GPU -> host via staging: vkCmdCopyBuffer into a readback buffer in "
+                            "batch " +
+                            std::to_string(batch.value) + ", submit, wait, then memcpy");
+    MENSURFLOW_TRACE_DETAIL(sync);
     VkBufferCopy region{offset, 0, bytes};
     vkCmdCopyBuffer(batch.commands, src.handle(), staging->buffer.get(), 1, &region);
     ++stats_.transfers;
+    ++batch.transfers;
     const std::uint64_t value = batch.value;
     submit_open();
     wait_locked(value);

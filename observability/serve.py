@@ -98,12 +98,16 @@ def tuning_file():
     return result
 
 
-def demo_source():
-    """The demo program's code from observe.cpp (between the demo markers), dedented, with its line numbers."""
+PROGRAMS = ("mlp", "gpu_chain")
+
+
+def demo_source(name="mlp"):
+    """A demo program's code from observe.cpp (between "demo:begin <name>" and "demo:end <name>"),
+    dedented, with its line numbers."""
     lines = (HERE / "observe.cpp").read_text().splitlines()
     try:
-        start = next(i for i, line in enumerate(lines) if "// demo:begin" in line) + 1
-        end = next(i for i, line in enumerate(lines) if "// demo:end" in line)
+        start = next(i for i, line in enumerate(lines) if line.strip() == f"// demo:begin {name}") + 1
+        end = next(i for i, line in enumerate(lines) if line.strip() == f"// demo:end {name}")
     except StopIteration:
         return None
     body = lines[start:end]
@@ -289,11 +293,15 @@ def make_handler(runner, store):
                 result["tuning_file"] = tuning_file()
                 self.send(200, result)
             elif self.path == "/api/program":
-                args = ["program", "--device", request.get("device", "cpu:0"),
+                name = request.get("program") or "mlp"
+                if name not in PROGRAMS:
+                    self.send(400, {"error": f"unknown program {name}"})
+                    return
+                args = ["program", "--name", name, "--device", request.get("device", "cpu:0"),
                         "--execution", request.get("execution") or "default",
                         "--iterations", str(request.get("iterations", 3))]
                 result = runner.call(args, threads)
-                result["source"] = demo_source()
+                result["source"] = demo_source(name)
                 if "fatal" not in result:
                     store.add("program", result)
                 self.send(200, result)

@@ -3,8 +3,10 @@
 
 #include "backends/vulkan/core/device.hpp"
 #include "backends/vulkan/core/stream.hpp"
+#include "mensurflow/trace.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <new>
@@ -24,6 +26,18 @@ constexpr VkMemoryPropertyFlags host_visible =
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
 } // namespace
+
+std::string format_bytes(std::uint64_t bytes) {
+    char text[32];
+    if (bytes < 1024) {
+        std::snprintf(text, sizeof text, "%llu B", static_cast<unsigned long long>(bytes));
+    } else if (bytes < MiB) {
+        std::snprintf(text, sizeof text, "%.1f KiB", static_cast<double>(bytes) / KiB);
+    } else {
+        std::snprintf(text, sizeof text, "%.2f MiB", static_cast<double>(bytes) / MiB);
+    }
+    return text;
+}
 
 VkDeviceSize bucket_size(VkDeviceSize bytes) {
     if (bytes <= MiB) {
@@ -155,6 +169,7 @@ std::unique_ptr<Allocation> MemoryPool::acquire(MemoryKind kind, VkDeviceSize by
         }
         if (pick != last) {
             auto allocation = std::move(pick->second);
+            allocation->from_cache = true;
             cache_.erase(pick);
             cached_bytes_ -= size;
             ++live_;
@@ -218,15 +233,38 @@ MemoryPool::Stats MemoryPool::stats() const {
 }
 
 VulkanBuffer::VulkanBuffer(Device& device, std::size_t bytes) : device_(&device), size_(bytes) {
-    if (bytes > 0) {
-        allocation_ =
-            device.memory().acquire(MemoryKind::Device, bytes, device.stream().completed());
-        last_use_ = allocation_->last_use; // GPU work of a previous owner may still be queued
+    if (bytes == 0) {
+        return;
+    }
+    MENSURFLOW_TRACE("vk::allocate", device.id());
+    MENSURFLOW_TRACE_BYTES(bytes);
+    const std::uint64_t completed = device.stream().completed();
+    allocation_ = device.memory().acquire(MemoryKind::Device, bytes, completed);
+    last_use_ = allocation_->last_use; // GPU work of a previous owner may still be queued
+    MENSURFLOW_TRACE_DETAIL(
+        (allocation_->from_cache ? "reused from the pool" : "new VkDeviceMemory") +
+        std::string(", bucket ") + format_bytes(allocation_->size) +
+        (allocation_->mapped != nullptr ? ", host-mapped (unified memory: uploads are memcpy)"
+                                        : ", device-local (uploads go through staging)"));
+    if (allocation_->last_use > completed) {
+        MENSURFLOW_TRACE_DETAIL("the previous owner's GPU work (batch " +
+                                std::to_string(allocation_->last_use) +
+                                ") is still queued; stream order keeps it first");
     }
 }
 
 VulkanBuffer::~VulkanBuffer() {
-    device_->memory().release(std::move(allocation_), last_use(), device_->stream().completed());
+    if (!allocation_) {
+        return;
+    }
+    MENSURFLOW_TRACE("vk::release", device_->id());
+    MENSURFLOW_TRACE_BYTES(size_);
+    const std::uint64_t completed = device_->stream().completed();
+    MENSURFLOW_TRACE_DETAIL(last_use() > completed
+                                ? "back to the pool; the GPU still uses it until batch " +
+                                      std::to_string(last_use())
+                                : std::string("back to the pool; the GPU is done with it"));
+    device_->memory().release(std::move(allocation_), last_use(), completed);
 }
 
 void* VulkanBuffer::native() const {

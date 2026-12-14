@@ -128,10 +128,20 @@ address bar keeps the page (`#kernels`, `#programs`, `#history`, `#op/<name>`), 
   the device for each `Execution::Auto` call and shows a *Device choice* panel: each device's time per call
   including the copies there and back, the chosen one, and the speedup over the CPU; stored choices are listed too.
   So far only `matmul` has tunable settings; every op can have its device chosen.
-- **Programs**: a timeline of kernel calls, one lane per thread, with totals per op. *Trace demo program* runs an
-  MLP training step (forward, backward, concat, pad, dropout) on the chosen device. *Open trace file* loads any
-  file written by `TraceCollector::write()`. The same files also open in chrome://tracing and in
-  https://ui.perfetto.dev.
+- **Programs**: a timeline of kernel calls, one lane per thread, with totals per op. *Trace program* runs one
+  of two demos on the chosen device; the page shows its source next to the trace (hover a line to light up its
+  spans).
+  - *MLP training step*: forward, backward, concat, pad and dropout.
+  - *GPU chain*: `C = A B`, then `E = C D`. A, B and D are uploaded, and only E is read back; C never leaves
+    the device. Choosing it selects a Vulkan device when there is one. Its result is checked against the CPU
+    (the *result vs cpu:0* stat).
+
+  On a Vulkan device, the backend's own `vk::` spans show the data movement. Hover a span for what it did and
+  why, or open *All events* for its *what happened* column. The stats row sums the bytes moved host → GPU and
+  GPU → host, the dispatches per submit, and the time the host spent waiting on the GPU. Run `serve.py` with
+  `MENSURFLOW_VULKAN_STAGING=1` to see the discrete-GPU path, where uploads and readbacks are GPU transfer
+  commands with their own barriers. *Open trace file* loads any file written by `TraceCollector::write()`. The
+  same files also open in chrome://tracing and in https://ui.perfetto.dev.
 - **History**: every run, filterable by op and device, with the mean of each run over time.
 
 ## Timing rules
@@ -152,3 +162,16 @@ observe::TraceCollector trace;            // starts collecting
 // ... mensurflow calls ...
 trace.write("run.trace.json");           // open it on the Programs page
 ```
+
+Inside the library, a span is one macro. Two more annotate it, and all three compile to nothing without
+`-DMENSURFLOW_ENABLE_TRACING=ON`:
+
+```cpp
+MENSURFLOW_TRACE("vk::upload", device);     // a span from here to the end of the scope
+MENSURFLOW_TRACE_BYTES(bytes);              // data this step moved (the "bytes" column)
+MENSURFLOW_TRACE_DETAIL("staging copy recorded into batch " + std::to_string(n));  // "what happened"
+```
+
+The arguments of `MENSURFLOW_TRACE_DETAIL` and `MENSURFLOW_TRACE_BYTES` are evaluated only while a collector is
+attached, so building the text costs nothing in an untraced run. A trace file stores them as `args.detail` and
+`args.bytes`.

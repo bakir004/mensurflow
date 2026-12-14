@@ -302,8 +302,8 @@ Instance::~Instance() {
     }
 }
 
-Device::Device(const Instance& instance, const Instance::PhysicalDevice& physical)
-    : physical_(physical.handle), queue_family_(physical.queue_family),
+Device::Device(const Instance& instance, const Instance::PhysicalDevice& physical, int index)
+    : physical_(physical.handle), index_(index), queue_family_(physical.queue_family),
       caps_(query_caps(physical.handle)) {
     const auto available = device_extensions(physical_);
     std::vector<const char*> extensions;
@@ -338,7 +338,7 @@ Device::Device(const Instance& instance, const Instance::PhysicalDevice& physica
     VkPhysicalDeviceMemoryProperties memory;
     vkGetPhysicalDeviceMemoryProperties(physical_, &memory);
     memory_ = std::make_unique<MemoryPool>(device, memory, caps_.unified_memory);
-    pipelines_ = std::make_unique<PipelineRegistry>(device);
+    pipelines_ = std::make_unique<PipelineRegistry>(device, id());
     stream_ = std::make_unique<Stream>(*this);
 }
 

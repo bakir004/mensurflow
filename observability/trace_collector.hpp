@@ -35,6 +35,8 @@ struct Record {
     std::int64_t start_ns = 0;
     std::int64_t end_ns = 0;
     int thread = 0;
+    std::string detail;      // what happened, in words (empty for most spans)
+    std::int64_t bytes = -1; // data moved or allocated; -1: not a data step
 };
 
 inline std::string json_escape(const std::string& s) {
@@ -148,7 +150,14 @@ class TraceCollector {
             for (std::size_t k = 0; k < r.outputs.size(); ++k) {
                 out << (k ? "," : "") << shape_json(r.outputs[k]);
             }
-            out << "]}}";
+            out << "]";
+            if (!r.detail.empty()) {
+                out << ",\"detail\":\"" << json_escape(r.detail) << "\"";
+            }
+            if (r.bytes >= 0) {
+                out << ",\"bytes\":" << r.bytes;
+            }
+            out << "}}";
         }
         out << "]";
         return out.str();
@@ -180,6 +189,8 @@ class TraceCollector {
         r.outputs = event.outputs;
         r.start_ns = event.start_ns;
         r.end_ns = event.end_ns;
+        r.detail = event.detail;
+        r.bytes = event.bytes;
         std::lock_guard<std::mutex> lock(self->mutex_);
         r.thread = self->thread_index();
         self->records_.push_back(std::move(r));

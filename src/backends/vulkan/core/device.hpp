@@ -85,7 +85,12 @@ bool sync_validation_enabled();
 
 class Device {
   public:
-    Device(const Instance& instance, const Instance::PhysicalDevice& physical);
+    // index: the device's number in mensurflow (vulkan:<index>), for trace spans.
+    Device(const Instance& instance, const Instance::PhysicalDevice& physical, int index = 0);
+
+    // This device as mensurflow names it.
+    mensurflow::Device id() const { return {DeviceType::Vulkan, index_}; }
+
     ~Device();
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
@@ -118,6 +123,7 @@ class Device {
 
   private:
     VkPhysicalDevice physical_;
+    int index_;
     std::uint32_t queue_family_;
     DeviceCaps caps_;
     std::atomic<bool> lost_{false};

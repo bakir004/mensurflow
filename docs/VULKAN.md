@@ -155,6 +155,28 @@ which happens after the timeline has passed it. Pipelines are cached for the lif
 partial last workgroup returns early, and each invocation works in local temporaries. Tensor ops do
 not use it, so it is not registered with the dispatcher.
 
+## Tracing what the backend does
+
+With `-DMENSURFLOW_ENABLE_TRACING=ON` (the observability build), the backend adds its own spans under the
+library's. Each span records how many bytes it moved, and its *detail* text says what happened:
+
+| Span | Where | What its detail says |
+|---|---|---|
+| `vk::allocate` / `vk::release` | `memory.cpp`, a tensor's buffer | Reused from the pool or newly allocated; the bucket; mapped (unified) or device-local; whether the GPU still uses it |
+| `vk::upload` | `Stream::copy_h2d` | `memcpy` into mapped memory (and whether it first waited), or a staging copy recorded into batch N with its barrier |
+| `vk::dispatch` | `Stream::launch` | Shader, workgroups, buffers, the batch it was recorded into, the barrier before it |
+| `vk::compile pipeline` | `PipelineRegistry::get`, on a miss only | Shader and specialization constants: the one-time cost of a new tile configuration |
+| `vk::open batch` | `Stream::open_batch` | The batch number; a new or reused command buffer, or a wait because all 8 were in flight |
+| `vk::copy` / `vk::fill` | `Stream::copy`, `fill_zero` | GPU-side transfer and its barrier |
+| `vk::submit` | `submit_open` | The batch's dispatch and transfer counts; the timeline value it will signal |
+| `vk::wait` | `wait_locked`, only when the host blocks | The value waited for and how far the GPU had got. The span's length is GPU time the host could not hide |
+| `vk::readback` | `Stream::copy_d2h` | Submit, wait and `memcpy`, or a copy into a readback buffer |
+
+The *GPU chain* program in the observability tool (`observe program --name gpu_chain`) shows the whole picture.
+Each iteration has three uploads and two dispatches recorded into one batch, with a compute → compute barrier
+between them. Then come one submit, one wait and one readback of E; C never crosses to the host. The first
+iteration also shows the pipeline compile (about 5 ms); later ones reuse pool memory and command buffers.
+
 ## Memory: why `last_use` exists
 
 A tensor can die on the host while the GPU still has queued work that reads it. Every

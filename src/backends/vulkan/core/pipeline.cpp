@@ -1,11 +1,14 @@
 // Lazy creation of compute pipelines (see pipeline.hpp).
 #include "backends/vulkan/core/pipeline.hpp"
 
+#include "mensurflow/trace.hpp"
+
 #include <string>
 
 namespace mensurflow::vk {
 
-PipelineRegistry::PipelineRegistry(VkDevice device) : device_(device) {
+PipelineRegistry::PipelineRegistry(VkDevice device, mensurflow::Device id)
+    : device_(device), id_(id) {
     auto info = make<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
     VkPipelineCache cache = VK_NULL_HANDLE;
     check(vkCreatePipelineCache(device_, &info, nullptr, &cache), "vkCreatePipelineCache");
@@ -33,6 +36,17 @@ const ComputePipeline& PipelineRegistry::get(const PipelineKey& key) {
         return *found->second;
     }
 
+    // A miss: the driver compiles SPIR-V to the GPU's own code. Only the first launch of each shader
+    // and constant set pays this, so it shows up once in a trace.
+    MENSURFLOW_TRACE("vk::compile pipeline", id_);
+    MENSURFLOW_TRACE_DETAIL([&] {
+        std::string text = std::string(key.shader->name) + ", constants {";
+        for (std::size_t i = 0; i < key.specialization.size(); ++i) {
+            text += (i ? ", " : "") + std::to_string(key.specialization[i]);
+        }
+        return text + "}, " + std::to_string(key.bindings) + " buffers, " +
+               std::to_string(key.push_bytes) + " push-constant bytes";
+    }());
     auto entry = std::make_unique<ComputePipeline>();
     entry->bindings = key.bindings;
     entry->push_bytes = key.push_bytes;
