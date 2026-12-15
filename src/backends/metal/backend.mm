@@ -250,7 +250,8 @@ TunableKernel matmul_tunable() {
     t.defaults = [] { return to_tuning(metal::metal_gemm_config()); };
     t.space = [](const OpArgs&) {
         const metal::MetalGemmConfig d = metal::metal_gemm_config();
-        const std::vector<std::int64_t> tiles = {8, 16, 32, 64, 128};
+        // Not only powers of two: 48 and 96 tiles fit some shapes better (fewer partial tiles).
+        const std::vector<std::int64_t> tiles = {8, 16, 32, 48, 64, 96, 128};
         const std::vector<std::int64_t> depths = {8, 16, 32};
         SearchRegion tiled{
             "tiled",

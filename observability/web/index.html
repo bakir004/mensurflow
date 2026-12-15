@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mensurflow observe</title>
+<link rel="stylesheet" href="/css/neon.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand"><span class="logo">mf</span>mensurflow <small>observe</small></div>
+    <nav class="nav">
+      <a href="#kernels" data-page="kernels"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Kernels</a>
+      <a href="#programs" data-page="programs"><svg viewBox="0 0 24 24"><path d="M8 6l-6 6 6 6M16 6l6 6-6 6M14 4l-4 16"/></svg>Programs</a>
+      <a href="#benchmarks" data-page="benchmarks"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Benchmarks</a>
+    </nav>
+    <div class="side-filter"><input id="side-filter" type="search" placeholder="Filter kernels…"></div>
+    <div class="side-list" id="side-list"></div>
+    <div class="side-foot" id="side-foot"></div>
+  </aside>
+  <div class="main">
+    <div class="top">
+      <div class="title" id="title"></div>
+      <label class="ctl">You
+        <select id="person"></select></label>
+      <label class="ctl">Size
+        <select id="size-label"><option value="small">small</option><option value="medium">medium</option><option value="large">large</option></select></label>
+      <label class="ctl">Threads <input id="threads" type="number" min="0" placeholder="all"></label>
+      <span class="ctl">Timing
+        <span class="seg" id="timing"><button data-v="duration">Duration</button><button data-v="count">Count</button></span>
+        <input id="timing-value" type="number" min="0" step="any"><span id="timing-unit">s</span></span>
+      <span class="pill" id="db-pill"><span class="led"></span><span>…</span></span>
+    </div>
+    <div class="content" id="content"></div>
+  </div>
+</div>
+<div id="tip"></div>
+<script type="module" src="/js/app.js"></script>
+</body>
+</html>

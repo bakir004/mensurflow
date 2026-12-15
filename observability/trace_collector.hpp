@@ -37,6 +37,7 @@ struct Record {
     int thread = 0;
     std::string detail;      // what happened, in words (empty for most spans)
     std::int64_t bytes = -1; // data moved or allocated; -1: not a data step
+    std::string lane;        // non-empty: drawn on its own row (GPU timestamps), not a thread
 };
 
 inline std::string json_escape(const std::string& s) {
@@ -157,6 +158,9 @@ class TraceCollector {
             if (r.bytes >= 0) {
                 out << ",\"bytes\":" << r.bytes;
             }
+            if (!r.lane.empty()) {
+                out << ",\"lane\":\"" << json_escape(r.lane) << "\"";
+            }
             out << "}}";
         }
         out << "]";
@@ -192,10 +196,25 @@ class TraceCollector {
         r.detail = event.detail;
         r.bytes = event.bytes;
         std::lock_guard<std::mutex> lock(self->mutex_);
-        r.thread = self->thread_index();
+        if (event.lane != nullptr) {
+            r.lane = event.lane;
+            r.thread = self->lane_index(r.lane);
+        } else {
+            r.thread = self->thread_index();
+        }
         self->records_.push_back(std::move(r));
     }
 #endif
+
+    // A row of its own for a named lane, numbered after the threads (1000, 1001, ...). Caller holds
+    // mutex_.
+    int lane_index(const std::string& lane) {
+        auto it = lanes_.find(lane);
+        if (it == lanes_.end()) {
+            it = lanes_.emplace(lane, 1000 + static_cast<int>(lanes_.size())).first;
+        }
+        return it->second;
+    }
 
     // Small stable number for the calling thread. Caller holds mutex_.
     int thread_index() {
@@ -210,6 +229,7 @@ class TraceCollector {
     mutable std::mutex mutex_;
     std::vector<Record> records_;
     std::map<std::thread::id, int> threads_;
+    std::map<std::string, int> lanes_;
 };
 
 } // namespace observe

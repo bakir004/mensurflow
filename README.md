@@ -324,90 +324,33 @@ Benchmark results and instructions are documented in
 
 ## Observability dashboard
 
-`observability/` holds a dashboard for the kernels, which you open in a browser. It can run any public op on
-any device, sweep sizes, break one call into its steps, and show a timeline of every kernel call. It needs
-Python 3 (standard library only) and no other packages.
+`observability/` holds the team's dashboard, which you open in a browser. It has three pages:
+- **Kernels:** run every kernel every way it is implemented (CPU sequential, SIMD and threaded; Metal, MPSGraph,
+  CUDA, Vulkan).
+- **Programs:** trace demo programs.
+- **Benchmarks:** race both against PyTorch.
 
-### Run it
+Each kernel also has a page with its signature (input parameters in blue, tunable ones in green), the team's
+times, its history, and a grid auto-tuner with a live heatmap.
 
-Linux and macOS:
+Results go to the team's shared Neon Postgres database, under the person who ran them. Without a database they
+stay in a local file.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMENSURFLOW_ENABLE_TRACING=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMENSURFLOW_ENABLE_TRACING=ON   # macOS + Homebrew libomp: -DOpenMP_ROOT=/opt/homebrew/opt/libomp
 cmake --build build --target observe observe_scalar
-python3 observability/serve.py
+python3 -m venv observability/.venv
+observability/.venv/bin/pip install -r observability/requirements.txt          # + requirements-bench.txt for PyTorch
+observability/.venv/bin/python observability/serve.py --migrate                 # once
+observability/.venv/bin/python observability/serve.py                           # http://localhost:8765
 ```
 
-Windows (x64 Developer Command Prompt):
+On Windows the venv's Python is `observability\.venv\Scripts\python`. The database URL comes from `.env`
+(`neon init` writes it; it is git-ignored).
 
-```powershell
-cmake -S . -B build -DMENSURFLOW_ENABLE_TRACING=ON
-cmake --build build --config Release --target observe
-python observability\serve.py
-```
-
-Then open <http://localhost:8765>. `serve.py` looks for the `observe` binary under `build/`. Point it
-somewhere else with `--bin <path>`, or change the port with `--port <n>`. Stop it with Ctrl+C. On macOS with
-Homebrew's libomp, add `-DOpenMP_ROOT=/opt/homebrew/opt/libomp` to the configure line.
-
-`MENSURFLOW_ENABLE_TRACING=ON` compiles the trace spans into the library. Without it the dashboard still
-times everything, but the call breakdowns and the Programs page have no library spans.
-
-### Use it
-
-The thread count (`OMP_NUM_THREADS`), the size and the minimum time per size are set in the sidebar and apply to
-every run.
-
-The page has a sidebar and four kinds of pages. The sidebar has the **Kernels / Programs / History** tabs at the
-top, the settings shared by every run below them (size, threads, minimum time per size), and every op listed by
-group. The dots next to an op show which devices have a result for it.
-
-| Page | What it shows |
-|---|---|
-| **Kernels** | Every op on every device at one size: median time and rate (GB/s, or GFLOP/s for matrix products). The fastest device is marked, and cells without a registered kernel are greyed out. The CPU has three columns: *sequential*, *SIMD* and *threaded SIMD* (the normal cpu:0 run), followed by the other devices and the SIMD, thread and total gains. Use *Run all*, a group's *▶ run group* (or a column's button in that row), or ▶ for a single cell. Click an op to open its page. |
-| **Op page** (click an op) | Everything about one op. **Results**: the same cells, one row each (the CPU three ways, then the other devices), with run buttons and the gains. **Sweep**: chosen devices or CPU versions over a list of sizes, with rate and time charts, p10/median/p90 and each call's self-time breakdown. **Call breakdown**: a flame chart of one call (op function, dispatcher, `kernel`, allocations, copies, waiting for the result), each step's self time averaged over N calls, and the tracing overhead. |
-| **Programs** | A timeline of a whole program: *Trace demo program* runs an MLP training step, with its code shown below. Hover a line to light up its spans. *Open trace file* loads a trace saved by your own program. |
-| **History** | Every run made from the dashboard, filterable, with trends over repeated runs. |
-
-The CPU versions are *sequential* (1 thread, the library built without auto-vectorization by `observe_scalar`),
-*SIMD* (1 thread) and *threaded SIMD* (the Threads setting). They aren't available with MSVC, which can't turn
-auto-vectorization off. *Execution* in a sweep or call breakdown can differ from where the data is: data on
-`cpu:0` with `gpu` execution measures the copy path.
-
-All results (kernel runs, sweeps, the last call breakdown and the last program trace) are stored in
-`observability/results/observe.db`, a SQLite file of zlib-compressed JSON that isn't committed. The dashboard
-restores them after a page reload or a server restart. *Clear history* deletes them.
-
-Each op's description in the dashboard is the comment above its declaration in
-`include/mensurflow/ops/*.hpp`, so documenting an op there also documents it in the dashboard.
-
-### Trace your own program
-
-Add `observability/` to the include path, build with tracing on, and write a trace file. You can open it in
-the Programs page, in chrome://tracing or in <https://ui.perfetto.dev>:
-
-```cpp
-#include "trace_collector.hpp"
-
-observe::TraceCollector trace;      // starts collecting
-// ... mensurflow calls ...
-trace.write("run.trace.json");
-```
-
-### How tracing works
-
-`include/mensurflow/trace.hpp` defines one macro, `MENSURFLOW_TRACE(...)`. When tracing is on, it opens a
-span that lasts until the end of the scope and passes the span (name, device, dtype, shapes, times) to a hook
-that the collector sets. When tracing is off, it expands to nothing. The library places it in `dispatch()`
-(the dispatch and the kernel call) and in the `Tensor` functions that allocate and copy. To trace something
-else, add one line:
-
-```cpp
-MENSURFLOW_TRACE("my_step", device, inputs, outputs);
-```
-
-`observe` uses only the public API. More details are in
-[`observability/README.md`](observability/README.md).
+To add a demo program, drop one file into `observability/programs/`. Everything else (pages, timing rules, the
+database schema, how the PyTorch comparison is kept fair) is described in
+[observability/README.md](observability/README.md).
 
 ## Formatting
 
@@ -451,6 +394,10 @@ The detailed plans are:
 - [`docs/plan/ARCHITECTURE.md`](docs/plan/ARCHITECTURE.md)
 - [`docs/plan/KERNELS_ROADMAP.md`](docs/plan/KERNELS_ROADMAP.md)
 - [`docs/plan/VULKAN_DESIGN.md`](docs/plan/VULKAN_DESIGN.md)
+- [`docs/plan/ONLINE_AUTOTUNING.md`](docs/plan/ONLINE_AUTOTUNING.md): plan for tuning while the program runs (`MENSURFLOW_AUTOTUNE=1`), with no wrappers
+- [`docs/plan/GPU_MEMORY.md`](docs/plan/GPU_MEMORY.md): plan for GPU out-of-memory handling and memory statistics
+- [`docs/plan/ADVANTAGES.md`](docs/plan/ADVANTAGES.md): where this library can do better than PyTorch and TensorFlow
+- [`docs/plan/OBSERVABILITY_REWRITE.md`](docs/plan/OBSERVABILITY_REWRITE.md): the new dashboard: shared Neon results per person, Kernels / Programs / Benchmarks (vs PyTorch) views, grid autotune UI
 - [`docs/VULKAN.md`](docs/VULKAN.md): the Vulkan backend as built, with an architecture diagram
 - [`docs/AUTOTUNING.md`](docs/AUTOTUNING.md): tuning kernel settings for an algorithm (`mf::Tuner`)
 

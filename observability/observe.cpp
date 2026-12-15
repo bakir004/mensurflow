@@ -5,32 +5,38 @@
 //       devices, whether tracing is compiled in, and every op with its size unit, default sizes and
 //       per-device support (each op is tried once at a tiny size on each device).
 //   observe run --op NAME --device cpu:0 [--execution auto|cpu|gpu] [--sizes 1024,65536]
-//               [--min-time 0.25]
-//       times the op at each size: a warm-up call, then as many calls as fit in min-time seconds,
-//       back to back; the reported time is their mean (also median, p10, p90, min, max). Every timed
-//       call reads one element of the result, which waits for a GPU to finish. One more
-//       call runs with the trace hook installed, so the result shows which kernels it dispatched.
+//               [--min-time 0.25 | --repeat N] [--kernel-calls 10] [--check 0|1]
+//       times the op at each size: a warm-up call, then either as many calls as fit in min-time
+//       seconds or exactly N calls (--repeat), back to back; reports the median (also mean, p10,
+//       p90, min, max). Every timed call reads one element of the result, which waits for a GPU
+//       to finish. Then, with tracing compiled in, --kernel-calls more calls run with the trace
+//       hook installed: the median of their `kernel` spans (kernel_ms) and of their GPU
+//       timestamps (gpu_ms) is the time of the kernel alone. --check 1 on a GPU also runs the op on
+//       the CPU and reports the largest difference.
 //   observe call --op NAME --device cpu:0 [--execution ...] [--size N] [--calls 25]
 //       traces single calls: each call gets a "call" span (from entering the op to having its result),
 //       split into "<op>()" (the function returning) and "read result" (waiting for the device), with
 //       the library's spans inside: the dispatch, the kernel, allocations and copies. Also times the
 //       same calls with tracing detached, so the tracing overhead is visible.
-//   observe program [--name mlp|gpu_chain] --device cpu:0 [--execution ...] [--iterations 3]
-//       runs a demo program and returns its full trace:
-//         mlp        a small MLP training step (forward and backward)
-//         gpu_chain  C = A B, then E = C D, with C staying on the device; only A, B and D go up
-//                    and only E comes back. On a Vulkan device the trace shows every allocation,
-//                    upload, recorded dispatch, barrier, submit, wait and readback.
+//   observe program --name NAME --device cpu:0 [--execution ...] [--iterations 3] [--trace 0|1]
+//       runs a demo program from programs/ (see programs/registry.hpp) and returns its trace.
+//   observe space --op NAME --device cpu:0 [--execution ...] [--size N]
+//       the search space of each tunable kernel call the op makes: its key (input parameters),
+//       default settings, and per region the parameters that vary and their values. Measures
+//       nothing.
 //   observe tune --op NAME --device cpu:0 [--execution ...] [--size N] [--file tuning.txt]
-//                [--retune 0|1] [--min-time 0.05] [--search binary|exhaustive]
+//                [--retune 0|1] [--min-time 0.05] [--search binary|exhaustive|grid]
 //                [--give-up 1.3]
 //       auto-tunes the op at one size with mf::Tuner (offline, tested): every call it makes to a
 //       tunable kernel, with each candidate's time, the chosen and default settings, and the op's
-//       time with and without them. With --execution auto it also chooses the device of each call
-//       (every device timed with its copies). Results are stored in the file and reused next time.
+//       time with and without them. grid measures every allowed point of the fixed value lists
+//       (the same as exhaustive). While it runs, each measured point is printed to stderr as a line
+//       "@progress {json}". With --execution auto it also chooses the device of each call. Results
+//       are stored in the file and reused next time.
 //
 // The thread count comes from OMP_NUM_THREADS, which serve.py sets per request.
 #include "mensurflow/mensurflow.hpp"
+#include "programs/registry.hpp"
 #include "trace_collector.hpp"
 
 #include <algorithm>
@@ -40,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -453,7 +460,8 @@ constexpr std::size_t max_samples = 1000000;
 
 // Calls `run` back to back for `duration` seconds after one warm-up call: as many calls as fit,
 // however many that is (at least one, so a call longer than `duration` still gets measured).
-Timing time_it(const std::function<Tensor()>& run, double duration) {
+// With repeat > 0, exactly that many calls instead.
+Timing time_it(const std::function<Tensor()>& run, double duration, std::int64_t repeat = 0) {
     Timing timing;
     Tensor out = run(); // warm-up: first-touch memory, GPU pipeline compilation
     wait_for(out);
@@ -469,7 +477,7 @@ Timing time_it(const std::function<Tensor()>& run, double duration) {
             timing.samples_ms.push_back(ms);
         }
         timing.elapsed_s = std::chrono::duration<double>(Clock::now() - start).count();
-    } while (timing.elapsed_s < duration);
+    } while (repeat > 0 ? timing.calls < repeat : timing.elapsed_s < duration);
     std::sort(timing.samples_ms.begin(), timing.samples_ms.end());
     return timing;
 }
@@ -616,8 +624,11 @@ std::string tunable_json() {
     return out + "]";
 }
 
+std::string programs_json(); // below, with the program command
+
 int cmd_list(const std::vector<OpSpec>& ops) {
-    std::cout << "{" << header_json() << ",\"tunable\":" << tunable_json() << ",\"ops\":[";
+    std::cout << "{" << header_json() << ",\"tunable\":" << tunable_json()
+              << ",\"programs\":" << programs_json() << ",\"ops\":[";
     const std::vector<Device> devices = list_devices();
     for (std::size_t i = 0; i < ops.size(); ++i) {
         const OpSpec& op = ops[i];
@@ -650,6 +661,10 @@ int cmd_run(const std::vector<OpSpec>& ops, const std::map<std::string, std::str
     const std::string size_text = get(flags, "sizes", "");
     const std::vector<std::int64_t> sizes = size_text.empty() ? op.sizes : parse_sizes(size_text);
     const double min_time = std::stod(get(flags, "min-time", "0.25"));
+    const std::int64_t repeat = std::stoll(get(flags, "repeat", "0"));
+    const int kernel_calls = std::max(1, std::stoi(get(flags, "kernel-calls", "10")));
+    const bool check = get(flags, "check", "0") == "1" && device.type != DeviceType::CPU &&
+                       op.group != "random";
 
     std::cout << "{" << header_json() << ",\"op\":\"" << json_escape(op.name) << "\",\"unit\":\""
               << op.unit << "\",\"device\":\"" << to_string(device) << "\",\"execution\":\""
@@ -668,12 +683,90 @@ int cmd_run(const std::vector<OpSpec>& ops, const std::map<std::string, std::str
                 shapes += (k ? "," : "") + shape_json(c.inputs[k].shape());
             }
             shapes += "]";
-            const Timing t = time_it(c.run, min_time);
+            const Timing t = time_it(c.run, min_time, repeat);
 
-            collector.clear();
-            collector.start();
-            wait_for(c.run());
-            collector.stop();
+            // The kernel alone: traced calls (after timing, so the hook never runs while timed).
+            // Each call's `kernel` spans and GPU-lane spans are summed; the medians are reported.
+            // op_ms: the outermost spans of each call (entering the library to returning), which
+            // is what a PyTorch op's profiler time covers.
+            std::vector<double> kernel_ms, gpu_ms, op_ms;
+            if (observe::TraceCollector::enabled()) {
+                for (int k = 0; k < kernel_calls; ++k) {
+                    collector.clear();
+                    collector.start();
+                    wait_for(c.run());
+                    collector.stop();
+                    double kernel = 0, gpu = 0;
+                    bool has_kernel = false, has_gpu = false;
+                    for (const observe::Record& r : collector.records()) {
+                        const double ms = static_cast<double>(r.end_ns - r.start_ns) / 1e6;
+                        if (!r.lane.empty()) {
+                            gpu += ms;
+                            has_gpu = true;
+                        } else if (r.name == "kernel") {
+                            kernel += ms;
+                            has_kernel = true;
+                        }
+                    }
+                    if (has_kernel) {
+                        kernel_ms.push_back(kernel);
+                    }
+                    if (has_gpu) {
+                        gpu_ms.push_back(gpu);
+                    }
+                    std::vector<observe::Record> host;
+                    for (observe::Record& r : collector.records()) {
+                        if (r.lane.empty()) {
+                            host.push_back(std::move(r));
+                        }
+                    }
+                    std::sort(host.begin(), host.end(), [](const auto& a, const auto& b) {
+                        return a.start_ns < b.start_ns ||
+                               (a.start_ns == b.start_ns && a.end_ns > b.end_ns);
+                    });
+                    double outer = 0;
+                    std::int64_t covered = std::numeric_limits<std::int64_t>::min();
+                    for (const observe::Record& r : host) {
+                        if (r.start_ns >= covered) { // not inside the previous outermost span
+                            outer += static_cast<double>(r.end_ns - r.start_ns) / 1e6;
+                            covered = r.end_ns;
+                        }
+                    }
+                    if (!host.empty()) {
+                        op_ms.push_back(outer);
+                    }
+                }
+                std::sort(op_ms.begin(), op_ms.end());
+                std::sort(kernel_ms.begin(), kernel_ms.end());
+                std::sort(gpu_ms.begin(), gpu_ms.end());
+            }
+
+            // The same op on the CPU (same inputs: the builders are deterministic).
+            std::string check_json = "null";
+            if (check) {
+                try {
+                    const Device cpu{DeviceType::CPU, 0};
+                    Case reference = op.make(size, cpu, Execution::CPU);
+                    const Tensor want = reference.run();
+                    const Tensor got = c.run();
+                    if (want.dtype() == DType::F32 && got.dtype() == DType::F32 &&
+                        want.numel() == got.numel()) {
+                        const std::vector<float> a = want.contiguous().to_vector<float>();
+                        const std::vector<float> b = got.contiguous().to(cpu).to_vector<float>();
+                        double max_error = 0, max_value = 0;
+                        for (std::size_t i = 0; i < a.size(); ++i) {
+                            max_error = std::max(max_error, std::abs(static_cast<double>(a[i]) - b[i]));
+                            max_value = std::max(max_value, std::abs(static_cast<double>(a[i])));
+                        }
+                        const bool ok = max_error <= 1e-3 * std::max(1.0, max_value);
+                        check_json = "{\"max_abs_error\":" + num(max_error) +
+                                     ",\"max_abs_value\":" + num(max_value) +
+                                     ",\"ok\":" + (ok ? "true" : "false") + "}";
+                    }
+                } catch (const std::exception& error) {
+                    check_json = "{\"error\":\"" + json_escape(error.what()) + "\"}";
+                }
+            }
 
             const double mean = t.mean_ms();
             const double bytes = static_cast<double>(input_bytes + t.output_bytes);
@@ -695,7 +788,11 @@ int cmd_run(const std::vector<OpSpec>& ops, const std::map<std::string, std::str
             for (std::size_t k = 0; k < t.samples_ms.size(); k += step) {
                 std::cout << (k ? "," : "") << num(t.samples_ms[k]);
             }
-            std::cout << "],\"trace\":" << collector.events_json();
+            std::cout << "],\"kernel_ms\":"
+                      << (kernel_ms.empty() ? "null" : num(quantile(kernel_ms, 0.5)))
+                      << ",\"gpu_ms\":" << (gpu_ms.empty() ? "null" : num(quantile(gpu_ms, 0.5)))
+                      << ",\"op_ms\":" << (op_ms.empty() ? "null" : num(quantile(op_ms, 0.5)))
+                      << ",\"check\":" << check_json << ",\"trace\":" << collector.events_json();
         } catch (const std::exception& error) {
             std::cout << ",\"error\":\"" << json_escape(error.what()) << "\"";
         }
@@ -782,110 +879,142 @@ int cmd_call(const std::vector<OpSpec>& ops, const std::map<std::string, std::st
     return 0;
 }
 
-// The demo programs the Trace tab runs. serve.py shows the lines between a program's
-// "demo:begin <name>" and "demo:end <name>" markers next to its trace.
-int cmd_program(const std::map<std::string, std::string>& flags) {
-    const std::string name = get(flags, "name", "mlp");
-    if (name != "mlp" && name != "gpu_chain") {
-        throw std::invalid_argument("unknown program " + name + " (mlp or gpu_chain)");
+const observe::Program& find_program(const std::string& name) {
+    for (const observe::Program& program : observe::programs()) {
+        if (program.name == name) {
+            return program;
+        }
     }
+    std::string known;
+    for (const observe::Program& program : observe::programs()) {
+        known += (known.empty() ? "" : ", ") + program.name;
+    }
+    throw std::invalid_argument("unknown program " + name + " (" + known + ")");
+}
+
+std::string programs_json() {
+    std::vector<const observe::Program*> sorted;
+    for (const observe::Program& program : observe::programs()) {
+        sorted.push_back(&program);
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto* a, const auto* b) { return a->name < b->name; });
+    std::string out = "[";
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+        out += (i ? "," : "") + std::string("{\"name\":\"") + json_escape(sorted[i]->name) +
+               "\",\"description\":\"" + json_escape(sorted[i]->description) +
+               "\",\"file\":\"" + json_escape(sorted[i]->file) + "\",\"prefers\":\"" +
+               json_escape(sorted[i]->prefers) + "\"}";
+    }
+    return out + "]";
+}
+
+// Runs a program from programs/ (see programs/registry.hpp). With --trace 0 nothing is traced, so
+// the time is the program's own (the Benchmarks page uses this).
+int cmd_program(const std::map<std::string, std::string>& flags) {
+    const observe::Program& program = find_program(get(flags, "name", "mlp"));
     const Device device = parse_device(get(flags, "device", "cpu:0"));
-    const Execution e = parse_execution(get(flags, "execution", "default"), device);
-    const int iterations = std::stoi(get(flags, "iterations", "3"));
+    const bool trace = get(flags, "trace", "1") == "1";
 
     observe::TraceCollector collector;
     collector.stop();
+    observe::ProgramContext ctx;
+    ctx.device = device;
+    ctx.execution = parse_execution(get(flags, "execution", "default"), device);
+    ctx.iterations = std::max(1, std::stoi(get(flags, "iterations", "3")));
+    auto begin = Clock::now();
+    Clock::time_point finished{};
+    ctx.begin = [&] {
+        begin = Clock::now();
+        if (trace) {
+            collector.start();
+        }
+    };
+    ctx.end = [&] {
+        finished = Clock::now();
+        collector.stop();
+    };
+    std::string check = "null";
+    ctx.check = [&](double max_error, double max_value, std::size_t elements) {
+        check = "{\"against\":\"cpu:0\",\"elements\":" + std::to_string(elements) +
+                ",\"max_abs_error\":" + num(max_error) + ",\"max_abs_value\":" + num(max_value) +
+                ",\"ok\":" + (max_error <= 1e-4 * std::max(1.0, max_value) ? "true" : "false") +
+                "}";
+    };
     std::string error;
-    std::string check;         // JSON: the result against a CPU reference, when the program has one
-    auto begin = Clock::now(); // reset when the traced part starts, after the inputs are made
-    Clock::time_point finished{}; // when the traced part ended (before any checking)
-    if (name == "gpu_chain") {
-        try {
-            const Device cpu{DeviceType::CPU, 0};
-            std::vector<float> result;
-            // demo:begin gpu_chain
-            // A, B and D start on the host. Their shapes are not multiples of the GPU's 64 x 64
-            // tiles, so every product has partial tiles.
-            const Tensor A_host = rnd({512, 300}, 11, cpu);
-            const Tensor B_host = rnd({300, 384}, 12, cpu);
-            const Tensor D_host = rnd({384, 200}, 13, cpu);
-            begin = Clock::now();
-            collector.start();
-            for (int i = 0; i < iterations; ++i) {
-                Tensor A = A_host.to(device); // host -> GPU: the only uploads
-                Tensor B = B_host.to(device);
-                Tensor D = D_host.to(device);
-                Tensor C = matmul(A, B, e);    // C = A B: recorded, stays on the GPU
-                Tensor E = matmul(C, D, e);    // E = C D: reads C in place, no copy
-                result = E.to_vector<float>(); // GPU -> host: the only readback
-            }
-            // demo:end gpu_chain
-            finished = Clock::now();
-            collector.stop();
-            // Outside the trace: the same chain on the CPU.
-            const std::vector<float> want =
-                matmul(matmul(A_host, B_host), D_host).to_vector<float>();
-            double max_error = 0, max_value = 0;
-            for (std::size_t i = 0; i < want.size(); ++i) {
-                max_error = std::max(max_error, std::abs(static_cast<double>(result[i]) - want[i]));
-                max_value = std::max(max_value, std::abs(static_cast<double>(want[i])));
-            }
-            check = "{\"against\":\"cpu:0\",\"elements\":" + std::to_string(want.size()) +
-                    ",\"max_abs_error\":" + num(max_error) +
-                    ",\"max_abs_value\":" + num(max_value) +
-                    ",\"ok\":" + (max_error <= 1e-4 * std::max(1.0, max_value) ? "true" : "false") +
-                    "}";
-        } catch (const std::exception& run_error) {
-            error = run_error.what();
-        }
-    } else {
-        try {
-            // demo:begin mlp
-            Tensor x = rnd({256, 512}, 1, device);
-            Tensor w1 = rnd({512, 1024}, 2, device);
-            Tensor b1 = rnd({1024}, 3, device);
-            Tensor w2 = rnd({1024, 64}, 4, device);
-            w1.set_requires_grad();
-            w2.set_requires_grad();
-            begin = Clock::now();
-            collector.start();
-            for (int i = 0; i < iterations; ++i) {
-                Tensor h = relu(bias_add(matmul(x, w1, e), b1, e), e);
-                Tensor logits = matmul(h, w2, e);
-                Tensor p = exp(logits, e);
-                Tensor z = sum(p, 1, true, e);
-                Tensor loss = mean(div(p, z, e), e);
-                wait_for(loss);
-                try {
-                    loss.backward();
-                    wait_for(w1.grad());
-                } catch (const std::exception& backward_error) {
-                    error = std::string("backward: ") + backward_error.what();
-                }
-                Tensor joined = concat({h, h}, 1, e);
-                wait_for(pad(joined, {1, 1}, 0.0f, e));
-                wait_for(dropout(h, 0.1f, true, 7, 0, e).output);
-            }
-            // demo:end mlp
-            finished = Clock::now();
-        } catch (const std::exception& run_error) {
-            error = run_error.what();
-        }
+    try {
+        program.run(ctx);
+    } catch (const std::exception& run_error) {
+        error = run_error.what();
     }
     collector.stop();
     if (finished < begin) {
-        finished = Clock::now(); // the program threw
+        finished = Clock::now(); // the program threw, or never called end()
     }
     const double total_ms = std::chrono::duration<double, std::milli>(finished - begin).count();
-    std::cout << "{" << header_json() << ",\"program\":\"" << name << "\",\"device\":\""
-              << to_string(device) << "\",\"execution\":\"" << execution_label(e)
-              << "\",\"check\":" << (check.empty() ? "null" : check)
-              << ",\"total_ms\":" << num(total_ms) << ",\"error\":\"" << json_escape(error)
-              << "\",\"traceEvents\":"
+    std::cout << "{" << header_json() << ",\"program\":\"" << json_escape(program.name)
+              << "\",\"file\":\"" << json_escape(program.file) << "\",\"device\":\""
+              << to_string(device) << "\",\"execution\":\"" << execution_label(ctx.execution)
+              << "\",\"iterations\":" << ctx.iterations << ",\"check\":" << check
+              << ",\"total_ms\":" << num(total_ms)
+              << ",\"iteration_ms\":" << num(total_ms / ctx.iterations) << ",\"error\":\""
+              << json_escape(error) << "\",\"traceEvents\":"
               << collector.events_json(
                      std::chrono::duration_cast<std::chrono::nanoseconds>(begin.time_since_epoch())
                          .count())
               << "}\n";
+    return 0;
+}
+
+std::string regions_json(const std::vector<TuningRegionInfo>& regions) {
+    std::string out = "[";
+    for (std::size_t i = 0; i < regions.size(); ++i) {
+        const TuningRegionInfo& r = regions[i];
+        out += (i ? "," : "") + std::string("{\"name\":\"") + json_escape(r.name) +
+               "\",\"start\":" + values_json(r.start) +
+               ",\"points\":" + std::to_string(r.points) + ",\"axes\":[";
+        for (std::size_t k = 0; k < r.axes.size(); ++k) {
+            out += (k ? "," : "") + std::string("{\"param\":\"") + json_escape(r.axes[k].param) +
+                   "\",\"values\":" + sizes_json(r.axes[k].values) + "}";
+        }
+        out += "]}";
+    }
+    return out + "]";
+}
+
+// The search space of each tunable call the op makes at one size, without measuring.
+int cmd_space(const std::vector<OpSpec>& ops, const std::map<std::string, std::string>& flags) {
+    const OpSpec& op = find_op(ops, get(flags, "op", ""));
+    const Device device = parse_device(get(flags, "device", "cpu:0"));
+    const Execution execution = parse_execution(get(flags, "execution", "default"), device);
+    const std::string size_text = get(flags, "size", "");
+    const std::int64_t size =
+        size_text.empty() ? op.sizes[op.sizes.size() / 2] : std::stoll(size_text);
+    Case c = op.make(size, device, execution);
+    std::string shapes = "[";
+    for (std::size_t k = 0; k < c.inputs.size(); ++k) {
+        shapes += (k ? "," : "") + shape_json(c.inputs[k].shape());
+    }
+    shapes += "]";
+    const Algorithm algorithm(
+        [&c](const std::vector<Tensor>&) { return std::vector<Tensor>{c.run()}; });
+    TuneOptions options;
+    options.space_only = true;
+    options.save = false;
+    Tuner tuner("");
+    const TuneReport report = tuner.tune(algorithm, c.inputs, options);
+    std::cout << "{" << header_json() << ",\"op\":\"" << json_escape(op.name) << "\",\"size\":"
+              << size << ",\"inputs\":" << shapes << ",\"device\":\"" << to_string(device)
+              << "\",\"calls\":[";
+    for (std::size_t i = 0; i < report.calls.size(); ++i) {
+        const TunedCall& call = report.calls[i];
+        std::cout << (i ? "," : "") << "{\"op\":\"" << json_escape(call.op) << "\",\"device\":\""
+                  << call.device << "\",\"key\":\"" << json_escape(call.key)
+                  << "\",\"default\":" << values_json(call.default_settings)
+                  << ",\"space_size\":" << call.space_size
+                  << ",\"regions\":" << regions_json(call.regions) << "}";
+    }
+    std::cout << "]}\n";
     return 0;
 }
 
@@ -911,7 +1040,19 @@ int cmd_tune(const std::vector<OpSpec>& ops, const std::map<std::string, std::st
     TuneOptions options;
     options.retune = get(flags, "retune", "0") == "1";
     options.min_time_s = std::stod(get(flags, "min-time", "0.05"));
-    options.search = parse_search_method(get(flags, "search", "binary"));
+    const std::string search = get(flags, "search", "binary");
+    // grid: every allowed point of each kernel's fixed value lists, which is the exhaustive search.
+    options.search = parse_search_method(search == "grid" ? "exhaustive" : search);
+    options.on_point = [](const TunedCall& call, const TunedPoint& point) {
+        std::cerr << "@progress {\"op\":\"" << json_escape(call.op) << "\",\"device\":\""
+                  << call.device << "\",\"key\":\"" << json_escape(call.key)
+                  << "\",\"done\":" << call.points.size() << ",\"total\":" << call.space_size
+                  << ",\"settings\":" << values_json(point.settings)
+                  << ",\"ms\":" << (point.rejected ? "null" : num(point.ms))
+                  << ",\"rejected\":" << (point.rejected ? "true" : "false")
+                  << ",\"stopped\":" << (point.stopped ? "true" : "false")
+                  << ",\"best_ms\":" << num(call.best_ms) << "}" << std::endl;
+    };
     options.give_up = std::stod(get(flags, "give-up", "1.3"));
     Tuner tuner(file);
     const auto begin = Clock::now();
@@ -923,7 +1064,7 @@ int cmd_tune(const std::vector<OpSpec>& ops, const std::map<std::string, std::st
               << to_string(device) << "\",\"execution\":\"" << execution_label(execution)
               << "\",\"file\":\"" << json_escape(file)
               << "\",\"retune\":" << (options.retune ? "true" : "false") << ",\"search\":\""
-              << search_method_name(options.search) << "\""
+              << json_escape(search) << "\""
               << ",\"give_up\":" << num(options.give_up) << ",\"seconds\":" << num(seconds)
               << ",\"default_ms\":" << num(report.default_ms)
               << ",\"tuned_ms\":" << num(report.tuned_ms)
@@ -938,6 +1079,7 @@ int cmd_tune(const std::vector<OpSpec>& ops, const std::map<std::string, std::st
                   << ",\"default_ms\":" << num(call.default_ms)
                   << ",\"reused\":" << (call.reused ? "true" : "false")
                   << ",\"space_size\":" << call.space_size << ",\"search_s\":" << num(call.search_s)
+                  << ",\"regions\":" << regions_json(call.regions)
                   << ",\"points\":[";
         for (std::size_t k = 0; k < call.points.size(); ++k) {
             const TunedPoint& point = call.points[k];
@@ -974,8 +1116,11 @@ int main(int argc, char** argv) {
         if (command == "tune") {
             return cmd_tune(ops, flags);
         }
+        if (command == "space") {
+            return cmd_space(ops, flags);
+        }
         throw std::invalid_argument("unknown command: " + command +
-                                    " (list, run, call, program or tune)");
+                                    " (list, run, call, program, space or tune)");
     } catch (const std::exception& error) {
         std::cout << "{\"fatal\":\"" << json_escape(error.what()) << "\"}\n";
         return 1;

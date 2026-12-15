@@ -1,0 +1,2 @@
+# The dashboard server (serve.py). Without these it still runs, on the local SQLite file.
+psycopg[binary]>=3.2
