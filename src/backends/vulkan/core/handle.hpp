@@ -65,6 +65,7 @@ using DescriptorPool =
 using PipelineCache = Owned<VkPipelineCache, PFN_vkDestroyPipelineCache, &vkDestroyPipelineCache>;
 using CommandPool = Owned<VkCommandPool, PFN_vkDestroyCommandPool, &vkDestroyCommandPool>;
 using Semaphore = Owned<VkSemaphore, PFN_vkDestroySemaphore, &vkDestroySemaphore>;
+using QueryPool = Owned<VkQueryPool, PFN_vkDestroyQueryPool, &vkDestroyQueryPool>;
 using BufferHandle = Owned<VkBuffer, PFN_vkDestroyBuffer, &vkDestroyBuffer>;
 using DeviceMemory = Owned<VkDeviceMemory, PFN_vkFreeMemory, &vkFreeMemory>;
 

@@ -16,6 +16,10 @@
 // Their arguments are evaluated only when a hook is listening, so building a detail string costs
 // nothing in an untraced run; without MENSURFLOW_ENABLE_TRACING they expand to nothing at all.
 // DETAIL may be used several times; the parts are joined with " · ".
+//
+// Spans measured elsewhere (a GPU's own timestamps, read back after the work finished) are handed
+// over with trace::emit(); their Event names a `lane`, so a viewer draws them on their own row
+// instead of nesting them under the host's spans.
 #pragma once
 
 #ifdef MENSURFLOW_ENABLE_TRACING
@@ -33,6 +37,7 @@
 
 namespace mensurflow::trace {
 
+// The pointers and strings of an Event are valid only during the hook call: copy what you keep.
 struct Event {
     const char* name;           // op name, e.g. "matmul"
     Device device;              // where it ran
@@ -43,11 +48,22 @@ struct Event {
     std::int64_t end_ns;
     std::string detail;      // what happened, in words (MENSURFLOW_TRACE_DETAIL); may be empty
     std::int64_t bytes = -1; // data this step moved or allocated (MENSURFLOW_TRACE_BYTES); -1: none
+    const char* lane = nullptr; // null: the calling thread; else a named row, e.g. "GPU vulkan:0"
 };
 
 using Hook = void (*)(const Event& event);
 
 inline std::atomic<Hook> hook{nullptr};
+
+// Whether anyone is collecting: backends check it before doing extra work for tracing.
+inline bool listening() { return hook.load(std::memory_order_relaxed) != nullptr; }
+
+// Hands over an event with its own start and end (steady_clock ns), e.g. from GPU timestamps.
+inline void emit(const Event& event) {
+    if (Hook h = hook.load(std::memory_order_relaxed)) {
+        h(event);
+    }
+}
 
 class Span {
   public:

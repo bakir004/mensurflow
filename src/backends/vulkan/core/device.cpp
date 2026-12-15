@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -148,6 +149,8 @@ DeviceCaps query_caps(VkPhysicalDevice device) {
     caps.max_push_constants = limits.maxPushConstantsSize;
     caps.max_storage_buffer_range = limits.maxStorageBufferRange;
     caps.subgroup_size = subgroup.subgroupSize == 0 ? 32 : subgroup.subgroupSize;
+    caps.timestamps = limits.timestampComputeAndGraphics == VK_TRUE;
+    caps.timestamp_period_ns = limits.timestampPeriod > 0 ? limits.timestampPeriod : 1.0;
     caps.unified_memory = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                           p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
 
@@ -311,6 +314,24 @@ Device::Device(const Instance& instance, const Instance::PhysicalDevice& physica
     if (instance.portability() && has_extension(available, "VK_KHR_portability_subset")) {
         extensions.push_back("VK_KHR_portability_subset");
     }
+    // Lets trace spans of GPU timestamps line up with the host's spans (stream.cpp).
+    const char* calibrate_name = nullptr;
+    if (has_extension(available, "VK_KHR_calibrated_timestamps")) {
+        extensions.push_back("VK_KHR_calibrated_timestamps");
+        calibrate_name = "vkGetCalibratedTimestampsKHR";
+    } else if (has_extension(available, "VK_EXT_calibrated_timestamps")) {
+        extensions.push_back("VK_EXT_calibrated_timestamps");
+        calibrate_name = "vkGetCalibratedTimestampsEXT";
+    }
+
+    // Timestamps also need the queue family to count them.
+    std::uint32_t family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_, &family_count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(family_count);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_, &family_count, families.data());
+    caps_.timestamp_bits =
+        queue_family_ < family_count ? families[queue_family_].timestampValidBits : 0;
+    caps_.timestamps = caps_.timestamps && caps_.timestamp_bits > 0;
 
     const float priority = 1.0f;
     auto queue = make<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
@@ -334,6 +355,10 @@ Device::Device(const Instance& instance, const Instance::PhysicalDevice& physica
     check(vkCreateDevice(physical_, &info, nullptr, &device), "vkCreateDevice");
     device_.reset(device);
     vkGetDeviceQueue(device, queue_family_, 0, &queue_);
+    if (calibrate_name != nullptr) {
+        calibrate_ = reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(
+            vkGetInstanceProcAddr(instance.handle(), calibrate_name));
+    }
 
     VkPhysicalDeviceMemoryProperties memory;
     vkGetPhysicalDeviceMemoryProperties(physical_, &memory);
@@ -368,6 +393,28 @@ Device::~Device() {
 std::shared_ptr<VulkanBuffer> Device::allocate(std::size_t bytes) {
     check_not_lost();
     return std::make_shared<VulkanBuffer>(*this, bytes);
+}
+
+bool Device::gpu_clock_now(std::uint64_t& gpu_ticks, std::int64_t& host_ns) const {
+    if (calibrate_ == nullptr) {
+        return false;
+    }
+    // Bracket the device reading with two host readings and take their middle: this avoids
+    // relying on which host clock the driver's own host domain means.
+    auto info = make<VkCalibratedTimestampInfoEXT>(VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT);
+    info.timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
+    std::uint64_t deviation = 0;
+    const auto before = std::chrono::steady_clock::now();
+    const VkResult result = calibrate_(device_.get(), 1, &info, &gpu_ticks, &deviation);
+    const auto after = std::chrono::steady_clock::now();
+    if (result != VK_SUCCESS) {
+        return false;
+    }
+    const auto ns = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    };
+    host_ns = ns(before) + (ns(after) - ns(before)) / 2;
+    return true;
 }
 
 void Device::check_not_lost() const {

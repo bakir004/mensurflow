@@ -6,6 +6,8 @@
 #include "mensurflow/trace.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -50,7 +52,7 @@ const VulkanBuffer& vulkan(const detail::Buffer& buffer) {
 
 } // namespace
 
-Stream::Stream(Device& device) : device_(device) {
+Stream::Stream(Device& device) : device_(device), gpu_lane_("GPU " + to_string(device.id())) {
     const VkDevice vk_device = device.handle();
 
     auto pool = make<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -155,6 +157,7 @@ Stream::Batch& Stream::open_batch() {
         batch = oldest->get();
     }
 
+    collect_times(*batch); // its timestamps are about to be overwritten
     check(vkResetCommandBuffer(batch->commands, 0), "vkResetCommandBuffer");
     check(vkResetDescriptorPool(vk_device, batch->descriptors.get(), 0), "vkResetDescriptorPool");
     batch->sets_used = 0;
@@ -253,6 +256,7 @@ void Stream::wait_locked(std::uint64_t value) {
     }
     const std::uint64_t now = completed();
     if (now >= value) {
+        collect_finished();
         return;
     }
     // The host blocks: this span's length is GPU time the host could not hide.
@@ -271,6 +275,7 @@ void Stream::wait_locked(std::uint64_t value) {
     }
     check(result, "vkWaitSemaphores");
     ++stats_.waits;
+    collect_finished();
 }
 
 void Stream::wait(std::uint64_t value) {
@@ -364,6 +369,7 @@ void Stream::launch(const LaunchDesc& launch) {
     MENSURFLOW_TRACE_DETAIL("recorded into batch " + std::to_string(batch.value) +
                             " (not yet running)");
     MENSURFLOW_TRACE_DETAIL(sync);
+    const int timed = time_begin(batch);
     vkCmdBindPipeline(batch.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline.get());
     vkCmdBindDescriptorSets(batch.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout.get(),
                             0, 1, &set, 0, nullptr);
@@ -372,6 +378,12 @@ void Stream::launch(const LaunchDesc& launch) {
                            launch.push_bytes, launch.push);
     }
     vkCmdDispatch(batch.commands, launch.grid.x, launch.grid.y, launch.grid.z);
+    if (timed >= 0) {
+        time_end(batch, timed, std::string("gpu:") + launch.shader->name,
+                 std::to_string(launch.grid.x) + "x" + std::to_string(launch.grid.y) + "x" +
+                     std::to_string(launch.grid.z) + " workgroups",
+                 -1);
+    }
     ++stats_.dispatches;
     ++batch.dispatches;
 }
@@ -388,7 +400,11 @@ void Stream::fill_zero(VulkanBuffer& dst, std::size_t offset, std::size_t bytes)
     MENSURFLOW_TRACE_DETAIL("vkCmdFillBuffer with zeros, recorded into batch " +
                             std::to_string(batch.value));
     MENSURFLOW_TRACE_DETAIL(sync);
+    const int timed = time_begin(batch);
     vkCmdFillBuffer(batch.commands, dst.handle(), offset, bytes, 0);
+    if (timed >= 0) {
+        time_end(batch, timed, "gpu:fill", "zeros", static_cast<std::int64_t>(bytes));
+    }
     dst.mark_used(batch.value);
     ++stats_.transfers;
     ++batch.transfers;
@@ -412,7 +428,11 @@ void Stream::copy(const VulkanBuffer& src, std::size_t src_offset, VulkanBuffer&
                             std::to_string(batch.value));
     MENSURFLOW_TRACE_DETAIL(sync);
     VkBufferCopy region{src_offset, dst_offset, bytes};
+    const int timed = time_begin(batch);
     vkCmdCopyBuffer(batch.commands, src.handle(), dst.handle(), 1, &region);
+    if (timed >= 0) {
+        time_end(batch, timed, "gpu:copy", "GPU to GPU", static_cast<std::int64_t>(bytes));
+    }
     src.mark_used(batch.value);
     dst.mark_used(batch.value);
     ++stats_.transfers;
@@ -453,7 +473,12 @@ void Stream::copy_h2d(detail::Buffer& base, std::size_t offset, const void* src,
                             std::to_string(batch.value) + " (the host does not wait)");
     MENSURFLOW_TRACE_DETAIL(sync);
     VkBufferCopy region{0, offset, bytes};
+    const int timed = time_begin(batch);
     vkCmdCopyBuffer(batch.commands, staging->buffer.get(), dst.handle(), 1, &region);
+    if (timed >= 0) {
+        time_end(batch, timed, "gpu:upload", "staging buffer -> device memory",
+                 static_cast<std::int64_t>(bytes));
+    }
     dst.mark_used(batch.value);
     ++stats_.transfers;
     ++batch.transfers;
@@ -487,7 +512,12 @@ void Stream::copy_d2h(void* dst, const detail::Buffer& base, std::size_t offset,
                             std::to_string(batch.value) + ", submit, wait, then memcpy");
     MENSURFLOW_TRACE_DETAIL(sync);
     VkBufferCopy region{offset, 0, bytes};
+    const int timed = time_begin(batch);
     vkCmdCopyBuffer(batch.commands, src.handle(), staging->buffer.get(), 1, &region);
+    if (timed >= 0) {
+        time_end(batch, timed, "gpu:readback", "device memory -> readback buffer",
+                 static_cast<std::int64_t>(bytes));
+    }
     ++stats_.transfers;
     ++batch.transfers;
     const std::uint64_t value = batch.value;
@@ -496,5 +526,136 @@ void Stream::copy_d2h(void* dst, const detail::Buffer& base, std::size_t offset,
     std::memcpy(dst, staging->mapped, bytes);
     device_.memory().release(std::move(staging), value, completed());
 }
+
+// ---- GPU timestamps ------------------------------------------------------------------------------
+
+#ifdef MENSURFLOW_ENABLE_TRACING
+
+namespace {
+constexpr std::uint32_t max_timed = 256; // commands timed per batch: two queries each
+} // namespace
+
+// MENSURFLOW_VULKAN_GPU_TIMESTAMPS=0 turns them off, to check that they do not change what they
+// measure (on MoltenVK, M3 Pro, the host's waits were the same with and without them).
+bool timestamps_wanted() {
+    static const bool wanted = [] {
+        const char* value = std::getenv("MENSURFLOW_VULKAN_GPU_TIMESTAMPS");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return wanted;
+}
+
+int Stream::time_begin(Batch& batch) {
+    if (!trace::listening() || !device_.caps().timestamps || batch.timed.size() >= max_timed ||
+        !timestamps_wanted()) {
+        return -1;
+    }
+    if (!batch.timestamps) {
+        auto info = make<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = 2 * max_timed;
+        VkQueryPool pool = VK_NULL_HANDLE;
+        check(vkCreateQueryPool(device_.handle(), &info, nullptr, &pool), "vkCreateQueryPool");
+        batch.timestamps = QueryPool(device_.handle(), pool);
+    }
+    if (batch.timed.empty()) {
+        // Queries must be reset before they are written; once per batch, on the GPU, in order.
+        vkCmdResetQueryPool(batch.commands, batch.timestamps.get(), 0, 2 * max_timed);
+    }
+    const auto slot = static_cast<std::uint32_t>(batch.timed.size());
+    batch.timed.emplace_back();
+    // After the barrier: the command can start once the earlier work it waits for is done.
+    vkCmdWriteTimestamp(batch.commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, batch.timestamps.get(),
+                        2 * slot);
+    return static_cast<int>(slot);
+}
+
+void Stream::time_end(Batch& batch, int slot, std::string name, std::string detail,
+                      std::int64_t bytes) {
+    const auto index = static_cast<std::uint32_t>(slot);
+    vkCmdWriteTimestamp(batch.commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        batch.timestamps.get(), 2 * index + 1);
+    batch.timed[index] = {std::move(name), std::move(detail), bytes};
+}
+
+void Stream::collect_times(Batch& batch) {
+    if (batch.timed.empty()) {
+        return;
+    }
+    const std::vector<Batch::Timed> timed = std::move(batch.timed);
+    batch.timed.clear();
+    // The batch has finished, but a driver may publish the results a moment after signalling the
+    // timeline (MoltenVK copies them in a completion handler), so wait for them: without WAIT_BIT
+    // about one batch in ten came back VK_NOT_READY on an M3 Pro and its spans were lost.
+    const auto count = static_cast<std::uint32_t>(2 * timed.size());
+    std::vector<std::uint64_t> ticks(count);
+    if (vkGetQueryPoolResults(device_.handle(), batch.timestamps.get(), 0, count,
+                              ticks.size() * sizeof(std::uint64_t), ticks.data(),
+                              sizeof(std::uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+        return;
+    }
+    const DeviceCaps& caps = device_.caps();
+    const std::uint64_t mask =
+        caps.timestamp_bits >= 64 ? ~0ull : (1ull << caps.timestamp_bits) - 1;
+    for (auto& t : ticks) {
+        t &= mask;
+    }
+
+    // One pair of readings "GPU clock now" and "host clock now" places every tick on the host's
+    // timeline: host = host_now - (gpu_now - tick) * period. Without calibrated timestamps, the
+    // batch's last tick is taken as "now", which is close when collected right after a wait.
+    std::uint64_t gpu_now = 0;
+    std::int64_t host_now = 0;
+    const bool calibrated = device_.gpu_clock_now(gpu_now, host_now);
+    if (!calibrated) {
+        gpu_now = *std::max_element(ticks.begin(), ticks.end());
+        host_now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+    }
+    const auto host_time = [&](std::uint64_t tick) {
+        const double behind = static_cast<double>(static_cast<std::int64_t>(gpu_now - tick));
+        return host_now - static_cast<std::int64_t>(behind * caps.timestamp_period_ns);
+    };
+    for (std::size_t i = 0; i < timed.size(); ++i) {
+        const std::uint64_t start = ticks[2 * i], end = ticks[2 * i + 1];
+        if (start == 0 || end < start) {
+            continue; // not written
+        }
+        trace::Event event{};
+        event.name = timed[i].name.c_str();
+        event.device = device_.id();
+        event.dtype = DType::F32;
+        event.start_ns = host_time(start);
+        event.end_ns = host_time(end);
+        event.detail = timed[i].detail + " · batch " + std::to_string(batch.value) +
+                       (calibrated ? "" : " · placed approximately (no calibrated timestamps)");
+        event.bytes = timed[i].bytes;
+        event.lane = gpu_lane_.c_str();
+        trace::emit(event);
+    }
+}
+
+void Stream::collect_finished() {
+    const std::uint64_t done = completed();
+    for (auto& batch : batches_) {
+        if (!batch->timed.empty() && batch->value <= done) {
+            collect_times(*batch);
+        }
+    }
+}
+
+#else
+
+int Stream::time_begin(Batch&) { return -1; }
+
+void Stream::time_end(Batch&, int, std::string, std::string, std::int64_t) {}
+
+void Stream::collect_times(Batch&) {}
+
+void Stream::collect_finished() {}
+
+#endif
 
 } // namespace mensurflow::vk

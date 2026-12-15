@@ -78,6 +78,11 @@ namespace mensurflow::vk {
     X(vkCmdPipelineBarrier)                                                                        \
     X(vkCmdCopyBuffer)                                                                             \
     X(vkCmdFillBuffer)                                                                             \
+    X(vkCreateQueryPool)                                                                           \
+    X(vkDestroyQueryPool)                                                                          \
+    X(vkCmdResetQueryPool)                                                                         \
+    X(vkCmdWriteTimestamp)                                                                         \
+    X(vkGetQueryPoolResults)                                                                       \
     X(vkQueueSubmit)                                                                               \
     X(vkCreateSemaphore)                                                                           \
     X(vkDestroySemaphore)                                                                          \

@@ -43,6 +43,9 @@ struct DeviceCaps {
     std::uint32_t max_storage_buffer_range = 1u << 27;
     std::uint32_t subgroup_size = 32; // threads that run in lockstep (a warp, a SIMD-group)
     bool unified_memory = false;      // integrated GPU: tensors live in host-visible memory
+    bool timestamps = false;          // the compute queue can write GPU timestamps
+    double timestamp_period_ns = 1;   // nanoseconds per timestamp tick
+    std::uint32_t timestamp_bits = 0; // valid low bits of a timestamp
 };
 
 // Process-wide Vulkan instance. Created by the backend at startup; null when the loader, a
@@ -121,13 +124,19 @@ class Device {
 
     void check_not_lost() const;
 
+    // One reading of the GPU's timestamp clock (in ticks) and of std::chrono::steady_clock (in ns)
+    // at the same moment, to place GPU timestamps on the host's timeline. False when the driver
+    // has no calibrated timestamps (VK_KHR/EXT_calibrated_timestamps).
+    bool gpu_clock_now(std::uint64_t& gpu_ticks, std::int64_t& host_ns) const;
+
   private:
     VkPhysicalDevice physical_;
     int index_;
     std::uint32_t queue_family_;
     DeviceCaps caps_;
     std::atomic<bool> lost_{false};
-    UniqueDevice device_; // destroyed after everything below
+    PFN_vkGetCalibratedTimestampsEXT calibrate_ = nullptr; // null without the extension
+    UniqueDevice device_;                                  // destroyed after everything below
     VkQueue queue_ = VK_NULL_HANDLE;
     std::mutex queue_mutex_;
     std::unique_ptr<MemoryPool> memory_;

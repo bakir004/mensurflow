@@ -171,6 +171,23 @@ library's. Each span records how many bytes it moved, and its *detail* text says
 | `vk::submit` | `submit_open` | The batch's dispatch and transfer counts; the timeline value it will signal |
 | `vk::wait` | `wait_locked`, only when the host blocks | The value waited for and how far the GPU had got. The span's length is GPU time the host could not hide |
 | `vk::readback` | `Stream::copy_d2h` | Submit, wait and `memcpy`, or a copy into a readback buffer |
+| `gpu:<shader>`, `gpu:upload`, `gpu:readback`, `gpu:copy`, `gpu:fill` | GPU timestamps, on the lane `GPU vulkan:<i>` | When the GPU itself ran the command, with the batch it was in |
+
+All `vk::` spans are host time. Because a dispatch is only recorded, its `vk::dispatch` span takes a
+microsecond, and the GPU's work hides inside a later `vk::wait`. The `gpu:` spans show that work directly:
+
+- **Recording.** While a collector listens, the stream writes a `vkCmdWriteTimestamp` before and after every
+  command, into a query pool that belongs to the batch.
+- **Reading.** When the batch has finished, the stream reads the timestamps (`vkGetQueryPoolResults`).
+  That happens after a wait, or before the command buffer is reused.
+- **Placing.** One pair of readings, "GPU clock now" (`VK_KHR_calibrated_timestamps`) bracketed by two
+  `steady_clock` readings, converts GPU ticks to host time. The spans therefore line up with the host's.
+- **Cost.** Without tracing compiled in, none of this exists. With tracing but no collector, it is one
+  check per command. Setting `MENSURFLOW_VULKAN_GPU_TIMESTAMPS=0` turns it off; on the M3 Pro the host's
+  waits were the same with and without it.
+
+In the GPU chain, a `gpu:matmul` span is about 250–370 µs, while the `vk::wait` around both matmuls is about
+1 ms. The difference is the driver's latency to start the work and to signal its end, not computation.
 
 The *GPU chain* program in the observability tool (`observe program --name gpu_chain`) shows the whole picture.
 Each iteration has three uploads and two dispatches recorded into one batch, with a compute → compute barrier

@@ -34,6 +34,12 @@
 // waiting on the timeline the host reads mapped memory directly. Host writes into mapped memory
 // first wait for the GPU work that uses the buffer, and vkQueueSubmit makes them visible to the
 // GPU work submitted after them.
+//
+// GPU timestamps (tracing builds only). While a trace collector is listening, every command is
+// bracketed by two vkCmdWriteTimestamp writes into the batch's query pool. Once the batch has
+// finished, the stream reads them, converts GPU ticks to the host clock with one calibrated
+// reading, and emits a "gpu:<name>" span per command on the lane "GPU vulkan:<i>". Those spans
+// are the time the GPU spent, as opposed to the host spans, which only show recording and waiting.
 #pragma once
 
 #include "backends/backend.hpp"
@@ -43,6 +49,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace mensurflow::vk {
@@ -175,6 +182,16 @@ class Stream final : public detail::Stream {
         std::uint64_t value = 0;
         std::uint32_t dispatches = 0; // commands recorded into it, for trace details
         std::uint32_t transfers = 0;
+
+        // GPU timestamps of the timed commands: command i wrote queries 2i (start), 2i + 1 (end).
+        struct Timed {
+            std::string name;
+            std::string detail;
+            std::int64_t bytes = -1;
+        };
+
+        QueryPool timestamps; // created on first use, only while tracing
+        std::vector<Timed> timed;
     };
 
     Batch& open_batch();
@@ -185,6 +202,14 @@ class Stream final : public detail::Stream {
     const char* barrier(VkCommandBuffer commands, Work next);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);
 
+    // GPU timestamps (see the top of this file). time_begin returns the command's slot, or -1 when
+    // nothing is timed (no tracing, no collector, no timestamp support, or the batch is full);
+    // time_end is then skipped. collect_times turns a finished batch's slots into trace spans.
+    int time_begin(Batch& batch);
+    void time_end(Batch& batch, int slot, std::string name, std::string detail, std::int64_t bytes);
+    void collect_times(Batch& batch);
+    void collect_finished(); // collect_times for every batch the GPU has finished
+
     Device& device_;
     CommandPool command_pool_;
     Semaphore timeline_;
@@ -193,6 +218,7 @@ class Stream final : public detail::Stream {
     std::uint64_t next_value_ = 1;
     std::uint64_t submitted_ = 0; // the value of the last submitted batch
     Work last_work_ = Work::None; // the kind of the last recorded command, in any batch
+    std::string gpu_lane_;        // "GPU vulkan:<i>": the trace row of GPU timestamp spans
     Stats stats_;
     mutable std::mutex mutex_;
 };

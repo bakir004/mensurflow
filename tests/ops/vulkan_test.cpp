@@ -14,6 +14,8 @@
 //     memory is handed out again at once
 //   - with MENSURFLOW_VULKAN_VALIDATION=1 (CTest sets it), the validation layer, including
 //     synchronization validation, reports no error
+//   - in tracing builds: GPU timestamps become "gpu:<shader>" spans on the GPU lane, in recorded
+//     order, inside the host's submit-to-wait window
 //   - CTest runs everything twice: as is, and with MENSURFLOW_VULKAN_STAGING=1, which forces the
 //     discrete-GPU path (staging buffers and transfer commands) on unified-memory machines
 //   - A and B produced on the GPU feed tiled matmul C; an independent D branch, three
@@ -26,10 +28,12 @@
 #include "core/dispatcher.hpp"
 #include "core/registry.hpp"
 #include "mensurflow/mensurflow.hpp"
+#include "mensurflow/trace.hpp"
 #include "reference/blas.hpp"
 #include "test_util.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -351,9 +355,11 @@ void test_sync_directions(Device id) {
 void test_fork_join_demo(Device id) {
     auto& gpu = vk::device(id.index);
     auto& stream = gpu.stream();
+
     struct MatmulParams {
         std::uint32_t m, n, k, a_offset, b_offset, c_offset;
     };
+
     // Shape3 is {m, n, k}. Asja's two rectangular cases, then Vedad's: a single-row A (batch-1
     // inference; 63 of the 64 tile rows are empty) with a deep K, 16 full slices plus 1.
     for (const auto& shape : {Shape3{65, 130, 17}, Shape3{129, 67, 33}, Shape3{1, 65, 257}}) {
@@ -444,6 +450,7 @@ void test_workgroup_sum(Device id) {
     auto& gpu = vk::device(id.index);
     auto& stream = gpu.stream();
     constexpr std::uint32_t workgroup_size = 64; // workgroup_sum.comp
+
     struct WorkgroupSumParams {
         std::uint32_t n;
     };
@@ -507,6 +514,65 @@ void test_lifetime(Device id) {
                   "the new owner's data");
 }
 
+#ifdef MENSURFLOW_ENABLE_TRACING
+// What the hook below saw on a GPU lane. An Event's strings are only valid during the hook call,
+// so the name is copied.
+struct GpuSpan {
+    std::string name;
+    std::int64_t start_ns, end_ns;
+};
+
+std::vector<GpuSpan> gpu_events;
+
+void on_trace_event(const trace::Event& event) {
+    if (event.lane != nullptr) {
+        gpu_events.push_back({event.name, event.start_ns, event.end_ns});
+    }
+}
+
+std::int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Two dependent dispatches, timed on the GPU while a trace hook listens.
+void test_gpu_timestamps(Device id) {
+    vk::Device& gpu = vk::device(id.index);
+    if (!gpu.caps().timestamps) {
+        std::cout << "  no GPU timestamps on this device: skipped\n";
+        return;
+    }
+    vk::Stream& stream = gpu.stream();
+    const std::uint32_t n = 1 << 20;
+    vk::DeviceBuffer a = vk::upload(gpu, make_input(n, 71));
+    vk::DeviceBuffer b = vk::allocate(gpu, n * sizeof(float));
+    vk::DeviceBuffer c = vk::allocate(gpu, n * sizeof(float));
+    stream.synchronize();
+
+    gpu_events.clear();
+    trace::hook.store(&on_trace_event);
+    const std::int64_t before = steady_ns();
+    record_axpby(stream, *a, *a, *b, n, 1.0f, 1.0f); // B = 2A
+    record_axpby(stream, *b, *a, *c, n, 1.0f, 1.0f); // C = B + A, after B
+    vk::submit(stream).wait();
+    const std::int64_t after = steady_ns();
+    trace::hook.store(nullptr);
+
+    test::require(gpu_events.size() == 2,
+                  "one GPU span per dispatch (got " + std::to_string(gpu_events.size()) + ")");
+    for (const GpuSpan& e : gpu_events) {
+        test::require(e.name == "gpu:axpby", "GPU span named after its shader");
+        test::require(e.end_ns > e.start_ns, "a GPU span has a duration");
+        // Calibration error is far below a millisecond; allow that much slack.
+        test::require(e.start_ns >= before - 1000000 && e.end_ns <= after + 1000000,
+                      "GPU spans fall inside the host's submit-to-wait window");
+    }
+    test::require(gpu_events[1].start_ns >= gpu_events[0].start_ns,
+                  "the dependent dispatch starts after the first");
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -563,6 +629,9 @@ int main(int argc, char** argv) {
             test_fork_join_demo(device);
             test_workgroup_sum(device);
             test_lifetime(device);
+#ifdef MENSURFLOW_ENABLE_TRACING
+            test_gpu_timestamps(device);
+#endif
         }
         if (tested == 0) {
             test::require(mode == Mode::All && !require_validation,
