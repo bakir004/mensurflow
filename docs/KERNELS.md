@@ -30,6 +30,26 @@ bit-identical CPU/GPU reductions.
 
 ## Current implementation status
 
+### GPU matrix family
+
+| Operation | CUDA | Vulkan |
+|---|---|---|
+| `matmul` | cuBLAS SGEMM; row/column-major views read directly, other strides packed on device | Existing tunable tiled shader for contiguous inputs; tiled strided path for views |
+| `gemm` | Matrix family owns alpha/beta and optional C; no separate scaling kernel required | Tiled shader with alpha/beta epilogue and strided C |
+| `gemm_strided_batched` | One cuBLAS strided-batched call for regular batches; per-matrix device fallback for irregular layouts | One tiled dispatch per matrix; arbitrary batch broadcasting and input strides |
+
+F32 forward execution only on GPUs; the existing autograd engine remains CPU-only.
+The matrix family accepts empty products, offsets, transposes, sliced/expanded
+views, and optional broadcast C for batched GEMM. CUDA retains matrix buffers and
+packing workspace until its completion event; Vulkan uses stream-owned bindings.
+No intermediate host packing/readback is needed for these operations. The
+`gpu_matrix_test` target checks scalar references on every available supported
+backend; `--require-gpus` requires both CUDA and Vulkan instead of skipping them.
+See the [matrix handoff](benchmarks/asja-rtx3060-matrix-2026-12-19.md) for local
+verification, measurements and limitations.
+
+### CPU, CUDA and Metal operation table
+
 What exists today. Operations take `Tensor`s (`mensurflow::` namespace; arithmetic uses float32) and an
 optional `Execution` (`CPU`, `GPU`, or `Auto`, which picks the CPU for now) that tells the
 dispatcher where to run. CPU kernels are in

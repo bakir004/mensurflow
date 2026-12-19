@@ -2,12 +2,14 @@
 // calls the runtime and cuBLAS APIs, so it builds without nvcc.
 // Registered only when CMake found the CUDA Toolkit (MENSURFLOW_HAS_CUDA).
 #include "backends/backend.hpp"
+#include "backends/cuda/matrix.hpp"
 
 #include "core/dispatcher.hpp"
 #include "core/registry.hpp"
 #include "core/tensor_access.hpp"
 
 #include <climits>
+#include <deque>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <mutex>
@@ -76,6 +78,9 @@ class CudaStream final : public Stream {
 
     ~CudaStream() override {
         cudaSetDevice(device_);
+        cudaStreamSynchronize(stream_);
+        for (auto& p : pending_) cudaEventDestroy(p.event);
+        pending_.clear();
         cublasDestroy(cublas_);
         cudaStreamDestroy(stream_);
     }
@@ -89,6 +94,26 @@ class CudaStream final : public Stream {
     cublasHandle_t cublas() const { return cublas_; }
 
     cudaStream_t raw() const { return stream_; }
+
+    void retain(std::vector<Tensor> tensors) {
+        while (!pending_.empty()) {
+            const auto status = cudaEventQuery(pending_.front().event);
+            if (status == cudaErrorNotReady) break;
+            check(status, "cudaEventQuery");
+            check(cudaEventDestroy(pending_.front().event), "cudaEventDestroy");
+            pending_.pop_front();
+        }
+        cudaEvent_t event = nullptr;
+        try {
+            check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "cudaEventCreate");
+            check(cudaEventRecord(event, stream_), "cudaEventRecord");
+            pending_.push_back({event, std::move(tensors)});
+        } catch (...) {
+            cudaStreamSynchronize(stream_);
+            if (event) cudaEventDestroy(event);
+            throw;
+        }
+    }
 
     void copy_h2d(Buffer& dst, std::size_t offset, const void* src, std::size_t bytes) override {
         activate();
@@ -109,12 +134,16 @@ class CudaStream final : public Stream {
     void synchronize() override {
         activate();
         check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize");
+        for (auto& p : pending_) check(cudaEventDestroy(p.event), "cudaEventDestroy");
+        pending_.clear();
     }
 
   private:
     int device_;
     cudaStream_t stream_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
+    struct Pending { cudaEvent_t event; std::vector<Tensor> tensors; };
+    std::deque<Pending> pending_;
 };
 
 // Ops have already checked shapes and made inputs contiguous, so n and the stride-1 increments
@@ -196,6 +225,20 @@ void mul_kernel(const OpArgs& args, Stream& stream) {
           "cublasSdgmm");
 }
 
+void matrix_kernel(const OpArgs& args, Stream& stream) {
+    auto& s = static_cast<CudaStream&>(stream);
+    s.activate();
+    auto keep = cuda_matrix(args, s.cublas(), s.raw());
+    try {
+        keep.insert(keep.end(), args.inputs.begin(), args.inputs.end());
+        keep.insert(keep.end(), args.outputs.begin(), args.outputs.end());
+        s.retain(std::move(keep));
+    } catch (...) {
+        cudaStreamSynchronize(s.raw());
+        throw;
+    }
+}
+
 class CudaBackend final : public Backend {
   public:
     CudaBackend() {
@@ -233,6 +276,8 @@ class CudaBackend final : public Backend {
         dispatcher.register_kernel({OpId::Add, DeviceType::CUDA, DType::F32}, add_kernel);
         dispatcher.register_kernel({OpId::Sub, DeviceType::CUDA, DType::F32}, sub_kernel);
         dispatcher.register_kernel({OpId::Mul, DeviceType::CUDA, DType::F32}, mul_kernel);
+        dispatcher.register_kernel({OpId::Matmul, DeviceType::CUDA, DType::F32}, matrix_kernel);
+        dispatcher.register_kernel({OpId::GemmBatched, DeviceType::CUDA, DType::F32}, matrix_kernel);
         // No Div: cuBLAS cannot divide elementwise. A call reports NotImplemented until a
         // dedicated CUDA kernel exists.
     }

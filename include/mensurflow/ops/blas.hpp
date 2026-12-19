@@ -70,14 +70,16 @@ Tensor ger(float alpha, const Tensor& x, const Tensor& y, const Tensor* a = null
            Execution execution = Execution::Auto);
 
 // Matrix product of a [M, K] and a [K, N] tensor, giving a new contiguous [M, N] tensor on the same
-// device. Both inputs must have the same dtype and device. Transposed or sliced views are accepted
-// and made contiguous first. An empty M or N gives an empty result; K == 0 gives zeros.
-// Only float32, on the CPU and on Metal; a CUDA device reports NotImplemented.
+// device. Both inputs must have the same dtype and device. Transposed or sliced views are accepted.
+// CPU, CUDA and Vulkan read strides (CUDA packs unusual layouts on device); Metal packs first.
+// An empty M or N gives an empty result; K == 0 gives zeros.
+// Only float32, on CPU, CUDA, Vulkan and Metal.
 // Throws invalid_argument for non-2-D inputs, mismatched inner dimensions, dtypes or devices.
 Tensor matmul(const Tensor& a, const Tensor& b, Execution execution = Execution::Auto);
 
 // General matrix multiply. Computes alpha * op(a) * op(b) + beta * c, where c is optional and
-// defaults to zero. The result is always a new contiguous tensor.
+// defaults to zero. The result is always a new contiguous tensor. CUDA and Vulkan own their
+// alpha/beta epilogues, so this operation needs no separate GPU scaling/addition kernels.
 Tensor gemm(const Tensor& a, const Tensor& b, float alpha = 1.0f, const Tensor* c = nullptr,
             float beta = 0.0f, bool transpose_a = false, bool transpose_b = false,
             Execution execution = Execution::Auto);
@@ -89,7 +91,9 @@ Tensor gemm(const Tensor& a, const Tensor& b, float alpha = 1.0f, const Tensor* 
 // [batch..., M, N] tensor. c is optional and must broadcast to the result's shape; beta needs a c.
 // Transposed, sliced and expanded inputs are read in place. With the defaults this is a batched
 // matmul (torch.matmul / torch.bmm). Parallel over the batch or within each matrix, whichever
-// suits the shapes. Only float32, and only on the CPU so far.
+// suits the shapes. Float32 on CPU, CUDA and Vulkan. CUDA uses strided-batched cuBLAS for regular
+// batches and a device-packing/per-matrix fallback otherwise. Vulkan records one tiled dispatch
+// per matrix; broadcasts and views are read directly without host packing.
 // Not differentiable yet.
 // Throws invalid_argument for inputs below 2-D, mismatched inner dimensions, batch shapes that do
 // not broadcast, a c that does not broadcast to the result, beta without c, or mixed dtypes or

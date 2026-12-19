@@ -203,7 +203,7 @@ Tensor matmul(const Tensor& a, const Tensor& b, Execution execution) {
     if (m == 0 || n == 0) {
         return out; // empty result, nothing to compute
     }
-    if (k == 0) {
+    if (k == 0 && a.device().type != DeviceType::CUDA && a.device().type != DeviceType::Vulkan) {
         // The sum over no products is zero everywhere.
         const std::vector<std::byte> zeros(out.nbytes());
         return Tensor::from_host(zeros.data(), {m, n}, a.dtype(), a.device());
@@ -211,9 +211,9 @@ Tensor matmul(const Tensor& a, const Tensor& b, Execution execution) {
 
     // The CPU kernel reads its inputs with any strides (its packing step walks every element once
     // anyway), so a transposed or sliced view goes through as it is; the backward pass below is made
-    // of such views, and copying them would cost as much as the multiplication. The kernels of other
-    // devices read flat row-major memory, so those inputs are made contiguous first.
-    const bool reads_strides = a.device().type == DeviceType::CPU;
+    // of such views, and copying them would cost as much as the multiplication.
+    // CUDA and Vulkan also consume strides; Metal still needs contiguous inputs.
+    const bool reads_strides = a.device().type != DeviceType::Metal;
     const Tensor x = reads_strides || a.is_contiguous() ? a : a.contiguous();
     const Tensor y = reads_strides || b.is_contiguous() ? b : b.contiguous();
     detail::dispatch(detail::OpId::Matmul, {{x, y}, {out}}, execution);
@@ -241,6 +241,15 @@ Tensor gemm(const Tensor& a, const Tensor& b, float alpha, const Tensor* c, floa
     if (a.device() != b.device() || (c != nullptr && c->device() != a.device())) {
         throw std::invalid_argument("gemm: tensors are on different devices");
     }
+    // GPU matrix backends own the epilogue; do not depend on unrelated elementwise kernels.
+    if ((a.device().type == DeviceType::CUDA || a.device().type == DeviceType::Vulkan) &&
+        !a.requires_grad() && !b.requires_grad() && (c == nullptr || !c->requires_grad())) {
+        const Shape expected{a.size(transpose_a ? 1 : 0), b.size(transpose_b ? 0 : 1)};
+        if (c != nullptr && c->shape() != expected) {
+            throw std::invalid_argument("gemm: c shape does not match result");
+        }
+        return gemm_strided_batched(a, b, alpha, c, beta, transpose_a, transpose_b, execution);
+    }
     const Tensor left = transpose_a ? a.transpose(0, 1) : a;
     const Tensor right = transpose_b ? b.transpose(0, 1) : b;
     Tensor result = matmul(left, right, execution);
@@ -252,7 +261,7 @@ Tensor gemm(const Tensor& a, const Tensor& b, float alpha, const Tensor* c, floa
             throw std::invalid_argument("gemm: c shape does not match result");
         }
         if (beta != 0.0f) {
-            result = add(result, scal(beta, c->view({c->numel()}), execution).view(c->shape()),
+            result = add(result, mul(*c, Tensor::full({}, beta, DType::F32, c->device()), execution),
                          execution);
         }
     } else if (beta != 0.0f) {
@@ -358,7 +367,10 @@ Tensor gemm_strided_batched(const Tensor& a, const Tensor& b, float alpha, const
                                         to_string(out_shape));
         }
         if (beta != 0.0f) {
-            initial = c->expand(out_shape).contiguous();
+            initial = c->expand(out_shape);
+            if (a.device().type != DeviceType::CUDA && a.device().type != DeviceType::Vulkan) {
+                initial = initial.contiguous();
+            }
         }
     }
 
@@ -366,7 +378,7 @@ Tensor gemm_strided_batched(const Tensor& a, const Tensor& b, float alpha, const
     if (out.numel() == 0) {
         return out;
     }
-    if (k == 0) {
+    if (k == 0 && a.device().type != DeviceType::CUDA && a.device().type != DeviceType::Vulkan) {
         // No products: the result is beta * c, or zeros.
         if (initial.defined()) {
             return scal(beta, initial.view({initial.numel()}), execution).view(out_shape);

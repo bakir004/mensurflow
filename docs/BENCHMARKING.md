@@ -1,5 +1,16 @@
 # How we write benchmarks
 
+`gpu_matrix_benchmark` compares the F32 matrix family across available CPU, CUDA
+and Vulkan backends. It uses three warm-ups and nine samples per round, three
+rounds, and prints CSV with every sample, median/minimum/maximum and GFLOP/s.
+CPU caps are 1/12/24 (for the original 5900X run); adjust them when porting to a
+different host. Inputs are already resident. Timings include public API output
+allocation, dispatch and synchronized one-element readback; output destruction
+is outside the timed interval. They are wall latency, not GPU timestamp duration.
+CUDA is the cuBLAS-backed reference path. Run benchmark processes sequentially,
+with validation disabled, after correctness checks. See
+[the matrix report](benchmarks/asja-rtx3060-matrix-2026-12-19.md).
+
 Every benchmark in this repository uses the same harness (`benchmarks/bench.hpp`), measures the same
 way, and prints the same table, so numbers written by different people on different machines can be
 put next to each other. This page is the rulebook. Results live in [BENCHMARKS.md](BENCHMARKS.md).

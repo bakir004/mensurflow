@@ -1,0 +1,8 @@
+matrix contract on cpu:0
+matrix contract on cuda:0
+gpu_matrix_test.exe : gpu_matrix_test FAILED: synchronization validation required
+At line:2 char:201
++ ...  $env:PATH; & ./build-gpu-matrix/Release/gpu_matrix_test.exe --requir ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (gpu_matrix_test...dation required:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError

@@ -5,6 +5,7 @@
 // can search the shapes like those of the Metal and CPU matmuls.
 #include "backends/vulkan/kernel.hpp"
 #include "backends/vulkan/ops/ops.hpp"
+#include "backends/matrix_batch.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -52,10 +53,64 @@ std::string problem(const MatmulConfig& c, const DeviceCaps& caps) {
     return {};
 }
 
+struct GemmParams {
+    std::uint32_t m, n, k, a_offset, b_offset, c_offset;
+    std::uint32_t a_row, a_col, b_row, b_col;
+    std::uint32_t initial_offset, initial_row, initial_col;
+    float alpha, beta;
+};
+
+void check_address(const Tensor& t) {
+    std::int64_t lo = t.offset(), hi = lo;
+    for (int d = 0; d < t.dim(); ++d) {
+        const auto extent = (t.size(d) - 1) * t.strides()[d];
+        lo += std::min<std::int64_t>(extent, 0);
+        hi += std::max<std::int64_t>(extent, 0);
+    }
+    if (t.numel() != 0) { u32(lo); u32(hi); }
+}
+
+void gemm_kernel(const detail::OpArgs& args, detail::Stream& stream) {
+    MatmulConfig config;
+    if (args.tuning.size == 5) {
+        const auto& v = args.tuning.values;
+        config = {v[0], v[1], v[2], v[3], v[4]};
+    }
+    if (const auto why = problem(config, device_of(stream).caps()); !why.empty()) {
+        throw std::invalid_argument("Vulkan gemm: " + why);
+    }
+    detail::matrix_batches(args, [&](const Tensor& a, const Tensor& b,
+                                     const Tensor& initial, const Tensor& c) {
+        for (const Tensor* t : {&a, &b, &c}) check_address(*t);
+        if (initial.defined()) check_address(initial);
+        // check_address proves every final address fits the shader's 32-bit indexing.
+        const auto stride = [](const Tensor& t, int d) {
+            return static_cast<std::uint32_t>(t.strides()[d]);
+        };
+        const GemmParams p{u32(a.size(0)), u32(b.size(1)), u32(a.size(1)),
+            offset(a), offset(b), offset(c), stride(a, 0), stride(a, 1),
+            stride(b, 0), stride(b, 1), initial.defined() ? offset(initial) : 0,
+            initial.defined() ? stride(initial, 0) : 0,
+            initial.defined() ? stride(initial, 1) : 0, args.alpha,
+            initial.defined() ? args.beta : 0.0f};
+        // Empty K and beta=0 still need valid descriptors, though those bindings are unread.
+        launch(stream, shaders::gemm, groups_2d(a.size(0), b.size(1), config.bm, config.bn),
+            {in(a.numel() ? a : c), in(b.numel() ? b : c), out(c),
+             in(initial.defined() ? initial : c)}, p,
+            {u32(threads(config)), u32(config.bm), u32(config.bn), u32(config.bk),
+             u32(config.tm), u32(config.tn)});
+    });
+}
+
 void matmul_kernel(const detail::OpArgs& args, detail::Stream& stream) {
     const Tensor& a = args.inputs[0];
     const Tensor& b = args.inputs[1];
     const Tensor& c = args.outputs[0];
+
+    if (!a.is_contiguous() || !b.is_contiguous() || a.size(1) == 0) {
+        gemm_kernel(args, stream);
+        return;
+    }
 
     MatmulConfig config;
     if (args.tuning.size ==
@@ -128,6 +183,8 @@ void register_matmul(detail::Dispatcher& dispatcher, const DeviceCaps& device_li
     limits = device_limits;
     const detail::KernelKey key{detail::OpId::Matmul, DeviceType::Vulkan, DType::F32};
     dispatcher.register_kernel(key, matmul_kernel);
+    dispatcher.register_kernel({detail::OpId::GemmBatched, DeviceType::Vulkan, DType::F32},
+                               gemm_kernel);
     dispatcher.register_tunable(key, matmul_tunable());
 }
 
