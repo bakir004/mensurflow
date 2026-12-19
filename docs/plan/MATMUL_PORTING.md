@@ -184,6 +184,35 @@ the packed GEMM driver builds on 64-bit ARM with an 8x12 NEON kernel
    results and the reproduce commands.
 ```
 
+### Bakir, round 2 (after the first run)
+
+The first run is in `docs/benchmarks/bakir-m3pro-2026-12-02.md`. Since then main has NEON
+versions of the one-row and narrow paths, a new thread count for one-row products, and a warm-up
+in the shapes benchmark (MATMUL_OPTIMIZATION.md section 32). None of it has been timed on ARM.
+**Plugged in this time.**
+
+```text
+You are working on the mensurflow repository. Read docs/plan/MATMUL_PORTING.md ("Rules") and
+docs/MATMUL_OPTIMIZATION.md section 32 first. My machine: Apple M3 Pro, macOS, plugged in.
+
+1. Branch perf/bakir-m3pro-2 from the latest main. Keep the build of the commit before the NEON
+   special paths (git worktree at the parent of the commit that adds gemm_special_neon.hpp,
+   separate build folder) as "old". Build both Release with OpenBLAS; run all tests on the new one.
+2. Check the warm-up explanation first. On the new build only:
+     gemm_shapes_openblas_benchmark threads=1,5,11 rounds=3 only=2,3,8,22 warm=0
+     gemm_shapes_openblas_benchmark threads=1,5,11 rounds=3 only=2,3,8,22 warm=100
+   If warm=100 brings 64 x 512 x 784 near the tuner's numbers (about 390 GFLOP/s on 5 threads),
+   say so; if not, find out what does (longer warm=, settle=0) before the next step.
+3. Old vs new, alternated twice (new, old, new, old), all 25 shapes, threads=1,5,11 rounds=3.
+   Report per shape new/old and new/OpenBLAS, and in particular 1 x 512 x 784 (one row) and
+   64 x 10 x 512 (narrow) against the first run.
+4. NEON packers (plan step 5c): pack_a for 8-row panels and pack_b for 12-column panels in
+   gemm_pack.hpp under #if defined(__aarch64__), checked with gemm_pack_test, timed with
+   gemm_pack_benchmark and by an alternated A/B of the shapes benchmark. ARM only.
+5. The tuner again into docs/benchmarks/tuning/bakir-m3pro-<date>.txt with retune=1.
+6. Write docs/benchmarks/bakir-m3pro-<date>.md with all tables and push the branch.
+```
+
 ## Vedad: Ryzen 5 5500 (Zen 3, 6 cores, one L3)
 
 The same AVX2 kernel and settings as the 5900X, but one chiplet and half the cores. Settings that

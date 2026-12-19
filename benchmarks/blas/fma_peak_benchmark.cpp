@@ -8,6 +8,20 @@
 //           busy; more than 14 (16 registers minus the two FMA inputs) would spill.
 //   part 2: 12 accumulators on 1, 2, 4, ... threads. Shows how the rate scales over physical cores
 //           and what the second SMT thread of a core adds.
+//
+// AVX2 exists only on x86-64: on other machines (the Apple silicon CI runner) the program says so
+// and exits.
+#if !(defined(__x86_64__) || defined(_M_X64))
+
+#include <cstdio>
+
+int main() {
+    std::printf("fma_peak_benchmark measures AVX2 FMAs: not available on this architecture\n");
+    return 0;
+}
+
+#else
+
 #include "bench.hpp"
 
 #include "backends/cpu/affinity.hpp"
@@ -169,3 +183,5 @@ int main(int argc, char** argv) {
     cpu::set_max_threads(max);
     return 0;
 }
+
+#endif

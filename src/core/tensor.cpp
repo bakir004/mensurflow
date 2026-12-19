@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace mensurflow {
 
@@ -105,6 +107,38 @@ Tensor record_view(Tensor view, const Tensor& parent, Backward backward) {
             detail::autograd::propagate(parent, backward(gradient));
         });
     return view;
+}
+
+// The last element a strided layout reaches, relative to its offset (0 for an empty one).
+std::int64_t reach(const Shape& shape, const Strides& strides) {
+    std::int64_t last = 0;
+    for (std::size_t d = 0; d < shape.size(); ++d) {
+        if (shape[d] == 0) {
+            return 0;
+        }
+        last += (shape[d] - 1) * strides[d];
+    }
+    return last;
+}
+
+// Whether two elements of a layout can share memory (the test of cpu::strided_add): sorted by
+// stride, each stride of a dimension longer than 1 must exceed what the smaller ones reach.
+bool overlapping(const Shape& shape, const Strides& strides) {
+    std::vector<std::pair<std::int64_t, std::int64_t>> dims;
+    for (std::size_t d = 0; d < shape.size(); ++d) {
+        if (shape[d] > 1) {
+            dims.emplace_back(strides[d] < 0 ? -strides[d] : strides[d], shape[d]);
+        }
+    }
+    std::sort(dims.begin(), dims.end());
+    std::int64_t covered = 0;
+    for (const auto& [stride, size] : dims) {
+        if (stride <= covered) {
+            return true;
+        }
+        covered += (size - 1) * stride;
+    }
+    return false;
 }
 
 } // namespace
@@ -538,6 +572,64 @@ Tensor Tensor::unsqueeze(int d) const {
                        [parent_shape](const Tensor& gradient) {
                            return gradient.contiguous().view(parent_shape);
                        });
+}
+
+Tensor Tensor::as_strided(const Shape& shape, const Strides& strides,
+                          std::int64_t storage_offset) const {
+    require_defined();
+    validate_shape(shape);
+    if (strides.size() != shape.size()) {
+        throw std::invalid_argument("as_strided: " + std::to_string(strides.size()) +
+                                    " strides for shape " + to_string(shape));
+    }
+    for (const std::int64_t stride : strides) {
+        if (stride < 0) {
+            throw std::invalid_argument("as_strided: strides must be non-negative, got " +
+                                        std::to_string(stride));
+        }
+    }
+    if (storage_offset < -1) {
+        throw std::invalid_argument(
+            "as_strided: storage_offset must be non-negative (or -1), got " +
+            std::to_string(storage_offset));
+    }
+    const std::int64_t offset = storage_offset == -1 ? offset_ : storage_offset;
+    const auto capacity = static_cast<std::int64_t>(storage_->nbytes / itemsize());
+    const std::int64_t last = offset + reach(shape, strides);
+    if (mensurflow::numel(shape) > 0 ? last >= capacity : offset > capacity) {
+        throw std::invalid_argument("as_strided: shape " + to_string(shape) +
+                                    " with these strides at offset " + std::to_string(offset) +
+                                    " reaches element " + std::to_string(last) +
+                                    " of an allocation of " + std::to_string(capacity));
+    }
+    Tensor view = make_view(offset, shape, strides);
+    if (!requires_grad() || !detail::autograd::enabled()) {
+        return view;
+    }
+    if (overlapping(shape_, strides_)) {
+        throw std::invalid_argument("as_strided: cannot pass a gradient to a tensor whose elements "
+                                    "overlap (an expanded view); call contiguous() first");
+    }
+    // The gradient is added into a buffer covering both layouts in the allocation, and this
+    // tensor's elements are read back out of it through its own strides.
+    const Shape parent_shape = shape_;
+    const Strides parent_strides = strides_;
+    const std::int64_t parent_offset = offset_;
+    const std::int64_t parent_last = offset_ + reach(shape_, strides_);
+    const bool empty = mensurflow::numel(shape) == 0 || numel() == 0;
+    return record_view(
+        std::move(view), *this,
+        [parent_shape, parent_strides, parent_offset, parent_last, offset, last, strides,
+         empty](const Tensor& gradient) {
+            if (empty) {
+                return Tensor::zeros(parent_shape, DType::F32, gradient.device());
+            }
+            const std::int64_t lo = std::min(offset, parent_offset);
+            const std::int64_t hi = std::max(last, parent_last) + 1;
+            const Tensor buffer =
+                detail::autograd::strided_gradient(gradient, hi - lo, offset - lo, strides);
+            return buffer.as_strided(parent_shape, parent_strides, parent_offset - lo).contiguous();
+        });
 }
 
 Tensor Tensor::view(Shape shape) const {

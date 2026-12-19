@@ -1,10 +1,14 @@
 // Tests the autograd graph itself: an intermediate tensor used by several later ops (x * x, a
 // residual connection, a diamond of views) must pass the sum of all its gradients upstream, which
 // needs backward in topological order. Also: long chains (no recursion), branches that need no
-// gradient, repeated passes accumulating into leaves, and the gelu / silu nodes against their
-// backward kernels and finite differences.
+// gradient, repeated passes accumulating into leaves, the gelu / silu nodes against their
+// backward kernels and finite differences, and (2026-12-01 plan) the leaky_relu / elu / softplus
+// backward kernels and nodes against their formulas, finite differences and PyTorch's gradients
+// (tests/reference/shape_nd_torch.hpp).
+#include "backends/cpu/threads.hpp"
 #include "gradient_check.hpp"
 #include "mensurflow/mensurflow.hpp"
+#include "reference/shape_nd_torch.hpp"
 #include "test_util.hpp"
 
 #include <cmath>
@@ -171,6 +175,89 @@ void test_gelu_silu_nodes() {
     }
 }
 
+// leaky_relu, elu and softplus record nodes that run their backward kernels: the same bits as the
+// explicit calls at every thread count, the derivative formulas (computed here in double),
+// finite differences away from the kinks, and torch's gradients at the kinks, NaN and infinities.
+void test_leaky_elu_softplus_nodes() {
+    namespace cpu = mensurflow::cpu;
+    const int all_threads = cpu::max_threads();
+    const std::int64_t n = 70000; // above the elementwise cutoff, so the kernels run in parallel
+    const std::vector<float> values = test::random_values(n, 9, -6.0f, 6.0f);
+    const std::vector<float> weights = test::random_values(n, 10);
+    const Tensor w = Tensor::from_vector(weights, {n});
+    const float slope = 0.1f, alpha = 1.5f, beta = 2.0f, threshold = 1.0f;
+    const auto forward = [&](int variant, const Tensor& input) {
+        return variant == 0 ? leaky_relu(input, slope)
+                            : (variant == 1 ? elu(input, alpha) : softplus(input, beta, threshold));
+    };
+    const auto backward = [&](int variant, const Tensor& input, const Tensor& gradient) {
+        return variant == 0 ? leaky_relu_backward(input, gradient, slope)
+                            : (variant == 1 ? elu_backward(input, gradient, alpha)
+                                            : softplus_backward(input, gradient, beta, threshold));
+    };
+    const auto derivative = [&](int variant, double v) {
+        if (variant == 0) {
+            return v > 0.0 ? 1.0 : static_cast<double>(slope);
+        }
+        if (variant == 1) {
+            return v <= 0.0 ? alpha * std::exp(v) : 1.0;
+        }
+        return beta * v > threshold ? 1.0 : 1.0 / (1.0 + std::exp(-beta * v));
+    };
+    for (const int variant : {0, 1, 2}) {
+        const std::string name = variant == 0 ? "leaky_relu" : (variant == 1 ? "elu" : "softplus");
+        Tensor x = leaf(values, {n});
+        sum(mul(forward(variant, x), w)).backward();
+        const std::vector<float> explicit_call = backward(variant, x, w).to_vector<float>();
+        test::require(test::matches_f32(x.grad().to_vector<float>(), explicit_call),
+                      name + " node matches its backward kernel");
+        for (const int threads : {1, 2, 3}) {
+            cpu::set_max_threads(threads);
+            test::require(
+                test::matches_f32(backward(variant, x, w).to_vector<float>(), explicit_call),
+                name + " backward threads=" + std::to_string(threads));
+        }
+        cpu::set_max_threads(all_threads);
+        std::vector<double> want(static_cast<std::size_t>(n));
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            want[i] = derivative(variant, values[i]) * weights[i];
+        }
+        test::require_close(explicit_call, want, 1e-6, 1e-5, name + " formula");
+
+        // Finite differences on values away from the kinks (0, and softplus's threshold 0.5).
+        std::vector<float> small, small_weights;
+        for (std::size_t i = 0; small.size() < 64; ++i) {
+            if (std::abs(values[i]) > 0.05f && std::abs(values[i] - 0.5f) > 0.05f) {
+                small.push_back(values[i]);
+                small_weights.push_back(weights[i]);
+            }
+        }
+        Tensor y = leaf(small, {64});
+        sum(mul(forward(variant, y), Tensor::from_vector(small_weights, {64}))).backward();
+        const auto numeric = test::numeric_gradient(
+            [&](const std::vector<float>& v) {
+                return forward(variant, Tensor::from_vector(v, {64})).to_vector<float>();
+            },
+            small, small_weights, 1e-2f);
+        test::require_close(y.grad().to_vector<float>(), numeric, 2e-3, 2e-3,
+                            name + " finite differences");
+    }
+    // torch at 0, -0, the softplus threshold, NaN and both infinities.
+    namespace tr = torch_nd_reference;
+    const auto count = static_cast<std::int64_t>(tr::act_x.size());
+    const std::vector<const std::vector<float>*> answers{&tr::leaky_relu_grad, &tr::elu_grad,
+                                                         &tr::softplus_grad};
+    for (const int variant : {0, 1, 2}) {
+        Tensor x = leaf(tr::act_x, {count});
+        sum(mul(forward(variant, x), Tensor::from_vector(tr::act_upstream, {count}))).backward();
+        test::require_close(x.grad().to_vector<float>(),
+                            *answers[static_cast<std::size_t>(variant)], 1e-6, 1e-6,
+                            "activation gradient " + std::to_string(variant) + " vs torch");
+    }
+    test::require_throws<std::invalid_argument>([&] { (void)softplus_backward(w, w, 0.0f); },
+                                                "softplus_backward with beta 0");
+}
+
 } // namespace
 
 int main() {
@@ -183,5 +270,6 @@ int main() {
     failed += test::run("branch without gradient", test_branch_without_gradient);
     failed += test::run("repeated passes accumulate", test_repeated_passes_accumulate);
     failed += test::run("gelu and silu nodes", test_gelu_silu_nodes);
+    failed += test::run("leaky_relu, elu and softplus nodes", test_leaky_elu_softplus_nodes);
     return failed == 0 ? 0 : 1;
 }

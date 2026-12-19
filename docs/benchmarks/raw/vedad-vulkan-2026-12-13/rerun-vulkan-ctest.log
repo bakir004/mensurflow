@@ -1,0 +1,61 @@
+﻿# 2026-12-13T18:26:27.0102529+01:00  commit 173ef31
+UpdateCTestConfiguration  from :C:/Users/Windows/Documents/GitHub/mensurflow/build-vulkan-asja/DartConfiguration.tcl
+Test project C:/Users/Windows/Documents/GitHub/mensurflow/build-vulkan-asja
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 57
+    Start 57: vulkan_test
+
+57: Test command: C:\Users\Windows\Documents\GitHub\mensurflow\build-vulkan-asja\Release\vulkan_test.exe
+57: Working Directory: C:/Users/Windows/Documents/GitHub/mensurflow/build-vulkan-asja
+57: Environment variables: 
+57:  MENSURFLOW_VULKAN_VALIDATION=1
+57: Test timeout computed to be: 10000000
+57: vulkan:0: AMD Radeon RX 5700 (validation + sync validation on), staging transfers
+57: fork_join shape=65x130x17 tile=64x64x16 D=1003 C=PASS D=PASS
+57:   uploads: transfers=6 submits=0 waits=0
+57:   recording: dispatches=4 submits=0 waits=0 transfers=0
+57:   flush: submits=1 waits=0 completion=61 cpu_reference_after_flush=PASS
+57:   result phase: transfers=2 submits=2 waits=3 validation_errors=0
+57: fork_join shape=129x67x33 tile=64x64x16 D=1003 C=PASS D=PASS
+57:   uploads: transfers=6 submits=0 waits=0
+57:   recording: dispatches=4 submits=0 waits=0 transfers=0
+57:   flush: submits=1 waits=0 completion=64 cpu_reference_after_flush=PASS
+57:   result phase: transfers=2 submits=2 waits=3 validation_errors=0
+57: vulkan_test passed
+1/2 Test #57: vulkan_test ......................   Passed    3.27 sec
+test 58
+    Start 58: vulkan_test_staging
+
+58: Test command: C:\Users\Windows\Documents\GitHub\mensurflow\build-vulkan-asja\Release\vulkan_test.exe
+58: Working Directory: C:/Users/Windows/Documents/GitHub/mensurflow/build-vulkan-asja
+58: Environment variables: 
+58:  MENSURFLOW_VULKAN_VALIDATION=1
+58:  MENSURFLOW_VULKAN_STAGING=1
+58: Test timeout computed to be: 10000000
+58: vulkan:0: AMD Radeon RX 5700 (validation + sync validation on), staging transfers
+58: fork_join shape=65x130x17 tile=64x64x16 D=1003 C=PASS D=PASS
+58:   uploads: transfers=6 submits=0 waits=0
+58:   recording: dispatches=4 submits=0 waits=0 transfers=0
+58:   flush: submits=1 waits=0 completion=61 cpu_reference_after_flush=PASS
+58:   result phase: transfers=2 submits=2 waits=3 validation_errors=0
+58: fork_join shape=129x67x33 tile=64x64x16 D=1003 C=PASS D=PASS
+58:   uploads: transfers=6 submits=0 waits=0
+58:   recording: dispatches=4 submits=0 waits=0 transfers=0
+58:   flush: submits=1 waits=0 completion=64 cpu_reference_after_flush=PASS
+58:   result phase: transfers=2 submits=2 waits=3 validation_errors=0
+58: vulkan_test passed
+2/2 Test #58: vulkan_test_staging ..............   Passed    2.83 sec
+
+The following tests passed:
+	vulkan_test
+	vulkan_test_staging
+
+100% tests passed, 0 tests failed out of 2
+
+Total Test time (real) =   6.12 sec
+# exit 0

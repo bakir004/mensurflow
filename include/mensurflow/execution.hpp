@@ -2,7 +2,7 @@
 //
 //   Execution::CPU   run on the CPU.
 //   Execution::GPU   run on a GPU: the one the inputs already live on, otherwise the first
-//                    available of CUDA and Metal. Throws runtime_error if there is none.
+//                    available of CUDA, Metal and Vulkan. Throws runtime_error if there is none.
 //   Execution::Auto  let the library choose: inside Algorithm::run(inputs, tuner), the device the
 //                    tuner measured as fastest for this op and these input shapes (see
 //                    mensurflow/tuning.hpp); otherwise the CPU.

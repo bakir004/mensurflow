@@ -29,6 +29,8 @@ Tests cover CPU kernels, sequential agreement, and the public API in
 `tests/ops/elementwise_test.cpp`, `tests/ops/sequential_test.cpp`, and
 `tests/ops/elementwise_ops_test.cpp`.
 
+The [2026-12-04 Core i5-6300U report](benchmarks/aldin-i5-6300u-2026-12-04.md#pytorch-comparison) compares Aldin's activations, integer and Bool bitwise ops, shifts, and forward losses against PyTorch CPU.
+
 ## How to run
 
 Use a Release build (the default when no build type is given). Do not enable

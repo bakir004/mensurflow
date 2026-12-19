@@ -1,7 +1,8 @@
-// The matrix products a neural network makes, against OpenBLAS, MKL and AOCL-BLIS. Square matrices (see
-// matmul_openblas_benchmark) are the easy case for a GEMM; a network multiplies mostly rectangular
-// ones: a few rows (the batch) by a wide weight matrix, a short depth (the weight gradient, whose
-// depth is the batch), or thousands of rows by a narrow output (a convolution done as im2col).
+// The matrix products a neural network makes, against OpenBLAS, MKL, AOCL-BLIS and Apple
+// Accelerate. Square matrices (see matmul_openblas_benchmark) are the easy case for a GEMM; a
+// network multiplies mostly rectangular ones: a few rows (the batch) by a wide weight matrix, a
+// short depth (the weight gradient, whose depth is the batch), or thousands of rows by a narrow
+// output (a convolution done as im2col).
 //
 // C[m,n] = A[m,k] * B[k,n], float32. Each shape is timed with every library at the same thread
 // counts, alternating, in several rounds; the table shows the median GFLOP/s (2*m*n*k per call).
@@ -15,9 +16,16 @@
 //   gemm_shapes_openblas_benchmark [key=v1,v2,...] ...
 //     threads=   thread counts                (default 1, physical cores, all hardware threads)
 //     rounds=    passes over all libraries    (default 3)
-//     mkl= aocl= 0: leave that library out    (default 1: used when found)
+//     mkl= aocl= accelerate=   0: leave that library out (default 1: used when found; Accelerate
+//                is macOS only and has no exact thread count, see reference_blas.hpp)
 //     settle=    pause in ms before each library is timed (default 300: the OpenMP workers of MKL
 //                and AOCL-BLIS spin for 200 ms after a call and would take cores from the next)
+//     api=       1: also time mensurflow::matmul through the tensor API (column "api": the output is a
+//                new tensor every call, operands are views for the transposed layouts), as a
+//                network calls it; not counted as a reference library
+//     warm=      ms of calls after the pause, before the timing (default 100 on macOS, 0 elsewhere:
+//                after the pause an Apple core starts at a low clock and needs tens of ms to come
+//                back up, longer than a small product is timed; see docs/MATMUL_OPTIMIZATION.md 32)
 //     only=      1-based numbers of the shapes to run (default: all)
 //     shape=     m,n,k: time this one product instead of the list (several: m,n,k,m,n,k,...)
 //     prepack=   1: our side multiplies by a B packed once with pack_b_f32 (not timed), as a layer
@@ -33,6 +41,7 @@
 #include "backends/cpu/affinity.hpp"
 #include "backends/cpu/ops/gemm/gemm_packed.hpp"
 #include "backends/cpu/threads.hpp"
+#include "mensurflow/mensurflow.hpp"
 
 #include <cblas.h>
 
@@ -42,6 +51,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <iterator>
 #include <map>
 #include <sstream>
@@ -75,6 +86,21 @@ double median_of(std::vector<double> values) {
 }
 
 void settle(std::int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// Calls run() until ms milliseconds have passed (at least once), so the timing starts with the cores
+// at their working clock.
+template <class Run> void warm_up(std::int64_t ms, Run&& run) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    do {
+        run();
+    } while (std::chrono::steady_clock::now() < end);
+}
+
+#if defined(__APPLE__)
+constexpr std::int64_t default_warm_ms = 100;
+#else
+constexpr std::int64_t default_warm_ms = 0;
+#endif
 
 double geomean_of(const std::vector<double>& values) {
     double sum = 0.0;
@@ -113,7 +139,10 @@ int main(int argc, char** argv) {
         {"prepack", {0}},
         {"mkl", {1}},
         {"aocl", {1}},
+        {"accelerate", {1}},
+        {"api", {0}},
         {"settle", {300}},
+        {"warm", {default_warm_ms}},
         {"unpin", {1}},
     };
     for (int i = 1; i < argc; ++i) {
@@ -134,19 +163,21 @@ int main(int argc, char** argv) {
     const std::int64_t rounds = std::max<std::int64_t>(1, options["rounds"][0]);
     const std::vector<std::int64_t> pools = options["pool"];
     const std::int64_t settle_ms = std::max<std::int64_t>(0, options["settle"][0]);
+    const std::int64_t warm_ms = std::max<std::int64_t>(0, options["warm"][0]);
 
     // The libraries we are compared with: OpenBLAS (linked), then the ones found at run time.
     std::vector<reference_blas::Library> libraries;
     {
         reference_blas::Library openblas;
         openblas.name = "obl";
-        openblas.detail = std::string("OpenBLAS: ") + openblas_get_config() + ", core " +
-                          openblas_get_corename();
+        openblas.detail =
+            std::string("OpenBLAS: ") + openblas_get_config() + ", core " + openblas_get_corename();
         openblas.set_threads = [](int t) { openblas_set_num_threads(t); };
         openblas.sgemm = [](bool ta, bool tb, int m, int n, int k, const float* a, int lda,
                             const float* b, int ldb, float* c, int ldc) {
             cblas_sgemm(CblasRowMajor, ta ? CblasTrans : CblasNoTrans,
-                        tb ? CblasTrans : CblasNoTrans, m, n, k, 1.0f, a, lda, b, ldb, 0.0f, c, ldc);
+                        tb ? CblasTrans : CblasNoTrans, m, n, k, 1.0f, a, lda, b, ldb, 0.0f, c,
+                        ldc);
         };
         libraries.push_back(openblas);
         reference_blas::Library found;
@@ -157,6 +188,33 @@ int main(int argc, char** argv) {
         if (options["aocl"][0] != 0 && reference_blas::load_aocl_blis(found)) {
             libraries.push_back(found);
         }
+        found = {};
+        if (options["accelerate"][0] != 0 && reference_blas::load_accelerate(found)) {
+            libraries.push_back(found);
+        }
+    }
+    // api=1: our matmul through the tensor API. The operands of the current shape are set in the
+    // shape loop; the result is copied out only for the correctness check, not while timed.
+    struct ApiOperands {
+        mensurflow::Tensor x, y;
+        bool copy_out = true;
+    };
+    const auto api = std::make_shared<ApiOperands>();
+    if (options["api"][0] != 0) {
+        reference_blas::Library through_api;
+        through_api.name = "api";
+        through_api.reference = false;
+        through_api.detail = "api: mensurflow::matmul on tensors (new output tensor per call)";
+        through_api.set_threads = [](int t) { cpu::set_max_threads(t); };
+        through_api.sgemm = [api](bool, bool, int, int, int, const float*, int, const float*, int,
+                                  float* c, int) {
+            const mensurflow::Tensor r =
+                mensurflow::matmul(api->x, api->y, mensurflow::Execution::CPU);
+            if (api->copy_out) {
+                r.copy_to_host(c);
+            }
+        };
+        libraries.push_back(through_api);
     }
     const std::size_t library_count = libraries.size();
 
@@ -166,6 +224,8 @@ int main(int argc, char** argv) {
     for (const auto& library : libraries) {
         notes.push_back(library.detail);
     }
+    notes.push_back("before each library's timing: " + std::to_string(settle_ms) + " ms pause, then " +
+                    std::to_string(warm_ms) + " ms of calls (settle=, warm=)");
     notes.push_back("GFLOP/s are medians over " + std::to_string(rounds) +
                     " rounds; * = best thread count of that library; /name = ours* / theirs* "
                     "(above 1.00: we are faster)");
@@ -228,6 +288,16 @@ int main(int argc, char** argv) {
         const int ni = static_cast<int>(n);
         const int ki = static_cast<int>(k);
 
+        if (options["api"][0] != 0) {
+            namespace mf = mensurflow;
+            const mf::Tensor a_stored = mf::Tensor::from_host(
+                a, shape.layout == 1 ? mf::Shape{k, m} : mf::Shape{m, k}, mf::DType::F32);
+            const mf::Tensor b_stored = mf::Tensor::from_host(
+                b, shape.layout == 2 ? mf::Shape{n, k} : mf::Shape{k, n}, mf::DType::F32);
+            api->x = shape.layout == 1 ? a_stored.transpose(0, 1) : a_stored;
+            api->y = shape.layout == 2 ? b_stored.transpose(0, 1) : b_stored;
+            api->copy_out = true;
+        }
         const auto run_library_into = [&](const reference_blas::Library& library, float* out) {
             if (shape.layout == 1) {
                 library.sgemm(true, false, mi, ni, ki, a, mi, b, ni, out, ni);
@@ -241,7 +311,8 @@ int main(int argc, char** argv) {
         const bool prepack = options["prepack"][0] != 0;
         cpu::PackedB packed;
         if (prepack) {
-            packed = shape.layout == 2 ? cpu::pack_b_f32(b, 1, k, k, n) : cpu::pack_b_f32(b, n, 1, k, n);
+            packed =
+                shape.layout == 2 ? cpu::pack_b_f32(b, 1, k, k, n) : cpu::pack_b_f32(b, n, 1, k, n);
         }
         const auto run_ours = [&] {
             if (prepack) {
@@ -270,6 +341,7 @@ int main(int argc, char** argv) {
             }
         }
 
+        api->copy_out = false; // checked above; from here on only timed
         for (std::int64_t pool : pools) {
             cpu::PackedGemmBlocking blocking = original;
             blocking.pool = pool;
@@ -314,13 +386,14 @@ int main(int argc, char** argv) {
                             cpu::set_thread_pin(0, 0);
                         }
                         settle(settle_ms);
-                        run_library();
+                        warm_up(warm_ms, run_library);
                         theirs[i].push_back(
                             flops / bench::measure(config, run_library, observe).median_s / 1e9);
                     }
                     settle(settle_ms);
-                    run_ours();
-                    ours.push_back(flops / bench::measure(config, run_ours, observe).median_s / 1e9);
+                    warm_up(warm_ms, run_ours);
+                    ours.push_back(flops / bench::measure(config, run_ours, observe).median_s /
+                                   1e9);
                 }
                 const double o = median_of(ours);
                 best_ours = std::max(best_ours, o);
@@ -344,11 +417,14 @@ int main(int argc, char** argv) {
             std::printf("\n");
             std::fflush(stdout);
             if (pool == pools.back()) {
+                double fastest = 0.0; // of the reference libraries
                 for (std::size_t i = 0; i < library_count; ++i) {
                     best_ratios[i].push_back(best_ours / best_theirs[i]);
+                    if (libraries[i].reference) {
+                        fastest = std::max(fastest, best_theirs[i]);
+                    }
                 }
-                best_ratios[library_count].push_back(
-                    best_ours / *std::max_element(best_theirs.begin(), best_theirs.end()));
+                best_ratios[library_count].push_back(best_ours / fastest);
             }
         }
     }
@@ -359,12 +435,13 @@ int main(int argc, char** argv) {
                 break;
             }
             const std::vector<double>& ratios = best_ratios[i];
-            const auto wins = std::count_if(ratios.begin(), ratios.end(),
-                                            [](double r) { return r >= 1.0; });
-            std::printf("  %-22s geometric mean %.3f, lowest %.2f, we are faster on %d of %d shapes\n",
-                        i < library_count ? libraries[i].name.c_str() : "fastest of the above",
-                        geomean_of(ratios), *std::min_element(ratios.begin(), ratios.end()),
-                        static_cast<int>(wins), static_cast<int>(ratios.size()));
+            const auto wins =
+                std::count_if(ratios.begin(), ratios.end(), [](double r) { return r >= 1.0; });
+            std::printf(
+                "  %-22s geometric mean %.3f, lowest %.2f, we are faster on %d of %d shapes\n",
+                i < library_count ? libraries[i].name.c_str() : "fastest of the above",
+                geomean_of(ratios), *std::min_element(ratios.begin(), ratios.end()),
+                static_cast<int>(wins), static_cast<int>(ratios.size()));
         }
     }
     cpu::set_packed_gemm_blocking(original);

@@ -1,0 +1,64 @@
+=== Recurrent cells and conv_transpose1d API ===
+cpu: AMD Ryzen 9 5900X 12-Core Processor | hardware threads: 24 | OpenMP threads: 24
+compiler: msvc 1951 | OpenMP: yes (2.0) | AVX2: yes | build: Release
+timing: 1 warm-up call(s), median of 9 samples (9 if a call takes over 0.2 s), each sample at least 2 ms
+for comparable numbers: plugged in, High performance power plan, other programs closed, run twice
+
+== allocation included; literal GRU is the baseline ==
+         n         impl  threads   median ms      min ms      max ms    GFLOP/s  vs scalar     vs seq  cpu/wall
+    rnn b1          api        1     0.02149     0.02145     0.02251      3.049          -          -         -
+    rnn b1          api        6     0.02144     0.02142     0.02201      3.057          -          -         -
+    rnn b1          api       12     0.02144     0.02141     0.02190      3.057          -          -         -
+    rnn b1          api       24     0.02145     0.02140     0.02184      3.056          -          -         -
+    gru b1          api        1     0.05609     0.05501     0.05698      3.505          -          -         -
+    gru b1      literal        1     0.05620     0.05618     0.05728      3.498          -          -         -
+    gru b1          api        6     0.05499     0.05482     0.05656      3.576          -          -         -
+    gru b1      literal        6     0.05630     0.05615     0.05718      3.492          -          -         -
+    gru b1          api       12     0.05482     0.05478     0.05571      3.587          -          -         -
+    gru b1      literal       12     0.05624     0.05596     0.05673      3.496          -          -         -
+    gru b1          api       24     0.05536     0.05485     0.05598      3.551          -          -         -
+    gru b1      literal       24     0.05599     0.05592     0.05688      3.512          -          -         -
+   lstm b1          api        1     0.06350     0.06325     0.06536      4.128          -          -         -
+   lstm b1          api        6     0.06268     0.06246     0.06535      4.183          -          -         -
+   lstm b1          api       12     0.06258     0.06252     0.06431      4.189          -          -         -
+   lstm b1          api       24     0.06237     0.06230     0.06433      4.203          -          -         -
+    rnn b4          api        1     0.02574     0.02570     0.02610     10.183          -          -         -
+    rnn b4          api        6     0.02573     0.02569     0.02601     10.190          -          -         -
+    rnn b4          api       12     0.02865     0.02587     0.04591      9.151          -          -         -
+    rnn b4          api       24     0.04658     0.04039     0.04785      5.628          -          -         -
+    gru b4          api        1     0.07307     0.07239     0.07371     10.763          -          -         -
+    gru b4      literal        1     0.07352     0.07288     0.07424     10.696          -          -         -
+    gru b4          api        6     0.07167     0.07095     0.07408     10.973          -          -         -
+    gru b4      literal        6     0.07303     0.07283     0.07611     10.769          -          -         -
+    gru b4          api       12     0.07124     0.07096     0.07227     11.039          -          -         -
+    gru b4      literal       12     0.07286     0.07277     0.07521     10.794          -          -         -
+    gru b4          api       24     0.07118     0.07112     0.07280     11.049          -          -         -
+    gru b4      literal       24     0.07296     0.07290     0.07806     10.779          -          -         -
+   lstm b4          api        1     0.07835     0.07719     0.07995     13.384          -          -         -
+   lstm b4          api        6     0.07704     0.07697     0.07811     13.611          -          -         -
+   lstm b4          api       12     0.07765     0.07671     0.07801     13.503          -          -         -
+   lstm b4          api       24     0.07677     0.07669     0.07790     13.659          -          -         -
+   rnn b32          api        1     0.07958     0.07934     0.08094     26.351          -          -         -
+   rnn b32          api        6     0.08298     0.07924     0.09610     25.272          -          -         -
+   rnn b32          api       12      0.1158     0.07869      0.1263     18.103          -          -         -
+   rnn b32          api       24      0.1262      0.1256      0.1292     16.614          -          -         -
+   gru b32          api        1      0.3740      0.3143      0.4815     16.823          -          -         -
+   gru b32      literal        1      0.2903      0.2824      0.3121     21.674          -          -         -
+   gru b32          api        6      0.2844      0.2793      0.3348     22.120          -          -         -
+   gru b32      literal        6      0.2837      0.2805      0.3167     22.177          -          -         -
+   gru b32          api       12      0.2052      0.1929      0.2255     30.657          -          -         -
+   gru b32      literal       12      0.3746      0.3243      0.4233     16.797          -          -         -
+   gru b32          api       24      0.3120      0.2882      0.3267     20.165          -          -         -
+   gru b32      literal       24      0.2021      0.1876      0.2308     31.134          -          -         -
+  lstm b32          api        1      0.5297      0.4793      0.5907     15.837          -          -         -
+  lstm b32          api        6      0.2589      0.2496      0.2705     32.404          -          -         -
+  lstm b32          api       12      0.2666      0.2171      0.4338     31.461          -          -         -
+  lstm b32          api       24      0.2365      0.1919      0.3435     35.464          -          -         -
+transpose1d g1          api        1      0.1774      0.1770      0.1891      4.432          -          -         -
+transpose1d g1          api        6      0.1770      0.1767      0.1790      4.444          -          -         -
+transpose1d g1          api       12      0.1770      0.1766      0.1775      4.443          -          -         -
+transpose1d g1          api       24      0.1770      0.1766      0.1804      4.444          -          -         -
+transpose1d g4          api        1      0.1891      0.1864      0.1933      1.040          -          -         -
+transpose1d g4          api        6      0.1679      0.1663      0.1748      1.171          -          -         -
+transpose1d g4          api       12      0.1757      0.1722      0.1791      1.119          -          -         -
+transpose1d g4          api       24      0.2183      0.2170      0.2234      0.900          -          -         -

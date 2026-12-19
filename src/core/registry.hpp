@@ -44,5 +44,6 @@ class Registry {
 void register_cpu_backend(Registry& registry);
 void register_cuda_backend(Registry& registry);
 void register_metal_backend(Registry& registry);
+void register_vulkan_backend(Registry& registry);
 
 } // namespace mensurflow::detail

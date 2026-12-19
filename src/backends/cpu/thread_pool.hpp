@@ -19,7 +19,11 @@ namespace mensurflow::cpu {
 // How long an idle worker keeps spinning on the job counter before it sleeps (microseconds). Spinning
 // makes the next call start immediately but keeps a core busy (a spinning worker yields its hardware
 // thread every 20 microseconds, so a woken worker that needs it is not kept waiting); sleeping costs
-// a wake-up of tens of microseconds. Default 2000 (2 ms).
+// a wake-up of tens of microseconds. Default 50000 (50 ms): when workers slept through an idle gap of
+// about 3-30 ms the next call ran up to 2x slower (the cores were idle, not the wake-up; at 2 ms, the
+// earlier default, conv2d batch 32 forward after 10 ms idle 360 -> 810 GFLOP/s at 50 ms, matmul 2048
+// 784 -> 957; nothing measured got slower; docs/MATMUL_OPTIMIZATION.md section 33). MKL and the
+// OpenMP runtimes spin 200 ms by default.
 void set_pool_spin_us(std::int64_t microseconds);
 std::int64_t pool_spin_us();
 

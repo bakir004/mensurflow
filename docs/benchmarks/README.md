@@ -8,11 +8,14 @@ by side and nobody edits the same big file at the same time.
 - [`vgastan-ryzen5-5500-2026-11-08.md`](vgastan-ryzen5-5500-2026-11-08.md): activation-backward and tensor-movement reference comparison.
 - [`vgastan-ryzen5-5500-2026-11-14.md`](vgastan-ryzen5-5500-2026-11-14.md): SGD, Adam, AdamW, layer / RMS / batch normalization (forward and backward), compared with PyTorch's fused and ATen kernels.
 - [`vgastan-ryzen5-5500-2026-11-29.md`](vgastan-ryzen5-5500-2026-11-29.md): the 31 shape, indexing, scatter, mask, normalization and training functions of the 2026-11-20 plan, sequential vs parallel, compared with PyTorch.
+- [`vgastan-ryzen5-5500-2026-12-05.md`](vgastan-ryzen5-5500-2026-12-05.md): the shape, indexing and activation-backward functions of the 2026-12-01 plan (`gather_nd` ... `unique`), sequential vs parallel, compared with PyTorch; before / after for `slice_scatter` with a step, `sum_to_shape` over the innermost dimension and `group_norm`.
+- [`vgastan-rx5700-2026-12-13-vulkan-rerun.md`](vgastan-rx5700-2026-12-13-vulkan-rerun.md): independent RX 5700 rerun of Asja's Vulkan fork/join demo (2026-12-15 plan): counters, validation, a missing-barrier negative control, a single-row deep-K case.
 - [`aldin-ryzen5-6600h-2026-11-11.md`](aldin-ryzen5-6600h-2026-11-11.md): Philox RNG, dropout and indexing, including backward, compared with native PyTorch.
 - [`asja-ryzen9-5900x-2026-11-14.md`](asja-ryzen9-5900x-2026-11-14.md): parallel conv2d, max/avg pooling, argmin, var and std (forward and backward) against their sequential versions, the FMA and bandwidth ceilings and MKL / AOCL-BLIS sgemm; PyTorch not measured.
 - [`bakir-m3pro-2026-11-07.md`](bakir-m3pro-2026-11-07.md): batched GEMM, concat / split / pad and ger, compared with PyTorch and NumPy.
 - [`bakir-m3pro-2026-11-12.md`](bakir-m3pro-2026-11-12.md): softmax, log-softmax, the losses and naive attention, forward and backward, compared with PyTorch.
 - [`bakir-m3pro-2026-11-14.md`](bakir-m3pro-2026-11-14.md): matmul by tile size, the Metal kernels against MPS and the CPU tile sizes.
+- [Aldin on the Core i5-6300U, 2026-12-04](aldin-i5-6300u-2026-12-04.md). Activations, bitwise ops, shifts, and AVX2 loss kernels compared with PyTorch.
 - **This folder**: your own result file, one per person, CPU, and day.
 - `benchmarks/` (in the repository root) is the benchmark **source code**, not results.
 

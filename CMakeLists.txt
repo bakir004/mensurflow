@@ -24,7 +24,8 @@ option(MENSURFLOW_NATIVE "Compile for this machine's CPU (not portable to other 
 # the machine has no matching device, so one binary works on machines with and without a GPU.
 set(MENSURFLOW_CUDA AUTO CACHE STRING "CUDA + cuBLAS backend: AUTO, ON or OFF")
 set(MENSURFLOW_METAL AUTO CACHE STRING "Metal + MPSGraph backend: AUTO, ON or OFF (macOS only)")
-foreach(backend CUDA METAL)
+set(MENSURFLOW_VULKAN AUTO CACHE STRING "Vulkan compute backend: AUTO, ON or OFF (needs the Vulkan headers and glslc)")
+foreach(backend CUDA METAL VULKAN)
     set_property(CACHE MENSURFLOW_${backend} PROPERTY STRINGS AUTO ON OFF)
 endforeach()
 
@@ -43,6 +44,8 @@ add_library(mensurflow
     src/core/tuning.cpp
     src/ops/blas.cpp
     src/ops/conv.cpp
+    src/ops/recurrent.cpp
+    src/ops/prepacked.cpp
     src/ops/elementwise.cpp
     src/ops/attention.cpp
     src/ops/indexing.cpp
@@ -56,6 +59,7 @@ add_library(mensurflow
     src/backends/cpu/backend.cpp
     src/backends/cpu/affinity.cpp
     src/backends/cpu/thread_pool.cpp
+    src/backends/cpu/buffer_cache.cpp
     src/backends/cpu/ops/blas/blas.cpp
     src/backends/cpu/ops/conv/conv2d.cpp
     src/backends/cpu/ops/conv/pooling.cpp
@@ -149,6 +153,72 @@ if(NOT MENSURFLOW_METAL STREQUAL "OFF")
     endif()
 endif()
 
+# Vulkan: plain C++ against the Vulkan headers. The loader is opened at run time (no link to
+# libvulkan), so a machine without a Vulkan driver still runs the library, without the backend.
+# Shaders in src/backends/vulkan/shaders are compiled to SPIR-V by glslc at build time and embedded
+# into the library (cmake/embed_spirv.cmake). docs/VULKAN.md explains the design.
+set(MENSURFLOW_VULKAN_SHADERS matmul axpby workgroup_sum)
+if(NOT MENSURFLOW_VULKAN STREQUAL "OFF")
+    find_path(MENSURFLOW_VULKAN_INCLUDE vulkan/vulkan.h
+              HINTS ENV VULKAN_SDK /opt/homebrew /usr/local PATH_SUFFIXES include)
+    find_program(MENSURFLOW_GLSLC glslc HINTS ENV VULKAN_SDK PATH_SUFFIXES bin)
+    find_library(MENSURFLOW_VULKAN_LOADER NAMES vulkan vulkan-1 vulkan.1
+                 HINTS ENV VULKAN_SDK /opt/homebrew /usr/local PATH_SUFFIXES lib Lib)
+    if(MENSURFLOW_VULKAN_INCLUDE AND MENSURFLOW_GLSLC)
+        set(shader_dir ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/vulkan/shaders)
+        set(generated_dir ${CMAKE_CURRENT_BINARY_DIR}/vulkan)
+        file(MAKE_DIRECTORY ${generated_dir})
+        set(spirv_files "")
+        foreach(shader IN LISTS MENSURFLOW_VULKAN_SHADERS)
+            add_custom_command(
+                OUTPUT ${generated_dir}/${shader}.spv
+                COMMAND ${MENSURFLOW_GLSLC} --target-env=vulkan1.2 -O -I ${shader_dir}
+                        ${shader_dir}/${shader}.comp -o ${generated_dir}/${shader}.spv
+                DEPENDS ${shader_dir}/${shader}.comp ${shader_dir}/common.glsl
+                COMMENT "glslc ${shader}.comp"
+                VERBATIM)
+            list(APPEND spirv_files ${generated_dir}/${shader}.spv)
+        endforeach()
+        add_custom_command(
+            OUTPUT ${generated_dir}/vulkan_shaders.hpp ${generated_dir}/vulkan_shaders.cpp
+            COMMAND ${CMAKE_COMMAND} -DSPV_DIR=${generated_dir}
+                    "-DSHADERS=${MENSURFLOW_VULKAN_SHADERS}" -DOUTPUT_DIR=${generated_dir}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake
+            DEPENDS ${spirv_files} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake
+            COMMENT "Embedding Vulkan shaders"
+            VERBATIM)
+        target_sources(mensurflow PRIVATE
+            src/backends/vulkan/backend.cpp
+            src/backends/vulkan/core/loader.cpp
+            src/backends/vulkan/core/device.cpp
+            src/backends/vulkan/core/memory.cpp
+            src/backends/vulkan/core/pipeline.cpp
+            src/backends/vulkan/core/stream.cpp
+            src/backends/vulkan/ops/matmul.cpp
+            ${generated_dir}/vulkan_shaders.cpp)
+        target_include_directories(mensurflow PRIVATE ${MENSURFLOW_VULKAN_INCLUDE} ${generated_dir})
+        target_compile_definitions(mensurflow PRIVATE MENSURFLOW_HAS_VULKAN=1)
+        # On Windows find_library returns the SDK's import library (Lib/vulkan-1.lib), which is not
+        # loadable: LoadLibrary on it raises a modal "Bad Image" (0xc000012f) popup. The loader
+        # DLL is vulkan-1.dll in System32, found by name, so no path is baked in there.
+        if(MENSURFLOW_VULKAN_LOADER AND NOT WIN32)
+            # Tried first at run time (dlopen does not search Homebrew's prefix on its own).
+            get_filename_component(loader_path "${MENSURFLOW_VULKAN_LOADER}" REALPATH)
+            set_source_files_properties(src/backends/vulkan/core/loader.cpp PROPERTIES
+                COMPILE_DEFINITIONS "MENSURFLOW_VULKAN_LOADER_PATH=\"${loader_path}\"")
+        endif()
+        target_link_libraries(mensurflow PRIVATE ${CMAKE_DL_LIBS})
+        set(MENSURFLOW_HAS_VULKAN ON)
+        message(STATUS "Vulkan backend: enabled (glslc: ${MENSURFLOW_GLSLC})")
+    elseif(MENSURFLOW_VULKAN STREQUAL "ON")
+        message(FATAL_ERROR "MENSURFLOW_VULKAN=ON but the Vulkan headers or glslc were not found "
+                            "(install the Vulkan SDK, or on macOS: brew install vulkan-headers "
+                            "vulkan-loader molten-vk shaderc)")
+    else()
+        message(STATUS "Vulkan backend: disabled (Vulkan headers or glslc not found)")
+    endif()
+endif()
+
 # Each test is a small executable registered with CTest.
 enable_testing()
 function(mensurflow_add_test name source)
@@ -163,6 +233,7 @@ endfunction()
 mensurflow_add_test(dtype_test tests/core/dtype_test.cpp)
 mensurflow_add_test(device_test tests/core/device_test.cpp)
 mensurflow_add_test(shape_test tests/core/shape_test.cpp)
+mensurflow_add_test(buffer_cache_test tests/core/buffer_cache_test.cpp)
 mensurflow_add_test(tensor_test tests/core/tensor_test.cpp)
 mensurflow_add_test(view_test tests/core/view_test.cpp)
 mensurflow_add_test(autograd_test tests/core/autograd_test.cpp)
@@ -210,11 +281,39 @@ mensurflow_add_test(axis_reductions_test tests/ops/axis_reductions_test.cpp)
 mensurflow_add_test(sort_test tests/ops/sort_test.cpp)
 mensurflow_add_test(pool_upsample_test tests/ops/pool_upsample_test.cpp)
 mensurflow_add_test(conv_grouped_test tests/ops/conv_grouped_test.cpp)
+mensurflow_add_test(recurrent_test tests/ops/recurrent_test.cpp)
+mensurflow_add_test(prepacked_test tests/ops/prepacked_test.cpp)
 mensurflow_add_test(segment_test tests/ops/segment_test.cpp)
 mensurflow_add_test(einsum_test tests/ops/einsum_test.cpp)
 mensurflow_add_test(shape_ops_test tests/ops/shape_ops_test.cpp)
 mensurflow_add_test(scatter_masked_test tests/ops/scatter_masked_test.cpp)
 mensurflow_add_test(training_ops_test tests/ops/training_ops_test.cpp)
+mensurflow_add_test(shape_nd_test tests/ops/shape_nd_test.cpp)
+if(MENSURFLOW_HAS_VULKAN)
+    # Reaches into the backend (memory and stream statistics), so it needs the Vulkan headers too.
+    mensurflow_add_test(vulkan_test tests/ops/vulkan_test.cpp)
+    target_include_directories(vulkan_test PRIVATE ${MENSURFLOW_VULKAN_INCLUDE}
+                                                   ${CMAKE_CURRENT_BINARY_DIR}/vulkan)
+    # Any misuse of the API the validation layer sees fails the test (when the layer is installed).
+    # On macOS the layer's manifest names its dylib without a path, so let dyld look next to the
+    # loader CMake found (Homebrew's lib/).
+    # Synchronization validation of layer 1.4.363 reports a dispatch reading another dispatch's
+    # output without a barrier only with its SPIR-V shader-access analysis on (checked on an RX 5700
+    # by removing the compute -> compute barrier: off, no report; on, the two read-after-write hazards
+    # of the 2026-12-15 demo). Unknown to older layers, which ignore it.
+    set(vulkan_test_env "MENSURFLOW_VULKAN_VALIDATION=1"
+                        "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true")
+    if(APPLE AND MENSURFLOW_VULKAN_LOADER)
+        get_filename_component(loader_dir "${MENSURFLOW_VULKAN_LOADER}" DIRECTORY)
+        list(APPEND vulkan_test_env "DYLD_FALLBACK_LIBRARY_PATH=${loader_dir}")
+    endif()
+    set_tests_properties(vulkan_test PROPERTIES ENVIRONMENT "${vulkan_test_env}")
+    # Again on the discrete-GPU path (staging buffers and transfer commands), which unified-memory
+    # machines never take otherwise.
+    add_test(NAME vulkan_test_staging COMMAND vulkan_test)
+    set_tests_properties(vulkan_test_staging PROPERTIES
+                         ENVIRONMENT "${vulkan_test_env};MENSURFLOW_VULKAN_STAGING=1")
+endif()
 
 # Benchmarks are not tests: run them by hand, e.g. ./elementwise_benchmark.
 # The shared harness every benchmark uses (timing, checks, header, table): benchmarks/bench.hpp.
@@ -252,6 +351,11 @@ if(NOT MENSURFLOW_OPENBLAS STREQUAL "OFF")
     if(TARGET OpenBLAS::OpenBLAS)
         set(MENSURFLOW_OPENBLAS_TARGET OpenBLAS::OpenBLAS)
     else()
+        # OPENBLAS_ROOT first: on macOS the default search finds the SDK's cblas.h (Accelerate)
+        # before any hint, and that header has no openblas_* functions.
+        find_path(MENSURFLOW_OPENBLAS_INCLUDE cblas.h
+                  HINTS ${OPENBLAS_ROOT} ENV OPENBLAS_ROOT
+                  PATH_SUFFIXES include include/openblas NO_DEFAULT_PATH)
         find_path(MENSURFLOW_OPENBLAS_INCLUDE cblas.h
                   HINTS ${OPENBLAS_ROOT} ENV OPENBLAS_ROOT
                   PATH_SUFFIXES include include/openblas)
@@ -317,9 +421,13 @@ mensurflow_add_benchmark(gemm_shapes_tune_benchmark benchmarks/blas/gemm_shapes_
 mensurflow_add_benchmark(gemm_pack_benchmark benchmarks/blas/gemm_pack_benchmark.cpp)
 mensurflow_add_benchmark(gemm_thread_benchmark benchmarks/blas/gemm_thread_benchmark.cpp)
 mensurflow_add_benchmark(thread_pool_benchmark benchmarks/blas/thread_pool_benchmark.cpp)
+mensurflow_add_benchmark(pool_spin_benchmark benchmarks/blas/pool_spin_benchmark.cpp)
 mensurflow_add_benchmark(gemm_stride_benchmark benchmarks/blas/gemm_stride_benchmark.cpp)
 mensurflow_add_benchmark(gemm_kernel_benchmark benchmarks/blas/gemm_kernel_benchmark.cpp)
-mensurflow_add_benchmark(fma_peak_benchmark benchmarks/blas/fma_peak_benchmark.cpp)
+# x86 only: it times AVX2/FMA instructions directly (immintrin.h).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+    mensurflow_add_benchmark(fma_peak_benchmark benchmarks/blas/fma_peak_benchmark.cpp)
+endif()
 mensurflow_add_benchmark(matvec_benchmark benchmarks/blas/matvec_benchmark.cpp)
 mensurflow_add_benchmark(argmax_benchmark benchmarks/blas/argmax_benchmark.cpp)
 mensurflow_add_benchmark(conv2d_benchmark benchmarks/conv/conv2d_benchmark.cpp)
@@ -336,9 +444,12 @@ mensurflow_add_benchmark(ger_benchmark benchmarks/blas/ger_benchmark.cpp)
 mensurflow_add_benchmark(movement_benchmark benchmarks/movement_benchmark.cpp)
 mensurflow_add_benchmark(random_indexing_benchmark benchmarks/random_indexing_benchmark.cpp)
 mensurflow_add_benchmark(softmax_loss_benchmark benchmarks/softmax_loss_benchmark.cpp)
+mensurflow_add_benchmark(train_step_benchmark benchmarks/train_step_benchmark.cpp)
+mensurflow_add_benchmark(recurrent_benchmark benchmarks/recurrent_benchmark.cpp)
 mensurflow_add_benchmark(axis_ops_benchmark benchmarks/blas/axis_ops_benchmark.cpp)
 mensurflow_add_benchmark(conv_extra_benchmark benchmarks/conv/conv_extra_benchmark.cpp)
 mensurflow_add_benchmark(shape_indexing_benchmark benchmarks/shape_indexing_benchmark.cpp)
+mensurflow_add_benchmark(shape_nd_benchmark benchmarks/shape_nd_benchmark.cpp)
 
 # LibTorch from a CPU PyTorch wheel is an optional native reference, not a core dependency.
 # Configure a separate build directory with Torch's CMake prefix when enabling this target.

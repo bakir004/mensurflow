@@ -123,6 +123,48 @@ Tensor masked_scatter(const Tensor& x, const Tensor& mask, const Tensor& source,
 // count is found by the counting pass first. Not differentiable.
 Tensor nonzero(const Tensor& x, Execution execution = Execution::Auto);
 
+// ---- 2026-12-01 plan: index tuples and unique ---------------------------------------------------
+
+// gather_nd(x, indices, batch_dims): the slices of x addressed by index tuples, like ONNX GatherND
+// and tf.gather_nd. The last dimension of the I64 `indices` holds tuples of k <= x.dim() -
+// batch_dims indices, each addressing dimensions batch_dims .. batch_dims + k - 1 of x; the result
+// is indices.shape()[:-1] + x.shape()[batch_dims + k:], each tuple replaced by the slice it picks.
+// The first batch_dims dimensions of indices and x must be equal: tuple b of batch entry s indexes
+// into x[s]. Records autograd for x (the gradient adds up at repeated tuples, in row-major order).
+Tensor gather_nd(const Tensor& x, const Tensor& indices, int batch_dims = 0,
+                 Execution execution = Execution::Auto);
+
+// scatter_nd(x, indices, updates): a copy of x with the slice at each index tuple (as in gather_nd,
+// without batch dimensions) replaced by the matching slice of updates, like ONNX ScatterND and
+// tf.tensor_scatter_nd_update; with accumulate added to it instead (tf.tensor_scatter_nd_add).
+// updates.shape() must be indices.shape()[:-1] + x.shape()[k:]. Repeated tuples: the last write
+// wins, or all add up in row-major order (index_put's rule; it shares index_put's kernel). Records
+// autograd for x and updates.
+Tensor scatter_nd(const Tensor& x, const Tensor& indices, const Tensor& updates,
+                  bool accumulate = false, Execution execution = Execution::Auto);
+
+// tf.scatter_nd: zeros of `shape` with the updates added at the index tuples (repeated tuples add
+// up). Records autograd for updates.
+Tensor scatter_nd(const Tensor& indices, const Tensor& updates, const Shape& shape,
+                  Execution execution = Execution::Auto);
+
+// The result of unique: the distinct values in ascending order (1-D float32), for every element of
+// x the position of its value in `values` (I64, x's shape), and how often each value occurs (I64).
+struct UniqueResult {
+    Tensor values;
+    Tensor inverse;
+    Tensor counts;
+};
+
+// The distinct values of float32 x (flattened), sorted, with inverse indices and counts, like
+// torch.unique(x, sorted=True, return_inverse=True, return_counts=True). -0 and +0 are one value
+// (the first in input order keeps its bits); every NaN is a value of its own (NaN != NaN), after all
+// numbers. The output size depends on the data: x is sorted (sort), a counting pass finds the
+// distinct values per fixed block, the host allocates exactly that many, and the writing pass
+// fills each block from its offset (the dynamic-size rule above). The same result at every thread
+// count. Not differentiable.
+UniqueResult unique(const Tensor& x, Execution execution = Execution::Auto);
+
 // One-hot of the argmax along `axis` (ONNX Hardmax): float32 of the shape of x, 1 at the largest
 // element of each line along the axis and 0 elsewhere. Ties choose the first position, and a NaN
 // beats every number (the first NaN is chosen), as in argmax. The axis must not be empty. Not

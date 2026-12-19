@@ -475,6 +475,18 @@ Tensor conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, std::in
     return y.view({y.size(0), y.size(1), y.size(3)});
 }
 
+Tensor conv_transpose1d(const Tensor& x, const Tensor& weight, const Tensor* bias,
+                        std::int64_t stride, std::int64_t padding,
+                        std::int64_t output_padding, std::int64_t dilation,
+                        std::int64_t groups, Execution execution) {
+    require_tensor(x, "conv_transpose1d", "x", 3);
+    require_tensor(weight, "conv_transpose1d", "weight", 3);
+    const Tensor y = conv_transpose2d(x.unsqueeze(2), weight.unsqueeze(2), bias,
+                                     {1, stride}, {0, padding}, {0, output_padding},
+                                     {1, dilation}, groups, execution);
+    return y.view({y.size(0), y.size(1), y.size(3)});
+}
+
 Tensor conv_transpose2d(const Tensor& x, const Tensor& weight, const Tensor* bias, Size2d stride,
                         Size2d padding, Size2d output_padding, Size2d dilation,
                         std::int64_t groups, Execution execution) {

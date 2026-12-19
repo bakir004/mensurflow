@@ -1,0 +1,80 @@
+﻿MSBuild version 18.4.0+6e61e96ac for .NET Framework
+
+  1>Checking Build System
+  glslc axpby.comp
+  glslc matmul.comp
+  Building Custom Rule C:/Users/Windows/Documents/GitHub/mensurflow/CMakeLists.txt
+  Embedding Vulkan shaders
+  dtype.cpp
+  device_selection.cpp
+  dispatcher.cpp
+  execution.cpp
+  registry.cpp
+  storage.cpp
+  autograd.cpp
+  tensor.cpp
+  tuning.cpp
+  conv.cpp
+  recurrent.cpp
+  prepacked.cpp
+  attention.cpp
+  optimizers.cpp
+  affinity.cpp
+  thread_pool.cpp
+  buffer_cache.cpp
+  conv2d.cpp
+  pooling.cpp
+  gemm_batched.cpp
+  Generating Code...
+  Compiling...
+  gemm_packed.cpp
+  parallel_cutoffs.cpp
+  cast.cpp
+  scatter.cpp
+  optimizer.cpp
+  register_reduction_conv.cpp
+  axis_reductions.cpp
+  adaptive_pool.cpp
+  conv2d_grouped.cpp
+  upsample.cpp
+  pairwise_distance.cpp
+  linalg.cpp
+  memory.cpp
+  pipeline.cpp
+  stream.cpp
+  matmul.cpp
+  vulkan_shaders.cpp
+  Generating Code...
+  device.cpp
+  shape.cpp
+  blas.cpp
+  elementwise.cpp
+  indexing.cpp
+  loss.cpp
+  movement.cpp
+  random.cpp
+  reduction.cpp
+  softmax.cpp
+  normalization.cpp
+  backend.cpp
+  blas.cpp
+  elementwise.cpp
+  indexing.cpp
+  loss.cpp
+  movement.cpp
+  shape.cpp
+  random.cpp
+  reduction.cpp
+  softmax.cpp
+  normalization.cpp
+  sort.cpp
+  segment.cpp
+  sort.cpp
+  segment.cpp
+  backend.cpp
+  loader.cpp
+  device.cpp
+  mensurflow.vcxproj -> C:\Users\Windows\Documents\GitHub\mensurflow\build-vulkan-asja\Release\mensurflow.lib
+  Building Custom Rule C:/Users/Windows/Documents/GitHub/mensurflow/CMakeLists.txt
+  vulkan_test.cpp
+  vulkan_test.vcxproj -> C:\Users\Windows\Documents\GitHub\mensurflow\build-vulkan-asja\Release\vulkan_test.exe

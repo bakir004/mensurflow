@@ -1,6 +1,7 @@
 // Tests mensurflow::dot on every device this build can use: results against a float64
 // reference, views, empty input, and error handling. On a machine with a GPU build this checks
 // the vendor path; on others it checks the CPU path, with the same assertions.
+#include "core/registry.hpp"
 #include "mensurflow/mensurflow.hpp"
 #include "reference/blas.hpp"
 #include "test_util.hpp"
@@ -128,16 +129,27 @@ void test_errors(Device device) {
 }
 
 void test_mixed_devices() {
-    const Execution on = test::execution_on(list_devices().back());
     const auto devices = list_devices();
     if (devices.size() < 2) {
         return; // Needs a GPU build.
     }
     const Tensor on_cpu = Tensor::from_vector(std::vector<float>{1, 2}, {2}, devices[0]);
     const Tensor elsewhere = on_cpu.to(devices[1]);
+    const Execution on = test::execution_on(devices[1]);
     test::require_throws<std::invalid_argument>([&] { dot(on_cpu, elsewhere, on); },
                                                 "mixed devices");
-    test::require(dot(elsewhere, elsewhere, on).item<float>() == 5.0f, "moved tensor works");
+    const auto native = detail::Registry::instance().dispatcher().find(
+        {detail::OpId::Dot, devices[1].type, DType::F32});
+    if (native != nullptr) {
+        test::require(dot(elsewhere, elsewhere, on).item<float>() == 5.0f, "moved tensor works");
+    } else {
+        // A device such as Vulkan can provide transfers/matmul without a dot kernel.
+        test::require_throws<detail::NotImplemented>([&] { dot(elsewhere, elsewhere, on); },
+                                                   "missing native dot is reported");
+    }
+    const auto cpu_result = dot(elsewhere, elsewhere, Execution::CPU);
+    test::require(cpu_result.device() == elsewhere.device(), "CPU dot returns to the data device");
+    test::require(cpu_result.item<float>() == 5.0f, "moved tensor works with explicit CPU execution");
 }
 
 } // namespace
@@ -147,6 +159,11 @@ int main() {
         const auto devices = list_devices();
         test::require(!devices.empty(), "at least the CPU is available");
         for (Device device : devices) {
+            if (detail::Registry::instance().dispatcher().find(
+                    {detail::OpId::Dot, device.type, DType::F32}) == nullptr) {
+                std::cout << "  " << to_string(device) << ": no dot kernel, skipped\n";
+                continue;
+            }
             std::cout << "  dot on " << to_string(device) << '\n';
             test_matches_reference(device);
             test_known_values(device);

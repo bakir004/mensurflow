@@ -1,0 +1,10 @@
+# control: compute->compute barrier removed, VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true
+[vulkan validation] vkCmdDispatch(): READ_AFTER_WRITE hazard detected. Shader stage VK_SHADER_STAGE_COMPUTE_BIT reads VkBuffer 0x1e000000001e, which was previously written by another vkCmdDispatch command. 
+The buffer is referenced by descriptor binding 0 (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) from descriptor set 0 (VkDescriptorSet 0x300000000030), VkPipeline 0x2f000000002f.
+No sufficient synchronization is present to ensure that a read (VK_ACCESS_2_SHADER_STORAGE_READ_BIT) at VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT does not conflict with a prior write (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) at the same stage.
+[vulkan validation] vkCmdDispatch(): READ_AFTER_WRITE hazard detected. Shader stage VK_SHADER_STAGE_COMPUTE_BIT reads VkBuffer 0x200000000020, which was previously written by another vkCmdDispatch command. 
+The buffer is referenced by descriptor binding 1 (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) from descriptor set 0 (VkDescriptorSet 0x300000000030), VkPipeline 0x2f000000002f.
+No sufficient synchronization is present to ensure that a read (VK_ACCESS_2_SHADER_STORAGE_READ_BIT) at VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT does not conflict with a prior write (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) at the same stage.
+vulkan:0: AMD Radeon RX 5700 (validation + sync validation on), staging transfers
+vulkan_test FAILED: fork/join C 65x130x17: entry 0 got -2.031250, want -34.656250
+# exit 1

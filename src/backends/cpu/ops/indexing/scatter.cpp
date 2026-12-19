@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace mensurflow::cpu {
@@ -112,6 +113,194 @@ void index_add(bool parallel, const float* g, const std::int64_t* idx, float* ou
                     d[k] += s[k];
                 }
             }
+        }
+    });
+}
+
+// ---- gather_rows -------------------------------------------------------------------------------
+
+void gather_rows(bool parallel, const float* x, const std::int64_t* rows_of, float* out,
+                 std::int64_t count, std::int64_t inner) {
+    if (count == 0 || inner == 0) {
+        return;
+    }
+    if (inner == 1) {
+        for_range(parallel, count, 1, [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t j = begin; j < end; ++j) {
+                out[j] = x[rows_of[j]];
+            }
+        });
+        return;
+    }
+    // A task is one piece of at most `piece` elements of one output row.
+    constexpr std::int64_t piece = 1 << 14;
+    const std::int64_t pieces = (inner + piece - 1) / piece;
+    for_range(parallel, count * pieces, std::min(piece, inner),
+              [&](std::int64_t begin, std::int64_t end) {
+                  for (std::int64_t task = begin; task < end; ++task) {
+                      const std::int64_t j = task / pieces;
+                      const std::int64_t lo = task % pieces * piece;
+                      const std::int64_t length = std::min(piece, inner - lo);
+                      std::memcpy(out + j * inner + lo, x + rows_of[j] * inner + lo,
+                                  static_cast<std::size_t>(length) * sizeof(float));
+                  }
+              });
+}
+
+// ---- strided_add -------------------------------------------------------------------------------
+
+// Whether two positions of the view can reach one element. Sorted by stride, the dimensions longer
+// than 1 cannot overlap when each stride is larger than the furthest offset the smaller ones reach.
+// (A few layouts that do not overlap fail this test too; they just take the grouping path.)
+bool overlaps(const std::int64_t* shape, const std::int64_t* strides, int ndim) {
+    std::vector<std::pair<std::int64_t, std::int64_t>> dims; // (stride, size)
+    for (int d = 0; d < ndim; ++d) {
+        if (shape[d] > 1) {
+            dims.emplace_back(strides[d], shape[d]);
+        }
+    }
+    std::sort(dims.begin(), dims.end());
+    std::int64_t reach = 0;
+    for (const auto& [stride, size] : dims) {
+        if (stride <= reach) {
+            return true;
+        }
+        reach += (size - 1) * stride;
+    }
+    return false;
+}
+
+// Offset of row-major position `linear` of the first `walked` dimensions.
+std::int64_t strided_offset(std::int64_t linear, const std::int64_t* shape,
+                            const std::int64_t* strides, int walked) {
+    std::int64_t offset = 0;
+    for (int d = walked - 1; d >= 0; --d) {
+        offset += linear % shape[d] * strides[d];
+        linear /= shape[d];
+    }
+    return offset;
+}
+
+// The overlapping path sorts the rows of the last dimension by the chunks of targets they touch
+// (few buckets, so the counts stay in cache) instead of sorting every position by target.
+constexpr std::int64_t target_chunk = 1 << 14;   // targets per chunk (64 KB of float sums)
+constexpr std::int64_t block_elements = 1 << 16; // elements per counting block of rows
+
+void strided_add(bool parallel, const float* g, float* out, std::int64_t n, std::int64_t offset,
+                 const std::int64_t* shape, const std::int64_t* strides, int ndim) {
+    const std::int64_t count = product(shape, 0, ndim);
+    const int walked = ndim > 0 ? ndim - 1 : 0;
+    const std::int64_t row = ndim > 0 ? shape[ndim - 1] : 1;
+    const std::int64_t step = ndim > 0 ? strides[ndim - 1] : 0;
+    if (count == 0 || !overlaps(shape, strides, ndim)) {
+        for_range(parallel, n, 1, [&](std::int64_t begin, std::int64_t end) {
+            std::fill(out + begin, out + end, 0.0f);
+        });
+        if (count == 0) {
+            return;
+        }
+        // Every target once: rows of the last dimension, a memcpy when its stride is 1.
+        for_range(parallel, count / row, row, [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t r = begin; r < end; ++r) {
+                const float* src = g + r * row;
+                float* dst = out + offset + strided_offset(r, shape, strides, walked);
+                if (step == 1) {
+                    std::memcpy(dst, src, static_cast<std::size_t>(row) * sizeof(float));
+                } else {
+                    for (std::int64_t k = 0; k < row; ++k) {
+                        dst[k * step] = src[k];
+                    }
+                }
+            }
+        });
+        return;
+    }
+    // Overlapping. Row r of the last dimension reads targets base_r + k * step, k in [0, row), so it
+    // touches the target chunks from base_r / target_chunk to (base_r + (row - 1) * step) /
+    // target_chunk. A stable counting sort over fixed blocks of rows lists, for every chunk, the rows
+    // that touch it in row order; then one task per chunk adds the part of each row that falls into
+    // the chunk. Every target thus adds its contributions in row-major order (rows ascending, then
+    // k), the order of the sequential definition, at any thread count.
+    const std::int64_t rows = count / row;
+    const std::int64_t chunks = (n + target_chunk - 1) / target_chunk;
+    const std::int64_t rows_per_block = std::max<std::int64_t>(1, block_elements / row);
+    const std::int64_t blocks = (rows + rows_per_block - 1) / rows_per_block;
+    const std::int64_t span = (row - 1) * step;
+    auto base_of = [&](std::int64_t r) {
+        return offset + strided_offset(r, shape, strides, walked);
+    };
+    std::vector<std::int64_t> slot(static_cast<std::size_t>(blocks * chunks), 0);
+    for_range(parallel, blocks, rows_per_block * row, [&](std::int64_t b0, std::int64_t b1) {
+        for (std::int64_t b = b0; b < b1; ++b) {
+            std::int64_t* histogram = slot.data() + b * chunks;
+            for (std::int64_t r = b * rows_per_block, e = std::min(rows, r + rows_per_block); r < e;
+                 ++r) {
+                const std::int64_t base = base_of(r);
+                for (std::int64_t c = base / target_chunk; c <= (base + span) / target_chunk; ++c) {
+                    ++histogram[c];
+                }
+            }
+        }
+    });
+    std::vector<std::int64_t> chunk_start(static_cast<std::size_t>(chunks) + 1, 0);
+    std::int64_t running = 0;
+    for (std::int64_t c = 0; c < chunks; ++c) {
+        chunk_start[static_cast<std::size_t>(c)] = running;
+        for (std::int64_t b = 0; b < blocks; ++b) {
+            std::int64_t& entry = slot[static_cast<std::size_t>(b * chunks + c)];
+            const std::int64_t touching = entry;
+            entry = running;
+            running += touching;
+        }
+    }
+    chunk_start[static_cast<std::size_t>(chunks)] = running;
+    std::vector<std::int64_t> listed(static_cast<std::size_t>(running));
+    for_range(parallel, blocks, rows_per_block * row, [&](std::int64_t b0, std::int64_t b1) {
+        for (std::int64_t b = b0; b < b1; ++b) {
+            std::int64_t* next = slot.data() + b * chunks;
+            for (std::int64_t r = b * rows_per_block, e = std::min(rows, r + rows_per_block); r < e;
+                 ++r) {
+                const std::int64_t base = base_of(r);
+                for (std::int64_t c = base / target_chunk; c <= (base + span) / target_chunk; ++c) {
+                    listed[static_cast<std::size_t>(next[c]++)] = r;
+                }
+            }
+        }
+    });
+    const std::int64_t per_chunk = 1 + (running * row) / std::max<std::int64_t>(chunks, 1);
+    for_range(parallel, chunks, per_chunk, [&](std::int64_t c0, std::int64_t c1) {
+        std::vector<float> sums(static_cast<std::size_t>(target_chunk));
+        for (std::int64_t c = c0; c < c1; ++c) {
+            const std::int64_t t0 = c * target_chunk;
+            const std::int64_t t1 = std::min(n, t0 + target_chunk);
+            std::fill(sums.begin(), sums.end(), 0.0f);
+            float* acc = sums.data() - t0; // acc[t] for t in [t0, t1)
+            for (std::int64_t e = chunk_start[static_cast<std::size_t>(c)];
+                 e < chunk_start[static_cast<std::size_t>(c) + 1]; ++e) {
+                const std::int64_t r = listed[static_cast<std::size_t>(e)];
+                const std::int64_t base = base_of(r);
+                const float* src = g + r * row;
+                if (step == 0) { // every element of the row reads base
+                    for (std::int64_t k = 0; k < row; ++k) {
+                        acc[base] += src[k];
+                    }
+                    continue;
+                }
+                // The k with t0 <= base + k * step < t1.
+                const std::int64_t k0 = base >= t0 ? 0 : (t0 - base + step - 1) / step;
+                const std::int64_t k1 = std::min(row, (t1 - base + step - 1) / step);
+                if (step == 1) {
+                    float* dst = acc + base;
+                    for (std::int64_t k = k0; k < k1; ++k) {
+                        dst[k] += src[k];
+                    }
+                } else {
+                    for (std::int64_t k = k0; k < k1; ++k) {
+                        acc[base + k * step] += src[k];
+                    }
+                }
+            }
+            std::copy(sums.begin(), sums.begin() + (t1 - t0), out + t0);
         }
     });
 }
@@ -450,6 +639,59 @@ void nonzero(bool parallel, const T* mask, const std::int64_t* shape, int ndim,
     });
 }
 
+// ---- unique ------------------------------------------------------------------------------------
+
+// Sorted position i starts a run unless it equals the value before it (a NaN never does).
+inline bool run_start(const float* sorted, std::int64_t i) {
+    return i == 0 || !(sorted[i] == sorted[i - 1]);
+}
+
+void count_unique(bool parallel, const float* sorted, std::int64_t n, std::int64_t* offsets) {
+    const std::int64_t blocks = mask_blocks(n);
+    offsets[0] = 0;
+    for_range(parallel, blocks, mask_block, [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t b = begin; b < end; ++b) {
+            std::int64_t c = 0;
+            for (std::int64_t i = b * mask_block, e = std::min(n, i + mask_block); i < e; ++i) {
+                c += run_start(sorted, i) ? 1 : 0;
+            }
+            offsets[b + 1] = c;
+        }
+    });
+    for (std::int64_t b = 0; b < blocks; ++b) {
+        offsets[b + 1] += offsets[b];
+    }
+}
+
+void unique(bool parallel, const float* sorted, const std::int64_t* order,
+            const std::int64_t* offsets, std::int64_t n, float* values, std::int64_t* inverse,
+            std::int64_t* counts) {
+    const std::int64_t blocks = mask_blocks(n);
+    const std::int64_t total = offsets[blocks];
+    // starts[k]: the sorted position where run k begins; starts[total] = n closes the last run.
+    std::vector<std::int64_t> starts(static_cast<std::size_t>(total) + 1);
+    starts[static_cast<std::size_t>(total)] = n;
+    for_range(parallel, blocks, mask_block, [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t b = begin; b < end; ++b) {
+            std::int64_t run = offsets[b] - 1; // the run of the value before the block
+            for (std::int64_t i = b * mask_block, e = std::min(n, i + mask_block); i < e; ++i) {
+                if (run_start(sorted, i)) {
+                    ++run;
+                    values[run] = sorted[i];
+                    starts[static_cast<std::size_t>(run)] = i;
+                }
+                inverse[order[i]] = run;
+            }
+        }
+    });
+    for_range(parallel, total, 1, [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t k = begin; k < end; ++k) {
+            counts[k] =
+                starts[static_cast<std::size_t>(k) + 1] - starts[static_cast<std::size_t>(k)];
+        }
+    });
+}
+
 // ---- hardmax -----------------------------------------------------------------------------------
 
 void hardmax(bool parallel, const float* x, float* out, std::int64_t outer, std::int64_t length,
@@ -522,6 +764,28 @@ void index_add_f32_parallel(const float* gradient, const std::int64_t* indices, 
                             std::int64_t outer, std::int64_t axis, std::int64_t count,
                             std::int64_t inner) {
     index_add(true, gradient, indices, out, outer, axis, count, inner);
+}
+
+void gather_rows_f32_sequential(const float* x, const std::int64_t* rows_of, float* out,
+                                std::int64_t count, std::int64_t inner) {
+    gather_rows(false, x, rows_of, out, count, inner);
+}
+
+void gather_rows_f32_parallel(const float* x, const std::int64_t* rows_of, float* out,
+                              std::int64_t count, std::int64_t inner) {
+    gather_rows(true, x, rows_of, out, count, inner);
+}
+
+void strided_add_f32_sequential(const float* gradient, float* out, std::int64_t n,
+                                std::int64_t offset, const std::int64_t* shape,
+                                const std::int64_t* strides, int ndim) {
+    strided_add(false, gradient, out, n, offset, shape, strides, ndim);
+}
+
+void strided_add_f32_parallel(const float* gradient, float* out, std::int64_t n,
+                              std::int64_t offset, const std::int64_t* shape,
+                              const std::int64_t* strides, int ndim) {
+    strided_add(true, gradient, out, n, offset, shape, strides, ndim);
 }
 
 void scatter_f32_sequential(const float* x, const std::int64_t* index, const float* src, float* out,
@@ -600,6 +864,26 @@ void nonzero_f32_sequential(const float* x, const std::int64_t* shape, int ndim,
 void nonzero_f32_parallel(const float* x, const std::int64_t* shape, int ndim,
                           const std::int64_t* offsets, std::int64_t* out) {
     nonzero(true, x, shape, ndim, offsets, out);
+}
+
+void count_unique_f32_sequential(const float* sorted, std::int64_t n, std::int64_t* offsets) {
+    count_unique(false, sorted, n, offsets);
+}
+
+void count_unique_f32_parallel(const float* sorted, std::int64_t n, std::int64_t* offsets) {
+    count_unique(true, sorted, n, offsets);
+}
+
+void unique_f32_sequential(const float* sorted, const std::int64_t* order,
+                           const std::int64_t* offsets, std::int64_t n, float* values,
+                           std::int64_t* inverse, std::int64_t* counts) {
+    unique(false, sorted, order, offsets, n, values, inverse, counts);
+}
+
+void unique_f32_parallel(const float* sorted, const std::int64_t* order,
+                         const std::int64_t* offsets, std::int64_t n, float* values,
+                         std::int64_t* inverse, std::int64_t* counts) {
+    unique(true, sorted, order, offsets, n, values, inverse, counts);
 }
 
 void hardmax_f32_sequential(const float* x, float* out, std::int64_t outer, std::int64_t length,

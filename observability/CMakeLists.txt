@@ -8,7 +8,11 @@ if(MENSURFLOW_ENABLE_TRACING)
     message(STATUS "Tracing: enabled")
 endif()
 
-add_executable(observe observe.cpp)
+# Demo programs: every programs/*.cpp registers itself (programs/registry.hpp). CONFIGURE_DEPENDS
+# re-globs on each build, so a new file is picked up without re-running cmake by hand.
+file(GLOB OBSERVE_PROGRAMS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/programs/*.cpp)
+
+add_executable(observe observe.cpp ${OBSERVE_PROGRAMS})
 target_link_libraries(observe PRIVATE mensurflow)
 target_include_directories(observe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -27,7 +31,7 @@ if(MENSURFLOW_NO_VECTORIZE)
     get_target_property(library_sources mensurflow SOURCES)
     set(scalar_sources "")
     foreach(source IN LISTS library_sources)
-        if(NOT source MATCHES "backends/(cuda|metal)/")
+        if(NOT source MATCHES "backends/(cuda|metal|vulkan)/|vulkan_shaders")
             list(APPEND scalar_sources "${PROJECT_SOURCE_DIR}/${source}")
         endif()
     endforeach()
@@ -47,7 +51,7 @@ if(MENSURFLOW_NO_VECTORIZE)
         target_compile_definitions(mensurflow_scalar PUBLIC MENSURFLOW_ENABLE_TRACING)
     endif()
 
-    add_executable(observe_scalar observe.cpp)
+    add_executable(observe_scalar observe.cpp ${OBSERVE_PROGRAMS})
     target_link_libraries(observe_scalar PRIVATE mensurflow_scalar)
     target_include_directories(observe_scalar PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(observe_scalar PRIVATE OBSERVE_SCALAR_BUILD=1)

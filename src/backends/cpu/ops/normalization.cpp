@@ -712,6 +712,75 @@ void batch_norm_backward_f32(const float* x, const float* dy, const float* w,
 // ------------------------------------------------------------------------------ group norm
 namespace {
 
+// The statistics of one group-norm line in a single pass over it: the sums of d = x - shift and of
+// d^2 with shift = the line's first element, so a large mean does not cancel (var = E[d^2] -
+// E[d]^2 with E[d] small). Eight float lanes (lane k: elements i % 8 == k) over chunks of 256
+// elements, each chunk's lanes added in lane order into double; the tail in double. SSE2 and the
+// portable loop give the same bits.
+constexpr std::int64_t moment_chunk = 256;
+
+#if defined(MENSURFLOW_NORM_SSE2)
+void chunk_moments(const float* x, std::int64_t n, float shift, double& sum, double& sum_sq) {
+    const __m128 c = _mm_set1_ps(shift);
+    __m128 s_lo = _mm_setzero_ps(), s_hi = _mm_setzero_ps();
+    __m128 q_lo = _mm_setzero_ps(), q_hi = _mm_setzero_ps();
+    for (std::int64_t i = 0; i < n; i += lanes) {
+        const __m128 a = _mm_sub_ps(_mm_loadu_ps(x + i), c);
+        const __m128 b = _mm_sub_ps(_mm_loadu_ps(x + i + 4), c);
+        s_lo = _mm_add_ps(s_lo, a);
+        s_hi = _mm_add_ps(s_hi, b);
+        q_lo = _mm_add_ps(q_lo, _mm_mul_ps(a, a));
+        q_hi = _mm_add_ps(q_hi, _mm_mul_ps(b, b));
+    }
+    float acc[lanes];
+    _mm_storeu_ps(acc, s_lo);
+    _mm_storeu_ps(acc + 4, s_hi);
+    sum += combine(acc);
+    _mm_storeu_ps(acc, q_lo);
+    _mm_storeu_ps(acc + 4, q_hi);
+    sum_sq += combine(acc);
+}
+#else
+void chunk_moments(const float* x, std::int64_t n, float shift, double& sum, double& sum_sq) {
+    float acc_s[lanes] = {};
+    float acc_q[lanes] = {};
+    for (std::int64_t i = 0; i < n; i += lanes) {
+        for (int k = 0; k < lanes; ++k) {
+            const float d = x[i + k] - shift;
+            acc_s[k] += d;
+            acc_q[k] += d * d;
+        }
+    }
+    sum += combine(acc_s);
+    sum_sq += combine(acc_q);
+}
+#endif
+
+// mean and 1 / sqrt(var + eps) of one line (biased variance, as torch's group_norm).
+void line_statistics(const float* x, std::int64_t n, double inv_length, float eps, float& mean,
+                     float& inv) {
+    const float shift = n > 0 ? x[0] : 0.0f;
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    std::int64_t i = 0;
+    for (; i + lanes <= n; i += moment_chunk) {
+        const std::int64_t length = std::min(moment_chunk, (n - i) / lanes * lanes);
+        chunk_moments(x + i, length, shift, sum, sum_sq);
+        if (length < moment_chunk) {
+            i += length;
+            break;
+        }
+    }
+    for (; i < n; ++i) {
+        const double d = static_cast<double>(x[i]) - shift;
+        sum += d;
+        sum_sq += d * d;
+    }
+    const double mean_d = sum * inv_length;
+    mean = static_cast<float>(shift + mean_d);
+    inv = inverse_std(std::max(0.0, sum_sq * inv_length - mean_d * mean_d), eps);
+}
+
 // One (sample, group) line per item: the line's statistics and every output of it belong to one
 // task, so the thread count cannot change the bits.
 template <class Body>
@@ -735,8 +804,9 @@ void group_norm(bool parallel, const float* x, const float* w, const float* b, f
         for (std::int64_t line = begin; line < end; ++line) {
             const float* in = x + line * length;
             float* out = y + line * length;
-            const float mean = static_cast<float>(line_sum(in, length) * inv_length);
-            const float inv = inverse_std(line_sum_sq_dev(in, length, mean) * inv_length, eps);
+            float mean = 0.0f;
+            float inv = 0.0f;
+            line_statistics(in, length, inv_length, eps, mean, inv);
             const std::int64_t c0 = line % groups * per_group;
             for (std::int64_t k = 0; k < per_group; ++k) {
                 const float scale = inv * (w != nullptr ? w[c0 + k] : 1.0f);
@@ -767,8 +837,9 @@ void group_norm_backward(bool parallel, const float* x, const float* dy, const f
         for (std::int64_t line = begin; line < end; ++line) {
             const float* in = x + line * length;
             const float* grad = dy + line * length;
-            const float mean = static_cast<float>(line_sum(in, length) * inv_length);
-            const float inv = inverse_std(line_sum_sq_dev(in, length, mean) * inv_length, eps);
+            float mean = 0.0f;
+            float inv = 0.0f;
+            line_statistics(in, length, inv_length, eps, mean, inv);
             const std::int64_t c0 = line % groups * per_group;
             // The line sums of g = dy * w and of g * xhat, from per-channel sums.
             double sum_g = 0.0;

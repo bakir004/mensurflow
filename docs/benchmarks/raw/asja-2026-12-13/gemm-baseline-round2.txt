@@ -1,0 +1,24 @@
+=== Neural-network shaped products C[m,n] = A[m,k] * B[k,n] vs reference BLAS, float32 ===
+cpu: AMD Ryzen 9 5900X 12-Core Processor | hardware threads: 24 | OpenMP threads: 24
+compiler: msvc 1951 | OpenMP: yes (2.0) | AVX2: yes | build: Release
+timing: 1 warm-up call(s), median of 7 samples (3 if a call takes over 0.2 s), each sample at least 2 ms
+for comparable numbers: plugged in, High performance power plan, other programs closed, run twice
+OpenBLAS: OpenBLAS 0.3.34 DYNAMIC_ARCH NO_AFFINITY Zen MAX_THREADS=64, core Zen
+MKL: Intel(R) oneAPI Math Kernel Library Version 2026.2-Product Build 20260915 for Intel(R) 64 architecture applications, kernels mkl_def.3.dll
+AOCL-BLIS: AOCL-BLAS 5.2.0 Build 20260104, configuration zen3
+api: mensurflow::matmul on tensors (new output tensor per call)
+before each library's timing: 500 ms pause, then 0 ms of calls (settle=, warm=)
+GFLOP/s are medians over 2 rounds; * = best thread count of that library; /name = ours* / theirs* (above 1.00: we are faster)
+
+shape                                   m      n      k pool |   our1   obl1   mkl1  aocl1   api1 |   our6   obl6   mkl6  aocl6   api6 |  our12  obl12  mkl12 aocl12  api12 |  our24  obl24  mkl24 aocl24  api24 |   our*   obl*   mkl*  aocl*   api* |   /obl   /mkl  /aocl   /api
+custom                                  2    512    784    1 |     16      6     34     31     16 |     31      8     19     45     34 |     35      8     17     41     34 |     31      8     17     27     35 |     35      8     34     45     35 |   4.22   1.03   0.76   1.00
+custom                                  3    512    784    1 |     23      8     29     43     24 |     69     15     23     66     67 |     60     14     21     62     67 |     70     15     21     41     68 |     70     15     29     66     68 |   4.62   2.38   1.06   1.03
+custom                                  4    512    784    1 |     31     13     37     52     31 |     95     24     36     84     91 |     95     21     34     82     94 |     95     21     33     55     92 |     95     24     37     84     94 |   4.03   2.59   1.13   1.00
+custom                                  5    512    784    1 |     38     14     35     58     39 |    115     25     40     97    117 |    122     30     38    101    127 |    123     30     38     67    129 |    123     30     40    101    129 |   4.05   3.05   1.22   0.96
+
+best-vs-best (ours* / theirs*):
+  obl                    geometric mean 4.226, lowest 4.03, we are faster on 4 of 4 shapes
+  mkl                    geometric mean 2.096, lowest 1.03, we are faster on 4 of 4 shapes
+  aocl                   geometric mean 1.028, lowest 0.76, we are faster on 3 of 4 shapes
+  api                    geometric mean 0.997, lowest 0.96, we are faster on 2 of 4 shapes
+  fastest of the above   geometric mean 1.028, lowest 0.76, we are faster on 3 of 4 shapes

@@ -28,6 +28,28 @@ inline double hardswish(double x) { return x < -3 ? x * 0.0 : (x > 3 ? x : x * (
 inline double hardsigmoid(double x) { return x < -3 ? 0.0 : (x > 3 ? 1.0 : (x + 3.0) / 6.0); }
 inline double relu6(double x) { return x < 0 ? 0.0 : (x > 6 ? 6.0 : x); }
 inline double squared_relu(double x) { return x < 0 ? 0.0 : x * x; }
+inline double selu(double x) {
+    return 1.0507009873554805 * (x < 0 ? 1.6732632423543772 * std::expm1(x) : x);
+}
+inline double celu(double x, double alpha) {
+    return x < 0 ? alpha * std::expm1(x / alpha) : x;
+}
+inline double mish(double x) {
+    return x * std::tanh(std::log1p(std::exp(x)));
+}
+inline double softsign(double x) { return x / (1 + std::abs(x)); }
+inline double hardshrink(double x, double lambda) {
+    return -lambda <= x && x <= lambda ? 0.0 : x;
+}
+inline double softshrink(double x, double lambda) {
+    if (std::isnan(x)) {
+        return x;
+    }
+    return x > lambda ? x - lambda : (x < -lambda ? x + lambda : 0.0);
+}
+inline double thresholded_relu(double x, double threshold) {
+    return x <= threshold ? 0.0 : x;
+}
 inline double atan2(double y, double x) { return std::atan2(y, x); }
 inline double fmod(double x, double y) { return std::fmod(x, y); }
 inline double floor_div(double x, double y) { return std::floor(x / y); }

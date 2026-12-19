@@ -136,6 +136,19 @@ Tensor view_gradient(const Tensor& gradient, const Shape& parent_shape, std::int
     return out;
 }
 
+Tensor strided_gradient(const Tensor& gradient, std::int64_t n, std::int64_t view_offset,
+                        const Strides& view_strides) {
+    Tensor out = Tensor::empty({n}, DType::F32, gradient.device());
+    if (n == 0) {
+        return out;
+    }
+    OpArgs args{{gradient.contiguous()}, {out}};
+    args.view_offset = view_offset;
+    args.view_strides = view_strides;
+    dispatch(OpId::AsStridedBackward, args, Execution::Auto);
+    return out;
+}
+
 bool enabled() { return no_grad_depth == 0; }
 
 NoGradGuard::NoGradGuard() { ++no_grad_depth; }

@@ -1,0 +1,2 @@
+  dot on cpu:0
+dot_test passed

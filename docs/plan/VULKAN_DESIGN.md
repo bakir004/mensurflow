@@ -1,5 +1,9 @@
 # Vulkan Backend Design
 
+> Implemented in `src/backends/vulkan/`; [docs/VULKAN.md](../VULKAN.md) describes the backend as
+> built and where it differs from this plan (no VMA or volk: a small run-time loader and a caching
+> pool; descriptor pools per batch rather than push descriptors).
+
 How to structure the Vulkan compute backend: RAII ownership, device setup,
 memory, command submission, pipelines and descriptors, and shader-writing
 practices. It starts from the current `vulkan/main.cpp` prototype and fixes

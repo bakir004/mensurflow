@@ -832,15 +832,28 @@ TuneReport Tuner::tune(const Algorithm& algorithm, const std::vector<Tensor>& in
         }
         const TuningConfig defaults = tunable->defaults();
         result.default_settings = detail::from_config(*tunable, defaults);
+        const std::vector<SearchRegion> space = tunable->space(call.args);
+        for (const SearchRegion& region : space) {
+            TuningRegionInfo info;
+            info.name = region.name;
+            info.start = detail::from_config(*tunable, region.start);
+            for (const detail::SearchAxis& axis : region.axes) {
+                info.axes.push_back({tunable->params[static_cast<std::size_t>(axis.param)],
+                                     axis.values});
+            }
+            info.points = detail::region_points(*tunable, region, call.args).size();
+            result.space_size += info.points;
+            result.regions.push_back(std::move(info));
+        }
+        if (options.space_only) {
+            report.calls.push_back(result);
+            return;
+        }
         if (reuse(result, result.op, device_type, tunable->version)) {
             return;
         }
-        const std::vector<SearchRegion> space = tunable->space(call.args);
         if (space.empty()) {
             return; // nothing to tune for this call
-        }
-        for (const SearchRegion& region : space) {
-            result.space_size += detail::region_points(*tunable, region, call.args).size();
         }
 
         const detail::KernelFn kernel = registry.dispatcher().lookup(kernel_key);
@@ -892,6 +905,9 @@ TuneReport Tuner::tune(const Algorithm& algorithm, const std::vector<Tensor>& in
                 }
                 measured[config] = ms;
                 result.points.push_back(point);
+                if (options.on_point) {
+                    options.on_point(result, point);
+                }
                 times.push_back(ms);
             }
             return times;
@@ -1024,6 +1040,10 @@ TuneReport Tuner::tune(const Algorithm& algorithm, const std::vector<Tensor>& in
     // 2. Kernel settings of each call, on the device it ran on.
     for (const RecordedCall& call : recorded) {
         tune_kernel(call, call.device);
+    }
+
+    if (options.space_only) {
+        return report;
     }
 
     // 3. The device of each Execution::Auto call.

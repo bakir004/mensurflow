@@ -37,70 +37,80 @@ Tensor unary_op(detail::OpId op, const Tensor& x, Execution execution, float alp
     const DType dtype = x.defined() ? x.dtype() : DType::F32;
     Tensor out = unary_forward(op, x, dtype, execution, alpha, beta, approximate);
     if (x.requires_grad()) {
-        detail::AutogradAccess::record(out, {x}, [x, op, approximate](const Tensor& gradient) {
-            // Activations with a backward kernel use it (parallel, and the same values as the
-            // explicit *_backward calls); the rest are computed here on the host.
-            switch (op) {
-            case detail::OpId::Relu:
-                detail::autograd::propagate(x, relu_backward(x, gradient));
-                return;
-            case detail::OpId::Sigmoid:
-                detail::autograd::propagate(x, sigmoid_backward(x, gradient));
-                return;
-            case detail::OpId::Tanh:
-                detail::autograd::propagate(x, tanh_backward(x, gradient));
-                return;
-            case detail::OpId::Gelu:
-                detail::autograd::propagate(x, gelu_backward(x, gradient, approximate));
-                return;
-            case detail::OpId::Silu:
-                detail::autograd::propagate(x, silu_backward(x, gradient));
-                return;
-            default:
-                break;
-            }
-            const auto input = x.to_vector<float>();
-            const auto upstream = gradient.to_vector<float>();
-            std::vector<float> values(upstream.size());
-            for (std::size_t i = 0; i < values.size(); ++i) {
-                const float value = input[i];
+        detail::AutogradAccess::record(
+            out, {x}, [x, op, alpha, beta, approximate](const Tensor& gradient) {
+                // Activations with a backward kernel use it (parallel, and the same values as the
+                // explicit *_backward calls); the rest are computed here on the host.
                 switch (op) {
-                case detail::OpId::Neg:
-                    values[i] = -upstream[i];
-                    break;
-                case detail::OpId::Abs:
-                    values[i] = value < 0.0f ? -upstream[i] : upstream[i];
-                    break;
-                case detail::OpId::Square:
-                    values[i] = 2.0f * value * upstream[i];
-                    break;
-                case detail::OpId::Sqrt:
-                    values[i] = upstream[i] / (2.0f * std::sqrt(value));
-                    break;
-                case detail::OpId::Exp:
-                    values[i] = std::exp(value) * upstream[i];
-                    break;
-                case detail::OpId::Log:
-                    values[i] = upstream[i] / value;
-                    break;
-                case detail::OpId::Rsqrt:
-                    values[i] = -0.5f * std::pow(value, -1.5f) * upstream[i];
-                    break;
-                case detail::OpId::Sin:
-                    values[i] = std::cos(value) * upstream[i];
-                    break;
-                case detail::OpId::Cos:
-                    values[i] = -std::sin(value) * upstream[i];
-                    break;
-                case detail::OpId::Reciprocal:
-                    values[i] = -upstream[i] / (value * value);
-                    break;
+                case detail::OpId::Relu:
+                    detail::autograd::propagate(x, relu_backward(x, gradient));
+                    return;
+                case detail::OpId::Sigmoid:
+                    detail::autograd::propagate(x, sigmoid_backward(x, gradient));
+                    return;
+                case detail::OpId::Tanh:
+                    detail::autograd::propagate(x, tanh_backward(x, gradient));
+                    return;
+                case detail::OpId::Gelu:
+                    detail::autograd::propagate(x, gelu_backward(x, gradient, approximate));
+                    return;
+                case detail::OpId::Silu:
+                    detail::autograd::propagate(x, silu_backward(x, gradient));
+                    return;
+                case detail::OpId::LeakyRelu:
+                    detail::autograd::propagate(x, leaky_relu_backward(x, gradient, alpha));
+                    return;
+                case detail::OpId::Elu:
+                    detail::autograd::propagate(x, elu_backward(x, gradient, alpha));
+                    return;
+                case detail::OpId::Softplus:
+                    detail::autograd::propagate(x, softplus_backward(x, gradient, alpha, beta));
+                    return;
                 default:
-                    throw std::logic_error("autograd: unsupported unary operation");
+                    break;
                 }
-            }
-            detail::autograd::propagate(x, Tensor::from_vector(values, x.shape(), x.device()));
-        });
+                const auto input = x.to_vector<float>();
+                const auto upstream = gradient.to_vector<float>();
+                std::vector<float> values(upstream.size());
+                for (std::size_t i = 0; i < values.size(); ++i) {
+                    const float value = input[i];
+                    switch (op) {
+                    case detail::OpId::Neg:
+                        values[i] = -upstream[i];
+                        break;
+                    case detail::OpId::Abs:
+                        values[i] = value < 0.0f ? -upstream[i] : upstream[i];
+                        break;
+                    case detail::OpId::Square:
+                        values[i] = 2.0f * value * upstream[i];
+                        break;
+                    case detail::OpId::Sqrt:
+                        values[i] = upstream[i] / (2.0f * std::sqrt(value));
+                        break;
+                    case detail::OpId::Exp:
+                        values[i] = std::exp(value) * upstream[i];
+                        break;
+                    case detail::OpId::Log:
+                        values[i] = upstream[i] / value;
+                        break;
+                    case detail::OpId::Rsqrt:
+                        values[i] = -0.5f * std::pow(value, -1.5f) * upstream[i];
+                        break;
+                    case detail::OpId::Sin:
+                        values[i] = std::cos(value) * upstream[i];
+                        break;
+                    case detail::OpId::Cos:
+                        values[i] = -std::sin(value) * upstream[i];
+                        break;
+                    case detail::OpId::Reciprocal:
+                        values[i] = -upstream[i] / (value * value);
+                        break;
+                    default:
+                        throw std::logic_error("autograd: unsupported unary operation");
+                    }
+                }
+                detail::autograd::propagate(x, Tensor::from_vector(values, x.shape(), x.device()));
+            });
     }
     return out;
 }
@@ -338,8 +348,10 @@ Tensor softplus(const Tensor& x, float beta, float threshold, Execution executio
 
 namespace {
 
+// alpha and beta are the forward op's parameters, passed to the kernel as the forward does.
 Tensor activation_backward(detail::OpId op, const Tensor& x, const Tensor& gradient,
-                           bool approximate, Execution execution) {
+                           bool approximate, Execution execution, float alpha = 1.0f,
+                           float beta = 20.0f) {
     require_compatible(x, gradient, detail::op_name(op));
     if (x.shape() != gradient.shape()) {
         throw std::invalid_argument(std::string(detail::op_name(op)) +
@@ -350,6 +362,8 @@ Tensor activation_backward(detail::OpId op, const Tensor& x, const Tensor& gradi
     Tensor out = Tensor::empty(x.shape(), x.dtype(), x.device());
     detail::OpArgs args{{input, upstream}, {out}};
     args.approximate = approximate;
+    args.alpha = alpha;
+    args.beta = beta;
     detail::dispatch(op, args, execution);
     return out;
 }
@@ -375,6 +389,28 @@ Tensor gelu_backward(const Tensor& x, const Tensor& gradient, bool approximate,
 
 Tensor silu_backward(const Tensor& x, const Tensor& gradient, Execution execution) {
     return activation_backward(detail::OpId::SiluBackward, x, gradient, false, execution);
+}
+
+Tensor leaky_relu_backward(const Tensor& x, const Tensor& gradient, float negative_slope,
+                           Execution execution) {
+    return activation_backward(detail::OpId::LeakyReluBackward, x, gradient, false, execution,
+                               negative_slope);
+}
+
+Tensor elu_backward(const Tensor& x, const Tensor& gradient, float alpha, Execution execution) {
+    return activation_backward(detail::OpId::EluBackward, x, gradient, false, execution, alpha);
+}
+
+Tensor softplus_backward(const Tensor& x, const Tensor& gradient, float beta, float threshold,
+                         Execution execution) {
+    if (!(beta > 0.0f) || !std::isfinite(beta)) {
+        throw std::invalid_argument("softplus_backward: beta must be positive and finite");
+    }
+    if (!std::isfinite(threshold)) {
+        throw std::invalid_argument("softplus_backward: threshold must be finite");
+    }
+    return activation_backward(detail::OpId::SoftplusBackward, x, gradient, false, execution, beta,
+                               threshold);
 }
 
 Tensor sqrt(const Tensor& x, Execution execution) {
@@ -602,6 +638,75 @@ Tensor relu6(const Tensor& x, Execution execution) {
 
 Tensor squared_relu(const Tensor& x, Execution execution) {
     return unary_forward(detail::OpId::SquaredRelu, x, DType::F32, execution);
+}
+
+Tensor selu(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Selu, x, DType::F32, execution);
+}
+
+Tensor celu(const Tensor& x, float alpha, Execution execution) {
+    if (!(alpha > 0.0f) || !std::isfinite(alpha)) {
+        throw std::invalid_argument("celu: alpha must be positive and finite");
+    }
+    return unary_forward(detail::OpId::Celu, x, DType::F32, execution, alpha);
+}
+
+Tensor mish(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Mish, x, DType::F32, execution);
+}
+
+Tensor softsign(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::Softsign, x, DType::F32, execution);
+}
+
+Tensor hardshrink(const Tensor& x, float lambda, Execution execution) {
+    if (lambda < 0.0f || !std::isfinite(lambda)) {
+        throw std::invalid_argument("hardshrink: lambda must be nonnegative and finite");
+    }
+    return unary_forward(detail::OpId::Hardshrink, x, DType::F32, execution, lambda);
+}
+
+Tensor softshrink(const Tensor& x, float lambda, Execution execution) {
+    if (lambda < 0.0f || !std::isfinite(lambda)) {
+        throw std::invalid_argument("softshrink: lambda must be nonnegative and finite");
+    }
+    return unary_forward(detail::OpId::Softshrink, x, DType::F32, execution, lambda);
+}
+
+Tensor thresholded_relu(const Tensor& x, float threshold, Execution execution) {
+    if (!std::isfinite(threshold)) {
+        throw std::invalid_argument("thresholded_relu: threshold must be finite");
+    }
+    return unary_forward(detail::OpId::ThresholdedRelu, x, DType::F32, execution, threshold);
+}
+
+Tensor bitwise_and(const Tensor& a, const Tensor& b, Execution execution) {
+    const DType dtype = a.defined() ? a.dtype() : DType::I32;
+    return binary_forward(detail::OpId::BitwiseAnd, a, b, dtype, execution);
+}
+
+Tensor bitwise_or(const Tensor& a, const Tensor& b, Execution execution) {
+    const DType dtype = a.defined() ? a.dtype() : DType::I32;
+    return binary_forward(detail::OpId::BitwiseOr, a, b, dtype, execution);
+}
+
+Tensor bitwise_xor(const Tensor& a, const Tensor& b, Execution execution) {
+    const DType dtype = a.defined() ? a.dtype() : DType::I32;
+    return binary_forward(detail::OpId::BitwiseXor, a, b, dtype, execution);
+}
+
+Tensor bitwise_not(const Tensor& x, Execution execution) {
+    return unary_forward(detail::OpId::BitwiseNot, x, x.defined() ? x.dtype() : DType::I32, execution);
+}
+
+Tensor shift_left(const Tensor& x, const Tensor& count, Execution execution) {
+    const DType dtype = x.defined() ? x.dtype() : DType::I32;
+    return binary_forward(detail::OpId::ShiftLeft, x, count, dtype, execution);
+}
+
+Tensor shift_right(const Tensor& x, const Tensor& count, Execution execution) {
+    const DType dtype = x.defined() ? x.dtype() : DType::I32;
+    return binary_forward(detail::OpId::ShiftRight, x, count, dtype, execution);
 }
 
 Tensor atan2(const Tensor& y, const Tensor& x, Execution execution) {

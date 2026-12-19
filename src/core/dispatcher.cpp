@@ -93,6 +93,32 @@ const char* op_name(OpId op) {
         return "smooth_l1_loss";
     case OpId::KlDiv:
         return "kl_div";
+    case OpId::Selu:
+        return "selu";
+    case OpId::Celu:
+        return "celu";
+    case OpId::Mish:
+        return "mish";
+    case OpId::Softsign:
+        return "softsign";
+    case OpId::Hardshrink:
+        return "hardshrink";
+    case OpId::Softshrink:
+        return "softshrink";
+    case OpId::ThresholdedRelu:
+        return "thresholded_relu";
+    case OpId::BitwiseAnd:
+        return "bitwise_and";
+    case OpId::BitwiseOr:
+        return "bitwise_or";
+    case OpId::BitwiseXor:
+        return "bitwise_xor";
+    case OpId::BitwiseNot:
+        return "bitwise_not";
+    case OpId::ShiftLeft:
+        return "shift_left";
+    case OpId::ShiftRight:
+        return "shift_right";
     case OpId::Accuracy:
         return "accuracy";
     case OpId::Dot:
@@ -413,6 +439,34 @@ const char* op_name(OpId op) {
         return "group_norm";
     case OpId::GroupNormBackward:
         return "group_norm_backward";
+    case OpId::LeakyReluBackward:
+        return "leaky_relu_backward";
+    case OpId::EluBackward:
+        return "elu_backward";
+    case OpId::SoftplusBackward:
+        return "softplus_backward";
+    case OpId::GatherNd:
+        return "gather_nd";
+    case OpId::ScatterNd:
+        return "scatter_nd";
+    case OpId::AsStridedBackward:
+        return "as_strided_backward";
+    case OpId::Bitcast:
+        return "bitcast";
+    case OpId::DepthToSpace:
+        return "depth_to_space";
+    case OpId::SpaceToDepth:
+        return "space_to_depth";
+    case OpId::SpaceToBatch:
+        return "space_to_batch";
+    case OpId::BatchToSpace:
+        return "batch_to_space";
+    case OpId::ReverseSequence:
+        return "reverse_sequence";
+    case OpId::CountUnique:
+        return "count_unique";
+    case OpId::Unique:
+        return "unique";
     }
     throw std::invalid_argument("invalid OpId");
 }
@@ -471,7 +525,7 @@ Device execution_device(Execution execution, Device data_device) {
         if (data_device.type != DeviceType::CPU) {
             return data_device;
         }
-        for (DeviceType type : {DeviceType::CUDA, DeviceType::Metal}) {
+        for (DeviceType type : {DeviceType::CUDA, DeviceType::Metal, DeviceType::Vulkan}) {
             if (Registry::instance().find(type) != nullptr) {
                 return {type, 0};
             }

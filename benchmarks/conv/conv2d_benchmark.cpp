@@ -4,7 +4,7 @@
 //   conv2d_benchmark [--threads=1,6,12,24] [--batches=1,32] [--only=name] [--ref-threads=1,12]
 //                    [--more] [--compare [--rounds=3]] [--gemm]
 //                    [--pauses=1,3,10 [--rounds=3] [--strategy=folded|per-image|tiles]]
-//                    [--spin-us=2000]
+//                    [--spin-us=50000]
 //
 // --pauses times the parallel forward and backward passes call by call, back to back and after
 // each idle pause (milliseconds), as inside a network where other work runs between two

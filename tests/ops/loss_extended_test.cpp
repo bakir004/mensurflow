@@ -67,6 +67,31 @@ void check_pair_losses() {
     }
 }
 
+void check_vectorized_losses() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float subnormal = std::numeric_limits<float>::denorm_min();
+    const std::vector<float> values = {-1, 0, -2, 1, 0, 0, 0, -3, -4};
+    const std::vector<float> probabilities = {0.5f, 0, subnormal, -1, inf, nan, 1, 0.75f, 0.125f};
+    const auto x = Tensor::from_vector(values, {9});
+    const auto p = Tensor::from_vector(probabilities, {9});
+    std::vector<float> kl_expected;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        kl_expected.push_back(static_cast<float>(ref::kl_div(values[i], probabilities[i], false)));
+    }
+    const auto kl = mf::kl_div(x, p, Reduction::None).to_vector<float>();
+    test::require(test::matches_f32(kl, kl_expected, 1e-6f), "KL vector and tail values");
+
+    const std::vector<float> row = {2, -4, -3, -2, 1, 0, -90, -100, -0.5f};
+    const auto logits = Tensor::from_vector(row, {1, 9});
+    const auto labels = Tensor::from_vector<std::int64_t>({0}, {1});
+    for (float smoothing : {0.0f, 0.25f, 1.0f}) {
+        const float expected = static_cast<float>(ref::cross_entropy(row, 0, smoothing));
+        check_reductions([&](Reduction r) { return mf::cross_entropy(logits, labels, r, smoothing); },
+                         {expected}, {1});
+    }
+}
+
 void check_classification() {
     const auto logits = Tensor::from_vector<float>({-1, 4, 1, 4, 2, 3}, {3, 2}).transpose(0, 1);
     const auto labels = Tensor::from_vector<std::int64_t>({2, 0}, {2});
@@ -172,6 +197,7 @@ int main() {
     return test::run("loss_extended_test", [] {
         check_pair_losses();
         check_classification();
+        check_vectorized_losses();
         check_empty_and_errors();
         check_thread_counts();
     });

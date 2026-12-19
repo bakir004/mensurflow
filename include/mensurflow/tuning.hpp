@@ -72,6 +72,9 @@ enum class SearchMethod {
 const char* search_method_name(SearchMethod method);       // "binary" (sampling), "exhaustive"
 SearchMethod parse_search_method(const std::string& name); // invalid_argument for other names
 
+struct TunedCall;
+struct TunedPoint;
+
 struct TuneOptions {
     SearchMethod search = SearchMethod::BinarySampling;
     int max_sweeps = 4; // binary sampling: at most this many passes over the axes of a region
@@ -90,6 +93,12 @@ struct TuneOptions {
     // the best median so far stops being timed (it cannot win). 0: always time to the end.
     double give_up = 1.3;
     bool verbose = false; // print each call's result to std::cout as it is found
+    // Only report each tunable call's search space (TunedCall::regions) without measuring
+    // anything: no device choice, no whole-algorithm timing, nothing saved.
+    bool space_only = false;
+    // Called after each point is measured (or rejected), for progress displays. `call` holds the
+    // op, device, key, default settings and space size; its best so far is call.best_ms.
+    std::function<void(const TunedCall& call, const TunedPoint& point)> on_point;
 };
 
 using TuningValues = std::vector<std::pair<std::string, std::int64_t>>; // name = value, in order
@@ -103,6 +112,21 @@ struct TunedPoint {
     double ms = 0;         // median per call; 0 when rejected
     bool rejected = false; // its result disagreed with the default's, so it was not timed
     bool stopped = false;  // timing stopped early: already slower than give_up x the best
+};
+
+// One argument of a call's search space and the values it may take, in order.
+struct TuningAxisInfo {
+    std::string param;
+    std::vector<std::int64_t> values;
+};
+
+// One region of a call's search space (a kernel variant): where the search starts, which
+// parameters vary, and how many of its points the kernel allows for this call.
+struct TuningRegionInfo {
+    std::string name;
+    TuningValues start;
+    std::vector<TuningAxisInfo> axes;
+    std::size_t points = 0;
 };
 
 // One call the algorithm makes and what tuning found for it: the settings with the lowest time,
@@ -124,6 +148,7 @@ struct TunedCall {
     std::size_t space_size = 0;     // points the search could have measured
     double search_s = 0;            // seconds the search took
     std::vector<TunedPoint> points; // every point measured, in order; the first is the default
+    std::vector<TuningRegionInfo> regions; // the search space (kernel calls; empty for "auto")
 };
 
 struct TuneReport {
