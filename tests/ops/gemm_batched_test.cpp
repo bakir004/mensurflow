@@ -324,6 +324,9 @@ void test_errors() {
 
 int main() {
     return test::run("gemm_batched_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         test_kernels();
         for (Device device : list_devices()) {
             test_api(device);

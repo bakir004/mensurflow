@@ -219,6 +219,9 @@ void check_views_and_errors() {
 
 int main() {
     return test::run("cast_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         check_all_pairs();
         check_rounding();
         check_views_and_errors();

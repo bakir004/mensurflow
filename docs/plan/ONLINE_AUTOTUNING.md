@@ -1,5 +1,29 @@
 # Plan: Online Autotuning
 
+## Status (2026-12-20): framework in place
+
+The boundaries are implemented. The search itself and GPU timing are deliberately minimal, to be
+replaced:
+
+| Piece | Where | State |
+|---|---|---|
+| Switch | `mensurflow::init(argc, argv)` takes `--mf-autotune[=off\|use\|tune]` and `--mf-tuning-file=PATH` out of `argv`; `MENSURFLOW_AUTOTUNE` / `MENSURFLOW_TUNING_FILE` without `init`; `configure_autotune()` from code | done |
+| Modes | `use` (default: apply the file), `tune` (apply, and search what is missing), `off` | done |
+| Hook | `dispatch()` asks `OnlineTuner::before()` for a tunable kernel's settings, runs the call, and hands its time to `after()`. No wrapper, no `Algorithm` | done |
+| Per-kernel grid | Each kernel's fixed `TunableKernel::space` (the axes and their values), filtered by `allowed` | done (existing declarations) |
+| Size classes | Key values rounded up to 1, 2, 3, 4, 6, 8, 12, ... (2^k and 1.5·2^k); the CPU adds the exact thread count | done |
+| Search | `detail::StepSearch` (`next()` / `report(point, ms)`), chosen in `make_step_search`. The one strategy so far, `GridStepSearch`, measures the default first, then every allowed point | **replace / extend** |
+| Measuring | Synchronize, time the host span, synchronize; `warmup` untimed calls and `samples` timed calls per candidate; median | **replace on GPUs** with deferred timestamp timing (section 4) |
+| File | `mensurflow_online_tuning.txt`, tab-separated, one line per (machine, kernel, version, device, size class); other machines' lines kept; written to a temporary file and renamed; saved at exit in `tune` mode | done (no lock yet, section 7) |
+| Progress | `autotune_stats()`: calls, applied, candidates, timed, searches started/finished, results loaded, candidates measured/planned | done |
+| Tests | `tests/core/online_tuning_test.cpp`: size classes, the grid search on a synthetic function, the flags, a tune → save → reload → use cycle on a real kernel | done |
+| Example | `examples/online_autotune.cpp` | done |
+
+On the M3 Pro, the CPU matmul searches of the example (3 layer shapes) finish in the second epoch.
+The Metal and Vulkan grids have about 1,400 candidates for the same three shapes, at 4 calls each,
+so a plain grid needs hundreds of epochs there. That is the motivation for the search to come.
+Unfinished searches are not saved; they start again on the next run.
+
 ## Idea
 
 The user writes their program normally, with no wrappers, and runs it with autotuning switched on:

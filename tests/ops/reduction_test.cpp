@@ -129,6 +129,9 @@ void test_thread_stability() {
 
 int main() {
     return test::run("reduction_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         for (Device device : list_devices()) {
             test_public_api(device);
             test_views(device);

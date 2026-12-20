@@ -279,11 +279,13 @@ void test_minimal_api(Device id) {
     test::require(recorded.dispatches == before.dispatches + 2, "two dispatches recorded");
     test::require(recorded.submits == before.submits, "recording does not submit");
     test::require(recorded.waits == before.waits, "recording does not wait");
-    test::require(recorded.compute_to_compute >= before.compute_to_compute + 1,
-                  "a compute -> compute barrier between the dispatches");
+    test::require(recorded.barriers == before.barriers,
+                  "barriers are placed when the batch is submitted, not while recording");
 
     const vk::Completion done = vk::submit(stream);
     const auto submitted = stream.stats();
+    test::require(submitted.compute_to_compute >= before.compute_to_compute + 1,
+                  "a compute -> compute barrier between the dependent dispatches");
     test::require(submitted.submits == before.submits + 1, "one submit for the whole batch");
     test::require(submitted.waits == before.waits, "submitting does not wait");
     done.wait();
@@ -398,14 +400,21 @@ void test_fork_join_demo(Device id) {
                       "no submission or host wait between compute dispatches");
         test::require(recorded.transfers == uploaded.transfers,
                       "no intermediate transfers/readbacks between compute dispatches");
-        test::require(recorded.compute_to_compute - uploaded.compute_to_compute >= 3,
-                      "compute dependencies are ordered");
 
         const auto done = stream.flush(); // the only explicit compute submission
         const auto submitted = stream.stats();
         test::require(submitted.submits == recorded.submits + 1,
                       "one flush submits the compute batch");
         test::require(submitted.waits == recorded.waits, "flush does not block the CPU");
+        // Dependency levels: {A, B, D} run together, then C, which reads A and B. With staging
+        // uploads (discrete GPUs) the uploads are a level of their own in front.
+        const std::uint64_t levels = submitted.levels - recorded.levels;
+        const std::uint64_t barriers = submitted.barriers - recorded.barriers;
+        if (!vk::serial_schedule_forced()) {
+            test::require(levels == (uploaded.transfers > start.transfers ? 3u : 2u),
+                          "fork/join: A, B and D share a level, C follows");
+            test::require(barriers <= levels, "fork/join: one barrier per level boundary");
+        }
 
         // Useful CPU work after submission, before either result is needed. These are
         // independent references, not GPU intermediates copied back to the host.
@@ -438,6 +447,8 @@ void test_fork_join_demo(Device id) {
                   << " transfers=" << recorded.transfers - uploaded.transfers << '\n'
                   << "  flush: submits=" << submitted.submits - recorded.submits
                   << " waits=" << submitted.waits - recorded.waits << " completion=" << done.value()
+                  << " levels=" << levels << " barriers=" << barriers
+                  << " barriers_saved=" << submitted.barriers_saved - recorded.barriers_saved
                   << " cpu_reference_after_flush=PASS\n"
                   << "  result phase: transfers=" << read.transfers - submitted.transfers
                   << " submits=" << read.submits - submitted.submits
@@ -486,32 +497,48 @@ void test_workgroup_sum(Device id) {
     }
 }
 
-// The host drops a buffer right after recording a kernel that reads it, and the pool hands the
-// same memory to a new buffer, which the host fills with other data before anything is submitted.
-// The kernel must still see the old contents.
+// The host drops a buffer right after recording a kernel that reads it, and allocates a new buffer
+// of the same size, which it fills with other data before anything is submitted. The kernel must
+// still see the old contents. Two ways the pool can serve the new buffer:
+//   - renaming: a different allocation, so the queued kernel and the new owner never share memory;
+//   - reuse, once the bucket holds MemoryPool::rename_buffers allocations: the same memory, and the
+//     host write waits for the kernel that still reads it.
 void test_lifetime(Device id) {
     vk::Device& gpu = vk::device(id.index);
     vk::Stream& stream = gpu.stream();
     const std::uint32_t n = 1500000; // 6 MB: a pool bucket no other test uses
     const auto host_x = make_input(n, 61);
-    vk::DeviceBuffer out = vk::allocate(gpu, n * sizeof(float));
-    VkBuffer old_handle = VK_NULL_HANDLE;
-    {
-        vk::DeviceBuffer tmp = vk::upload(gpu, host_x);
-        old_handle = tmp->handle();
-        record_axpby(stream, *tmp, *tmp, *out, n, 1.0f, 1.0f); // OUT = 2X, not yet submitted
-    } // tmp released here, while only recorded
-    vk::DeviceBuffer reused = vk::upload(gpu, std::vector<float>(n, -7.0f));
-    test::require(reused->handle() == old_handle, "the pool handed the memory out again");
-    vk::submit(stream).wait();
-
     std::vector<float> want(n);
     for (std::size_t i = 0; i < n; ++i) {
         want[i] = 2 * host_x[i];
     }
-    require_equal(vk::readback<float>(stream, *out, n), want, "the kernel saw the old contents");
-    require_equal(vk::readback<float>(stream, *reused, n), std::vector<float>(n, -7.0f),
-                  "the new owner's data");
+    std::vector<vk::DeviceBuffer> filler; // holds the bucket at the renaming cap, second round
+    for (const bool rename : {true, false}) {
+        if (!rename) {
+            while (filler.size() < vk::MemoryPool::rename_buffers) {
+                filler.push_back(vk::allocate(gpu, n * sizeof(float)));
+            }
+        }
+        vk::DeviceBuffer out = vk::allocate(gpu, n * sizeof(float));
+        VkBuffer old_handle = VK_NULL_HANDLE;
+        {
+            vk::DeviceBuffer tmp = vk::upload(gpu, host_x);
+            old_handle = tmp->handle();
+            record_axpby(stream, *tmp, *tmp, *out, n, 1.0f, 1.0f); // OUT = 2X, not yet submitted
+        } // tmp released here, while only recorded
+        vk::DeviceBuffer reused = vk::upload(gpu, std::vector<float>(n, -7.0f));
+        if (rename) {
+            test::require(reused->handle() != old_handle,
+                          "renaming: the queued kernel's memory is not handed out");
+        } else {
+            test::require(reused->handle() == old_handle,
+                          "at the renaming cap the pool hands the memory out again");
+        }
+        vk::submit(stream).wait();
+        require_equal(vk::readback<float>(stream, *out, n), want, "the kernel saw the old contents");
+        require_equal(vk::readback<float>(stream, *reused, n), std::vector<float>(n, -7.0f),
+                      "the new owner's data");
+    }
 }
 
 #ifdef MENSURFLOW_ENABLE_TRACING

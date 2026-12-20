@@ -941,6 +941,13 @@ int cmd_program(const std::map<std::string, std::string>& flags) {
                 ",\"ok\":" + (max_error <= 1e-4 * std::max(1.0, max_value) ? "true" : "false") +
                 "}";
     };
+    std::string metrics;
+    ctx.metric = [&](const std::string& label, double value) {
+        metrics += (metrics.empty() ? "" : ",") + std::string("{\"label\":\"") +
+                   json_escape(label) + "\",\"value\":" + num(value) + "}";
+    };
+    // Every program reports how much data it moved, and whether any move was implicit.
+    const TransferStats moved_before = transfer_stats();
     std::string error;
     try {
         program.run(ctx);
@@ -951,11 +958,18 @@ int cmd_program(const std::map<std::string, std::string>& flags) {
     if (finished < begin) {
         finished = Clock::now(); // the program threw, or never called end()
     }
+    const TransferStats moved = transfer_stats();
+    ctx.metric("explicit moves (Tensor::to)", double(moved.explicit_moves - moved_before.explicit_moves));
+    ctx.metric("implicit moves", double(moved.implicit_moves - moved_before.implicit_moves));
+    ctx.metric("bytes moved", double(moved.explicit_bytes + moved.implicit_bytes -
+                                     moved_before.explicit_bytes - moved_before.implicit_bytes));
     const double total_ms = std::chrono::duration<double, std::milli>(finished - begin).count();
     std::cout << "{" << header_json() << ",\"program\":\"" << json_escape(program.name)
               << "\",\"file\":\"" << json_escape(program.file) << "\",\"device\":\""
               << to_string(device) << "\",\"execution\":\"" << execution_label(ctx.execution)
               << "\",\"iterations\":" << ctx.iterations << ",\"check\":" << check
+              << ",\"transfers\":\"" << transfers_name(transfers()) << "\",\"metrics\":["
+              << metrics << "]"
               << ",\"total_ms\":" << num(total_ms)
               << ",\"iteration_ms\":" << num(total_ms / ctx.iterations) << ",\"error\":\""
               << json_escape(error) << "\",\"traceEvents\":"

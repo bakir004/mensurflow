@@ -68,7 +68,7 @@ function draw() {
   if (!view.data || !$("timeline")) return;
   const d = view.data;
   $("p-label").textContent = d.device ? `${d.program} on ${d.device} (${d.execution || ""}) · ${d.person || ""} ${d.created_at ? "· " + ago(d.created_at) : ""}` : "";
-  renderTrace(IDS, d.traceEvents, { total_ms: d.total_ms, iteration_ms: d.iteration_ms, check: d.check, error: d.error, source: d.source,
+  renderTrace(IDS, d.traceEvents, { total_ms: d.total_ms, iteration_ms: d.iteration_ms, check: d.check, metrics: d.metrics, error: d.error, source: d.source,
     empty: d.empty || (state.listing.tracing ? "No events." : "Tracing is off in this build: configure with -DMENSURFLOW_ENABLE_TRACING=ON.") });
 }
 

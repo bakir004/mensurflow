@@ -4,6 +4,7 @@
 
 #include "backends/cpu/threads.hpp"
 #include "core/registry.hpp"
+#include "mensurflow/transfer.hpp"
 #include "mensurflow/tuning.hpp"
 
 #include <algorithm>
@@ -619,6 +620,7 @@ double median_ms(const std::function<void()>& run, const TuneOptions& options,
 // The call's arguments on `device` (the inputs copied there if they live elsewhere) with fresh
 // outputs, so measuring never overwrites the algorithm's tensors.
 OpArgs on_device(const OpArgs& args, Device device) {
+    detail::ImplicitMove implicit; // the tuner's own copies, not the program's
     OpArgs copy = args;
     for (Tensor& input : copy.inputs) {
         if (input.device() != device) {

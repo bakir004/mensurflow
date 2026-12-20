@@ -3,13 +3,14 @@
 //   Execution::CPU   run on the CPU.
 //   Execution::GPU   run on a GPU: the one the inputs already live on, otherwise the first
 //                    available of CUDA, Metal and Vulkan. Throws runtime_error if there is none.
-//   Execution::Auto  let the library choose: inside Algorithm::run(inputs, tuner), the device the
-//                    tuner measured as fastest for this op and these input shapes (see
-//                    mensurflow/tuning.hpp); otherwise the CPU.
+//   Execution::Auto  let the library choose. With explicit transfers (the default, see
+//                    mensurflow/transfer.hpp): the device the inputs live on. Inside
+//                    Algorithm::run(inputs, tuner): the device the tuner measured as fastest.
 //
-// Where an op runs is independent of where its data lives. If they differ, the inputs are copied
-// to the execution device and the result is copied back, so the returned tensor is always on the
-// inputs' device. Those copies cost time; keep data on the device you run on to avoid them.
+// Data moves only when the program moves it (Tensor::to). An Execution that names another device
+// than the inputs' throws TransferRequired, unless implicit transfers are switched on; then the
+// inputs are copied to the execution device and the result back, and the copies are counted and
+// traced as implicit.
 #pragma once
 
 namespace mensurflow {

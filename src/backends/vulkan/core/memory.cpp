@@ -152,40 +152,74 @@ std::unique_ptr<Allocation> MemoryPool::create(MemoryKind kind, VkDeviceSize siz
 }
 
 std::unique_ptr<Allocation> MemoryPool::acquire(MemoryKind kind, VkDeviceSize bytes,
-                                                std::uint64_t completed) {
+                                                std::uint64_t completed, std::uint64_t recording) {
     const VkDeviceSize size = bucket_size(bytes);
+    const auto take = [&](auto it) {
+        auto allocation = std::move(it->second);
+        allocation->from_cache = true;
+        cache_.erase(it);
+        cached_bytes_ -= size;
+        ++live_;
+        return allocation;
+    };
+    const auto in_open_batch = [&](const Allocation& a) {
+        return recording != 0 && a.last_use >= recording;
+    };
+    bool renaming = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto [first, last] = cache_.equal_range({kind, size});
-        auto pick = last;
+        auto pick = last, open_pick = last;
         for (auto it = first; it != last; ++it) {
             if (it->second->last_use <= completed) {
                 pick = it; // finished: nobody waits
                 break;
             }
-            if (kind == MemoryKind::Device && pick == last) {
-                pick = it; // still in use, but stream order makes reuse safe (see memory.hpp)
+            if (kind != MemoryKind::Device) {
+                continue;
+            }
+            // Still in use, but stream order makes reuse safe (see the top of memory.hpp). Memory
+            // of the batch being recorded comes last: reusing it orders the new owner's work after
+            // the old owner's.
+            if (in_open_batch(*it->second)) {
+                if (open_pick == last) {
+                    open_pick = it;
+                }
+            } else if (pick == last) {
+                pick = it;
             }
         }
         if (pick != last) {
-            auto allocation = std::move(pick->second);
-            allocation->from_cache = true;
-            cache_.erase(pick);
-            cached_bytes_ -= size;
-            ++live_;
-            return allocation;
+            return take(pick);
         }
+        // Renaming is bounded like Tomasulo's physical registers: at most rename_buffers
+        // allocations per bucket. Past that (or for large buffers) reuse, and let the stream order
+        // the new owner's work after the old owner's.
+        if (open_pick != last && (size > rename_limit || bucket_count_[{kind, size}] >= rename_buffers)) {
+            return take(open_pick);
+        }
+        renaming = open_pick != last;
     }
     std::unique_ptr<Allocation> allocation;
     try {
         allocation = create(kind, size);
     } catch (const std::bad_alloc&) {
+        if (renaming) {
+            // Out of memory: give up the parallelism, reuse the open batch's buffer.
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto [first, last] = cache_.equal_range({kind, size});
+            if (first != last) {
+                return take(first);
+            }
+        }
         trim(completed); // give cached memory back to the driver and try once more
         allocation = create(kind, size);
     }
     std::lock_guard<std::mutex> lock(mutex_);
     ++live_;
     ++vk_allocations_;
+    ++bucket_count_[{kind, size}];
+    renamed_ += renaming;
     return allocation;
 }
 
@@ -220,6 +254,7 @@ void MemoryPool::trim_locked(std::uint64_t completed, bool only_excess) {
         if (it->second->last_use <= completed) {
             cached_bytes_ -= it->second->size;
             --vk_allocations_;
+            --bucket_count_[it->first];
             it = cache_.erase(it);
         } else {
             ++it;
@@ -229,7 +264,7 @@ void MemoryPool::trim_locked(std::uint64_t completed, bool only_excess) {
 
 MemoryPool::Stats MemoryPool::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return {live_, cache_.size(), cached_bytes_, vk_allocations_};
+    return {live_, cache_.size(), cached_bytes_, vk_allocations_, renamed_};
 }
 
 VulkanBuffer::VulkanBuffer(Device& device, std::size_t bytes) : device_(&device), size_(bytes) {
@@ -239,7 +274,8 @@ VulkanBuffer::VulkanBuffer(Device& device, std::size_t bytes) : device_(&device)
     MENSURFLOW_TRACE("vk::allocate", device.id());
     MENSURFLOW_TRACE_BYTES(bytes);
     const std::uint64_t completed = device.stream().completed();
-    allocation_ = device.memory().acquire(MemoryKind::Device, bytes, completed);
+    allocation_ =
+        device.memory().acquire(MemoryKind::Device, bytes, completed, device.stream().recording());
     last_use_ = allocation_->last_use; // GPU work of a previous owner may still be queued
     MENSURFLOW_TRACE_DETAIL(
         (allocation_->from_cache ? "reused from the pool" : "new VkDeviceMemory") +

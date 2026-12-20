@@ -383,6 +383,9 @@ void test_optional_gpu_paths() {
 
 int main() {
     return test::run("selection_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         test_registration_and_ieee_comparisons();
         test_comparison_api();
         test_where_api();

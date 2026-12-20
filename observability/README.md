@@ -127,7 +127,9 @@ Colours and marks:
 - The page shows:
   - the timeline, with one lane per thread plus a GPU lane of the device's own timestamps on Vulkan;
   - stats: wall time, time per iteration, kernel calls, bytes moved each way, dispatches per submit, host waiting
-    on the GPU, GPU busy, and the result against the CPU;
+    on the GPU, GPU busy, **GPU overlap** (the commands' GPU time over each batch's span: above 1.0× they ran
+    together), the result against the CPU, the program's data moves (explicit `Tensor::to` moves, implicit
+    moves, bytes) and any `ctx.metric(...)` the program reports;
   - time by span;
   - every event;
   - the program's source. Hover a line to light up its spans, or a span to light up its line.
@@ -152,8 +154,15 @@ MF_PROGRAM(two_layer, "x W1, relu, W2") {               // MF_PROGRAM_ON(id, "..
     }
     ctx.end();                                          // ... and stop here
     // ctx.check(max_abs_error, max_abs_value, elements) reports a result check, if the program has one
+    // ctx.metric("barriers saved", n) adds a stat card
 }
 ```
+
+The inputs must be on the device the program runs on (or moved with `.to(ctx.device)`): ops never move
+data by themselves (`include/mensurflow/transfer.hpp`). `programs/explicit_branches.cpp` shows explicit
+moves and the GPU scheduler: four independent heads that the Vulkan stream records in two dependency
+levels, one barrier instead of seven (`docs/plan/SCHEDULING.md`). Run it with
+`MENSURFLOW_VULKAN_SCHEDULE=serial` in the server's environment to compare against a barrier per command.
 
 To race it against PyTorch, add `programs/torch/two_layer.py` with
 `def run(device, iterations, begin, end)` doing the same work. See `programs/torch/mlp.py`.

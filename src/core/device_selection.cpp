@@ -4,12 +4,41 @@
 
 #include "core/registry.hpp"
 
+#include <atomic>
 #include <cstdlib>
+#include <string>
 #include <stdexcept>
 
 namespace mensurflow {
 
 std::vector<Device> list_devices() { return detail::Registry::instance().devices(); }
+
+StreamStats stream_stats(Device device) {
+    return detail::Registry::instance().get(device).stream(device.index).counters();
+}
+
+namespace {
+std::atomic<GpuSchedule>& schedule_storage() {
+    static std::atomic<GpuSchedule> schedule{[] {
+        const char* value = std::getenv("MENSURFLOW_VULKAN_SCHEDULE");
+        return value != nullptr && std::string(value) == "serial" ? GpuSchedule::Serial
+                                                                  : GpuSchedule::Levels;
+    }()};
+    return schedule;
+}
+} // namespace
+
+void set_gpu_schedule(GpuSchedule schedule) { schedule_storage() = schedule; }
+
+GpuSchedule gpu_schedule() { return schedule_storage().load(std::memory_order_relaxed); }
+
+const char* gpu_schedule_name(GpuSchedule schedule) {
+    return schedule == GpuSchedule::Serial ? "serial" : "levels";
+}
+
+void synchronize(Device device) {
+    detail::Registry::instance().get(device).stream(device.index).synchronize();
+}
 
 bool device_available(Device device) {
     const auto devices = list_devices();

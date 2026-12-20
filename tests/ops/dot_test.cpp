@@ -156,6 +156,9 @@ void test_mixed_devices() {
 
 int main() {
     return test::run("dot_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         const auto devices = list_devices();
         test::require(!devices.empty(), "at least the CPU is available");
         for (Device device : devices) {

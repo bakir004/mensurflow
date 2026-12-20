@@ -36,6 +36,8 @@ struct ProgramContext {
     std::function<void()> end;
     // Optional: report the result against a reference computed outside the measured part.
     std::function<void(double max_abs_error, double max_abs_value, std::size_t elements)> check;
+    // Optional: a number to show next to the trace, e.g. metric("barriers saved", 6).
+    std::function<void(const std::string& label, double value)> metric;
 };
 
 struct Program {

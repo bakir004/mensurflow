@@ -1,6 +1,8 @@
 // Kernel table and the entry point every op uses to reach a backend.
 #include "core/dispatcher.hpp"
+#include "mensurflow/transfer.hpp"
 
+#include "core/online_tuning.hpp"
 #include "core/registry.hpp"
 #include "core/tuning.hpp"
 #include "mensurflow/trace.hpp"
@@ -517,7 +519,10 @@ KernelFn Dispatcher::lookup(KernelKey key) const {
 Device execution_device(Execution execution, Device data_device) {
     switch (execution) {
     case Execution::Auto:
-        // Not tuned yet: everything runs on the CPU.
+        // Explicit transfers: where the data is. Implicit (the older rule): the CPU.
+        if (transfers() == Transfers::Explicit) {
+            return data_device;
+        }
         return {DeviceType::CPU, 0};
     case Execution::CPU:
         return {DeviceType::CPU, 0};
@@ -552,6 +557,16 @@ void run_on(OpId op, const OpArgs& args, Device target, Device data_device) {
     }
 
     // Run on another device: copy the inputs over, compute into fresh outputs there, copy back.
+    // Only with implicit transfers (or a tuner's device choice); counted and traced as implicit.
+    if (transfers() == Transfers::Explicit && !tuning_active()) {
+        const char* hint = target.type == DeviceType::CPU ? "Execution::CPU" : "Execution::GPU";
+        throw TransferRequired(std::string(op_name(op)) + ": " + hint + " runs on " +
+                               to_string(target) + ", but the inputs are on " +
+                               to_string(data_device) + ". Move them first with .to(" +
+                               to_string(target) + ") (or run with Execution::Auto where they are; "
+                               "set_transfers(Transfers::Implicit) restores automatic copies)");
+    }
+    detail::ImplicitMove implicit;
     OpArgs moved = args;
     for (Tensor& input : moved.inputs) {
         input = input.to(target);
@@ -596,7 +611,32 @@ void dispatch(OpId op, const OpArgs& args, Execution execution) {
         run_on(op, tuned, target, data_device);
         return;
     }
-    run_on(op, args, execution_device(execution, data_device), data_device);
+    const Device target = execution_device(execution, data_device);
+    // Online auto-tuning (mensurflow/autotune.hpp): a tunable kernel gets stored or candidate
+    // settings, and a candidate's call is timed with the device synchronized around it.
+    if (online_tuning_enabled()) {
+        const TunableKernel* tunable =
+            Registry::instance().dispatcher().tunable({op, target.type, source.dtype()});
+        if (tunable != nullptr) {
+            OpArgs tuned = args;
+            const OnlineTicket ticket = OnlineTuner::instance().before(*tunable, tuned, target);
+            if (!ticket.time) {
+                run_on(op, tuned, target, data_device);
+                return;
+            }
+            Stream& stream = Registry::instance().get(target).stream(target.index);
+            stream.synchronize();
+            const auto start = std::chrono::steady_clock::now();
+            run_on(op, tuned, target, data_device);
+            stream.synchronize();
+            OnlineTuner::instance().after(
+                ticket, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                  start)
+                            .count());
+            return;
+        }
+    }
+    run_on(op, args, target, data_device);
 }
 
 } // namespace mensurflow::detail

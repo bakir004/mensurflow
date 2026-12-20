@@ -104,8 +104,8 @@ zero validation errors on an AMD RX 5700 as well as Asja's NVIDIA RTX 3060.
 ### CPU, CUDA and Metal operation table
 
 What exists today. Operations take `Tensor`s (`mensurflow::` namespace; arithmetic uses float32) and an
-optional `Execution` (`CPU`, `GPU`, or `Auto`, which picks the CPU for now) that tells the
-dispatcher where to run. CPU kernels are in
+optional `Execution` (`CPU`, `GPU`, or `Auto`, which runs where the inputs live; see
+`include/mensurflow/transfer.hpp`) that tells the dispatcher where to run. CPU kernels are in
 `src/backends/cpu/ops/{blas,gemm,elementwise,reduction,movement,random,indexing,conv,softmax,loss}/` (the optimizers and normalization are `src/backends/cpu/ops/optimizer.cpp` and `normalization.cpp`); each is one loop that OpenMP
 parallelizes through `MENSURFLOW_PARALLEL_FOR`, except `matmul`, `max`, `min` and the batched GEMM,
 which have separate sequential and parallel versions. The functions added in the week of 2026-11-11

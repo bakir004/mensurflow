@@ -9,9 +9,15 @@
 //   3. The GPU may still be using memory the host has already let go of (a Tensor freed right
 //      after the op that reads it was queued). Every allocation therefore carries `last_use`, the
 //      timeline value of the last batch of GPU work that used it (PyTorch's record_stream idea):
-//        - tensor memory is reused right away, without waiting: the stream runs its commands in
-//          order with a barrier before each, so the new owner's GPU work starts after the old
-//          owner's. last_use moves to the new owner, so a host write into it still waits.
+//        - tensor memory is reused right away, without waiting: the stream orders the new owner's
+//          commands after the old owner's (a dependency on the same buffer, see stream.hpp). last_use
+//          moves to the new owner, so a host write into it still waits.
+//        - but memory the batch being recorded still uses is reused last (renaming, as in
+//          Tomasulo's algorithm): reusing it would make the new owner's commands wait for the old
+//          owner's (a WAR or WAW hazard) and serialize work that could run in parallel. Another
+//          cached allocation or a new one is taken instead, for buffers up to rename_limit bytes
+//          and while the bucket holds fewer than rename_buffers allocations; past that, or when the
+//          device is out of memory, the buffer is reused and the commands are ordered.
 //        - staging memory, which the host writes and reads directly, is reused only once the
 //          timeline has passed last_use.
 //        - memory goes back to the driver only once the timeline has passed last_use.
@@ -64,8 +70,15 @@ class MemoryPool {
     // the GPU still uses it (its last_use tells the new owner), staging memory only once the GPU
     // has finished with it (last_use <= `completed`). Throws std::bad_alloc when the device is out
     // of memory even after the cache was emptied.
+    // `recording` is the value of the batch the stream is recording (0: none); tensor memory it
+    // uses is renamed rather than reused when possible (see the top of this file).
     std::unique_ptr<Allocation> acquire(MemoryKind kind, VkDeviceSize bytes,
-                                        std::uint64_t completed);
+                                        std::uint64_t completed, std::uint64_t recording = 0);
+
+    // Allocations up to this size are renamed instead of reused within a batch, while their bucket
+    // holds fewer than rename_buffers allocations.
+    static constexpr VkDeviceSize rename_limit = VkDeviceSize(64) << 20;
+    static constexpr std::size_t rename_buffers = 8;
 
     // Takes an allocation back; `ready_after` is the last batch that used it (see above).
     // `completed` is the timeline's value now: when the cache holds more than its limit, cached
@@ -84,6 +97,7 @@ class MemoryPool {
         std::size_t cached_allocations = 0; // in the pool
         std::size_t cached_bytes = 0;
         std::size_t vk_allocations = 0; // VkDeviceMemory objects that exist now
+        std::size_t renamed = 0; // acquires that avoided memory the open batch still uses
     };
 
     Stats stats() const;
@@ -103,6 +117,8 @@ class MemoryPool {
     std::size_t cached_bytes_ = 0;
     std::size_t live_ = 0;
     std::size_t vk_allocations_ = 0;
+    std::size_t renamed_ = 0;
+    std::map<std::pair<MemoryKind, VkDeviceSize>, std::size_t> bucket_count_; // allocations that exist
 };
 
 // Rounds a request up to its bucket: powers of two up to 1 MiB (at least 256 bytes), then

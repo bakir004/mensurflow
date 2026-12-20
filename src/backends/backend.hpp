@@ -42,6 +42,9 @@ class Stream {
 
     // Blocks until every operation queued so far has finished.
     virtual void synchronize() = 0;
+
+    // Command counters (see mensurflow::StreamStats); zero for streams that do not batch.
+    virtual StreamStats counters() const { return {}; }
 };
 
 struct DeviceInfo {

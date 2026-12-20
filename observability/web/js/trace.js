@@ -53,6 +53,20 @@ export function movementStats(ev) {
   if (count("vk::wait")) out.push([fmtUs(ev.filter((e) => e.name === "vk::wait").reduce((s, e) => s + e.dur, 0)), "host waiting on the GPU"]);
   const gpu = ev.filter(onLane);
   if (gpu.length) out.push([fmtUs(gpu.reduce((s, e) => s + e.dur, 0)), "GPU busy (timestamps)"]);
+  // Overlap: per batch, the sum of the commands' GPU times over the batch's span on the GPU. Above
+  // 1.0x, commands of one dependency level ran at the same time; 1.0x means they ran one by one.
+  const batches = {};
+  for (const e of gpu) {
+    const m = /batch (\d+)/.exec(e.args?.detail || "");
+    if (!m) continue;
+    const b = (batches[m[1]] = batches[m[1]] || { lo: Infinity, hi: 0, busy: 0 });
+    b.lo = Math.min(b.lo, e.ts); b.hi = Math.max(b.hi, e.ts + e.dur); b.busy += e.dur;
+  }
+  const list = Object.values(batches).filter((b) => b.hi > b.lo);
+  if (list.length) {
+    const busy = list.reduce((s, b) => s + b.busy, 0), span = list.reduce((s, b) => s + (b.hi - b.lo), 0);
+    out.push([(busy / span).toFixed(2) + "×", "GPU overlap (busy ÷ batch span)"]);
+  }
   return out;
 }
 
@@ -113,6 +127,7 @@ export function renderTrace(ids, rawEvents, meta) {
     [fmtUs(busy), "inside the library"],
     [(100 * busy / span).toFixed(0) + "%", "library share of the span"],
     ...movementStats(ev),
+    ...(meta.metrics || []).map((m) => [Number.isInteger(m.value) ? m.label.startsWith("bytes") ? fmtBytes(m.value) : String(m.value) : m.value.toPrecision(3), m.label]),
     ...(check ? [[check.ok ? (check.max_abs_error === 0 ? "exact" : "ok · " + check.max_abs_error.toPrecision(2)) : "WRONG · " + check.max_abs_error.toPrecision(3), `result vs ${check.against}`]] : []),
   ].map(([v, l]) => `<div class="stat"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join("") +
     (meta.error ? `<div class="err" style="width:100%">${esc(meta.error)}</div>` : "");

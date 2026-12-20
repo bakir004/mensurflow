@@ -17,23 +17,36 @@
 // ready() (never blocks) and wait() (blocks). The host keeps working after flush() and waits or
 // reads back only when it needs the result.
 //
-// Synchronization. The stream records two kinds of GPU work: compute (dispatches) and transfer
-// (buffer copies, fills, staging uploads and readbacks). Before each command it records a memory
-// barrier from the kind of the previous command to the kind of this one, with exactly those
-// pipeline stages and access types:
+// Synchronization: dependency levels instead of a barrier per command. A command is not written
+// into the command buffer when a kernel launches it; it waits in the open batch with the byte ranges
+// of the buffers it reads and writes (whole buffers for dispatches, since a shader may touch any of
+// its bound buffer; exact ranges for copies and fills). Its *level* is
 //
-//     transfer -> compute    TRANSFER / TRANSFER_WRITE     ->  COMPUTE_SHADER / SHADER_READ|WRITE
-//     compute  -> compute    COMPUTE_SHADER / SHADER_WRITE ->  COMPUTE_SHADER / SHADER_READ|WRITE
-//     compute  -> transfer   COMPUTE_SHADER / SHADER_WRITE ->  TRANSFER / TRANSFER_READ|WRITE
-//     transfer -> transfer   TRANSFER / TRANSFER_WRITE     ->  TRANSFER / TRANSFER_READ|WRITE
+//     level(c) = 1 + max level of the earlier commands of the batch that c conflicts with   (0 if none)
 //
-// The previous command may sit in an earlier batch: a barrier covers everything submitted to the
-// queue before it. Every command thus waits for the writes of the one before it, which orders the
-// whole stream (it does not track which buffers each command touches, so independent dispatches
-// are serialized too). The end of each batch makes the GPU's writes visible to the host, so after
-// waiting on the timeline the host reads mapped memory directly. Host writes into mapped memory
-// first wait for the GPU work that uses the buffer, and vkQueueSubmit makes them visible to the
-// GPU work submitted after them.
+// where c conflicts with an earlier command e on an overlapping range if
+//     RAW  c reads what e writes,   WAR  c writes what e reads,   WAW  both write it.
+// When the batch is submitted the commands are recorded level by level, in program order within a
+// level, with one pipeline barrier between consecutive levels. Commands of one level have no
+// barrier between them, so the GPU may run them at the same time. The barrier count is
+// (levels - 1) = (the longest dependency chain - 1), which no placement can beat; reordering
+// independent work across the program order (A, A', B, B' becomes {A, B} | {A', B'}) is what the
+// deferred recording buys over placing barriers as commands arrive. docs/plan/SCHEDULING.md has the
+// contract.
+//
+// Every barrier is a full compute|transfer -> compute|transfer memory barrier (shader and transfer
+// writes made available and visible to shader and transfer reads and writes), so dependency chains
+// over several levels hold whatever the kinds of work. The first level of a batch gets one more
+// barrier when the stream recorded anything before (an earlier batch may still be running).
+//
+// GpuSchedule::Serial (set_gpu_schedule, or MENSURFLOW_VULKAN_SCHEDULE=serial) gives each command
+// its own level: the older barrier before every command, kept to compare against and to rule the
+// scheduler out when debugging. It can change between commands; both orders are correct.
+//
+// The end of each batch makes the GPU's writes visible to the host, so after waiting on the
+// timeline the host reads mapped memory directly. Host writes into mapped memory first wait for the
+// GPU work that uses the buffer (submitting the open batch if it holds such work), and
+// vkQueueSubmit makes them visible to the GPU work submitted after them.
 //
 // GPU timestamps (tracing builds only). While a trace collector is listening, every command is
 // bracketed by two vkCmdWriteTimestamp writes into the batch's query pool. Once the batch has
@@ -46,7 +59,9 @@
 #include "backends/vulkan/core/handle.hpp"
 #include "backends/vulkan/core/pipeline.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -57,8 +72,9 @@ namespace mensurflow::vk {
 class Device;
 class VulkanBuffer;
 
-// How a kernel uses one of its buffers. The stream records the buffer's use either way; the
-// access is kept for finer barriers later and for readable kernel code.
+// How a kernel uses one of its buffers: the scheduler orders a command after the earlier ones whose
+// writes it reads (Read), or whose reads or writes it overwrites (Write, ReadWrite). A wrong access
+// here is a data race, so a kernel that both reads and writes a buffer must say ReadWrite.
 enum class Access { Read, Write, ReadWrite };
 
 // The two kinds of GPU work the stream orders against each other (see the top of this file).
@@ -87,6 +103,9 @@ struct LaunchDesc {
 };
 
 class Stream;
+
+// Whether mensurflow::gpu_schedule() is Serial: a barrier before every command.
+bool serial_schedule_forced();
 
 // Marks a point on a stream's timeline: done once the GPU has finished every command recorded on
 // the stream before it was made. Cheap to copy; must not outlive its stream. A default-constructed
@@ -130,6 +149,8 @@ class Stream final : public detail::Stream {
 
     void synchronize() override;
 
+    StreamStats counters() const override;
+
     // ---- what kernels use (through kernel.hpp) -------------------------------------------------
 
     // Records one dispatch: finds or compiles the pipeline, allocates and writes a descriptor set
@@ -156,6 +177,10 @@ class Stream final : public detail::Stream {
     // The last value the GPU has signalled: every batch up to it has finished.
     std::uint64_t completed() const;
 
+    // The value of the batch being recorded, 0 when none is open. The memory pool avoids handing
+    // out memory this batch still uses (renaming, see memory.hpp).
+    std::uint64_t recording() const { return recording_.load(std::memory_order_relaxed); }
+
     Device& device() const { return device_; }
 
     struct Stats {
@@ -163,7 +188,12 @@ class Stream final : public detail::Stream {
         std::uint64_t transfers = 0;  // transfer commands recorded (copies, fills, staging)
         std::uint64_t submits = 0;    // vkQueueSubmit calls
         std::uint64_t waits = 0;      // host waits that blocked on the GPU
-        // Barriers recorded, by the kind of work before and after them.
+        std::uint64_t barriers = 0;   // pipeline barriers between commands (not the end-of-batch one)
+        // Barriers a barrier-per-command stream would have recorded and the levels made unneeded.
+        std::uint64_t barriers_saved = 0;
+        std::uint64_t levels = 0; // dependency levels recorded, over all batches
+        // Barriers recorded, by the kinds of work on either side (a barrier between mixed levels
+        // counts once for each pair of kinds present).
         std::uint64_t transfer_to_compute = 0;
         std::uint64_t compute_to_compute = 0;
         std::uint64_t compute_to_transfer = 0;
@@ -192,14 +222,36 @@ class Stream final : public detail::Stream {
 
         QueryPool timestamps; // created on first use, only while tracing
         std::vector<Timed> timed;
+
+        // Commands waiting to be recorded (see the top of this file).
+        struct Use {
+            VkBuffer buffer;
+            std::size_t begin, end; // byte range
+            bool write;
+        };
+        struct Pending {
+            Work work;
+            std::uint32_t level;
+            std::vector<Use> uses;
+            std::function<void(VkCommandBuffer)> record;
+            std::string name, detail; // for the GPU timestamp span
+            std::int64_t bytes = -1;
+        };
+        std::vector<Pending> pending;
+        std::uint32_t levels = 0; // 1 + the highest level in `pending`
     };
 
     Batch& open_batch();
     void submit_open();
     void wait_locked(std::uint64_t value);
-    // Orders the next command, of kind `next`, after the previous one (see the top of this file).
-    // Returns the barrier's name for trace details, e.g. "transfer -> compute".
-    const char* barrier(VkCommandBuffer commands, Work next);
+    // Queues a command in the open batch at its dependency level (see the top of this file) and
+    // returns a trace detail such as "level 2 (after a RAW on buffer 0x..)".
+    std::string enqueue(Batch& batch, Batch::Pending command);
+    // Records the batch's pending commands level by level with barriers between the levels.
+    void record_pending(Batch& batch);
+    // One full GPU -> GPU memory barrier; the flags say which kinds of work it separates (stats).
+    void barrier(VkCommandBuffer commands, bool compute_before, bool transfer_before,
+                 bool compute_after, bool transfer_after);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);
 
     // GPU timestamps (see the top of this file). time_begin returns the command's slot, or -1 when
@@ -215,9 +267,11 @@ class Stream final : public detail::Stream {
     Semaphore timeline_;
     std::vector<std::unique_ptr<Batch>> batches_;
     Batch* open_ = nullptr;
+    std::atomic<std::uint64_t> recording_{0}; // open_->value, readable without the mutex
     std::uint64_t next_value_ = 1;
     std::uint64_t submitted_ = 0; // the value of the last submitted batch
-    Work last_work_ = Work::None; // the kind of the last recorded command, in any batch
+    // The kinds of work in the last recorded level, in any batch (None: nothing recorded yet).
+    bool recorded_before_ = false, last_compute_ = false, last_transfer_ = false;
     std::string gpu_lane_;        // "GPU vulkan:<i>": the trace row of GPU timestamp spans
     Stats stats_;
     mutable std::mutex mutex_;

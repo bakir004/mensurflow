@@ -128,10 +128,30 @@ Tensor r = dot(x, y, Execution::GPU); // CPU, GPU, or Auto (the default)
 - `Execution::CPU` runs on the CPU.
 - `Execution::GPU` runs on the GPU the inputs live on, otherwise the first
   available CUDA, Metal or Vulkan device.
-- `Execution::Auto` lets the library choose; for now it always chooses the CPU.
+- `Execution::Auto` (the default) runs where the inputs live.
 
-If an operation runs away from its data, the inputs are copied over and the
-result is copied back.
+Data moves only when the program moves it, so every transfer is a visible line
+of code ([`transfer.hpp`](include/mensurflow/transfer.hpp)):
+
+```cpp
+Tensor w = weights.to(gpu);                  // host -> GPU
+Tensor y = matmul(x.to(gpu), w);             // runs on the GPU; y stays there
+std::vector<float> out = y.to_vector<float>(); // GPU -> host
+```
+
+- `.to()` to the device a tensor is already on copies nothing and returns the
+  same memory.
+- An `Execution` that names another device than the inputs' throws
+  `TransferRequired`, and its message names the `.to(...)` to write.
+- `set_transfers(Transfers::Implicit)` (or `MENSURFLOW_TRANSFERS=implicit`)
+  brings back the older automatic copies. Those are counted and traced as
+  `implicit transfer`.
+- `transfer_stats()` counts every move.
+
+Kernels with tunable settings tune themselves while the program runs. Call
+`mensurflow::init(argc, argv)` and run with `--mf-autotune` once; later runs
+read the results ([`autotune.hpp`](include/mensurflow/autotune.hpp),
+[`examples/online_autotune.cpp`](examples/online_autotune.cpp)).
 
 ## Supported operations
 
@@ -394,7 +414,8 @@ The detailed plans are:
 - [`docs/plan/ARCHITECTURE.md`](docs/plan/ARCHITECTURE.md)
 - [`docs/plan/KERNELS_ROADMAP.md`](docs/plan/KERNELS_ROADMAP.md)
 - [`docs/plan/VULKAN_DESIGN.md`](docs/plan/VULKAN_DESIGN.md)
-- [`docs/plan/ONLINE_AUTOTUNING.md`](docs/plan/ONLINE_AUTOTUNING.md): plan for tuning while the program runs (`MENSURFLOW_AUTOTUNE=1`), with no wrappers
+- [`docs/plan/ONLINE_AUTOTUNING.md`](docs/plan/ONLINE_AUTOTUNING.md): tuning while the program runs (`--mf-autotune`), with no wrappers; the framework is in place, the search and GPU timing are next
+- [`docs/plan/SCHEDULING.md`](docs/plan/SCHEDULING.md): the GPU scheduling contract: dependency levels instead of a barrier per command, buffer renaming, and how to measure overlap
 - [`docs/plan/GPU_MEMORY.md`](docs/plan/GPU_MEMORY.md): plan for GPU out-of-memory handling and memory statistics
 - [`docs/plan/ADVANTAGES.md`](docs/plan/ADVANTAGES.md): where this library can do better than PyTorch and TensorFlow
 - [`docs/plan/OBSERVABILITY_REWRITE.md`](docs/plan/OBSERVABILITY_REWRITE.md): the new dashboard: shared Neon results per person, Kernels / Programs / Benchmarks (vs PyTorch) views, grid autotune UI

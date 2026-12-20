@@ -536,7 +536,7 @@ class App:
             raise RuntimeError(result["fatal"])
         events = result.get("traceEvents") or []
         stats = {"check": result.get("check"), "error": result.get("error"), "events": len(events),
-                 "execution": result.get("execution")}
+                 "execution": result.get("execution"), "metrics": result.get("metrics") or []}
         stored = self.store.insert("program_runs", {
             "person_id": person, "machine_id": self.machine_row(), "program": name,
             "device": result.get("device"), "iterations": result.get("iterations"),

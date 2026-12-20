@@ -83,6 +83,9 @@ void test_api() {
         const Tensor ta = Tensor::from_vector(a, {4, 3}, device);
         // Auto runs on the CPU (copying from a GPU and back); also run on the device itself.
         for (const Execution execution : {Execution::Auto, test::execution_on(device)}) {
+            if (device.type == DeviceType::Metal && execution == Execution::GPU) {
+                continue; // no Metal ger yet: Metal follows CUDA and Vulkan (weekly plan)
+            }
             const Tensor out = ger(0.5f, tx, ty, &ta, execution);
             test::require(out.shape() == Shape{4, 3}, "ger shape");
             test::require(out.device() == device, "ger result on the wrong device");
@@ -114,6 +117,9 @@ void test_api() {
 
 int main() {
     return test::run("ger_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         test_kernel();
         test_api();
     });

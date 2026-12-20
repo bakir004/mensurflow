@@ -42,6 +42,8 @@ add_library(mensurflow
     src/core/autograd.cpp
     src/core/tensor.cpp
     src/core/tuning.cpp
+    src/core/transfer.cpp
+    src/core/online_tuning.cpp
     src/ops/blas.cpp
     src/ops/conv.cpp
     src/ops/recurrent.cpp
@@ -242,6 +244,7 @@ mensurflow_add_test(autograd_test tests/core/autograd_test.cpp)
 mensurflow_add_test(device_selection_test tests/core/device_selection_test.cpp)
 mensurflow_add_test(dispatcher_test tests/core/dispatcher_test.cpp)
 mensurflow_add_test(tuning_test tests/core/tuning_test.cpp)
+mensurflow_add_test(online_tuning_test tests/core/online_tuning_test.cpp)
 mensurflow_add_test(transfer_test tests/core/transfer_test.cpp)
 mensurflow_add_test(elementwise_test tests/ops/elementwise_test.cpp)
 mensurflow_add_test(dot_test tests/ops/dot_test.cpp)
@@ -455,6 +458,7 @@ mensurflow_add_benchmark(cast_benchmark benchmarks/cast_benchmark.cpp)
 mensurflow_add_benchmark(gemm_batched_benchmark benchmarks/blas/gemm_batched_benchmark.cpp)
 mensurflow_add_benchmark(gpu_matrix_benchmark benchmarks/blas/gpu_matrix_benchmark.cpp)
 mensurflow_add_benchmark(gpu_level2_benchmark benchmarks/blas/gpu_level2_benchmark.cpp)
+mensurflow_add_benchmark(scheduling_benchmark benchmarks/scheduling_benchmark.cpp)
 mensurflow_add_benchmark(ger_benchmark benchmarks/blas/ger_benchmark.cpp)
 mensurflow_add_benchmark(movement_benchmark benchmarks/movement_benchmark.cpp)
 mensurflow_add_benchmark(random_indexing_benchmark benchmarks/random_indexing_benchmark.cpp)
@@ -491,6 +495,8 @@ add_executable(mlp_xor examples/mlp_xor.cpp)
 target_link_libraries(mlp_xor PRIVATE mensurflow)
 add_executable(tune_mlp examples/tune_mlp.cpp)
 target_link_libraries(tune_mlp PRIVATE mensurflow)
+add_executable(online_autotune examples/online_autotune.cpp)
+target_link_libraries(online_autotune PRIVATE mensurflow)
 
 add_executable(client client/main.cpp)
 target_link_libraries(client PRIVATE mensurflow)

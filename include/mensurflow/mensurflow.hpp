@@ -1,6 +1,7 @@
 // Umbrella header: everything a user of the library needs.
 #pragma once
 
+#include "mensurflow/autotune.hpp"
 #include "mensurflow/device.hpp"
 #include "mensurflow/dtype.hpp"
 #include "mensurflow/execution.hpp"
@@ -22,4 +23,5 @@
 #include "mensurflow/ops/sort.hpp"
 #include "mensurflow/shape.hpp"
 #include "mensurflow/tensor.hpp"
+#include "mensurflow/transfer.hpp"
 #include "mensurflow/tuning.hpp"

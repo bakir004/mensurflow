@@ -2,6 +2,7 @@
 // Storage; host-addressable memory (CPU, unified-memory GPUs) is read directly, anything else is
 // staged through a host copy.
 #include "mensurflow/tensor.hpp"
+#include "mensurflow/transfer.hpp"
 
 #include "backends/cpu/ops/movement/movement.hpp"
 #include "core/autograd.hpp"
@@ -227,9 +228,14 @@ Tensor Tensor::from_host(const void* data, Shape shape, DType dtype, Device devi
 Tensor Tensor::to(Device target) const {
     require_defined();
     if (target == device()) {
+        detail::count_same_device(); // same device: share the memory, copy nothing
         return *this;
     }
-    MENSURFLOW_TRACE("Tensor::to", target, shape_, dtype_);
+    MENSURFLOW_TRACE(detail::implicit_move_active() ? "implicit transfer" : "Tensor::to", target,
+                     shape_, dtype_);
+    MENSURFLOW_TRACE_DETAIL(to_string(device()) + " -> " + to_string(target));
+    MENSURFLOW_TRACE_BYTES(nbytes());
+    detail::count_transfer(nbytes());
     Tensor out = empty(shape_, dtype_, target);
     if (out.nbytes() > 0) {
         std::vector<std::byte> host(out.nbytes());

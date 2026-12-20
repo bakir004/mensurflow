@@ -16,6 +16,7 @@ by side and nobody edits the same big file at the same time.
 - [`bakir-m3pro-2026-11-07.md`](bakir-m3pro-2026-11-07.md): batched GEMM, concat / split / pad and ger, compared with PyTorch and NumPy.
 - [`bakir-m3pro-2026-11-12.md`](bakir-m3pro-2026-11-12.md): softmax, log-softmax, the losses and naive attention, forward and backward, compared with PyTorch.
 - [`bakir-m3pro-2026-11-14.md`](bakir-m3pro-2026-11-14.md): matmul by tile size, the Metal kernels against MPS and the CPU tile sizes.
+- [`bakir-m3pro-scheduling-2026-12-20.md`](bakir-m3pro-scheduling-2026-12-20.md): Vulkan dependency scheduling: a barrier per command against dependency levels, on five dependency shapes (chain, wide, heads, attention, tree) at n = 64 to 512 (`benchmarks/scheduling_benchmark.cpp`).
 - [Aldin on the Core i5-6300U, 2026-12-04](aldin-i5-6300u-2026-12-04.md). Activations, bitwise ops, shifts, and AVX2 loss kernels compared with PyTorch.
 - **This folder**: your own result file, one per person, CPU, and day.
 - `benchmarks/` (in the repository root) is the benchmark **source code**, not results.
