@@ -7,6 +7,7 @@
 // broadcasts, matrices strided in both dimensions, overlapping rows) is packed, with device-to-device
 // copies on the same stream: nothing passes through the host. Outputs are contiguous.
 #include "backends/cuda/level2.hpp"
+#include "backends/cuda/pack.hpp"
 
 #include "core/tensor_access.hpp"
 
@@ -45,8 +46,6 @@ int to_int(std::int64_t value, const char* what) {
     return static_cast<int>(value);
 }
 
-constexpr std::size_t word = sizeof(float);
-
 // The stream's handle stays in device-pointer mode for dot(); alpha and beta here are host values.
 class HostScalars {
   public:
@@ -63,76 +62,8 @@ class HostScalars {
     cublasHandle_t handle_;
 };
 
-void copy_d2d(float* dst, const float* src, std::int64_t count, cudaStream_t stream) {
-    check(cudaMemcpyAsync(dst, src, static_cast<std::size_t>(count) * word,
-                          cudaMemcpyDeviceToDevice, stream),
-          "cudaMemcpyAsync (device to device)");
-}
-
-// `height` runs of `width` words: run r is read from src + r * src_pitch and written to
-// dst + r * dst_pitch (pitches in words; a pitch is at least the width, as CUDA requires).
-void copy_runs(float* dst, std::int64_t dst_pitch, const float* src, std::int64_t src_pitch,
-               std::int64_t width, std::int64_t height, cudaStream_t stream) {
-    check(cudaMemcpy2DAsync(dst, static_cast<std::size_t>(dst_pitch) * word, src,
-                            static_cast<std::size_t>(src_pitch) * word,
-                            static_cast<std::size_t>(width) * word,
-                            static_cast<std::size_t>(height), cudaMemcpyDeviceToDevice, stream),
-          "cudaMemcpy2DAsync (device to device)");
-}
-
-// dst[0, n) = src[0], src[stride], src[2 stride], ... into contiguous dst. A broadcast (stride 0)
-// copies its one value and then doubles the filled prefix: log2(n) copies.
-void pack_vector(float* dst, const float* src, std::int64_t n, std::int64_t stride,
-                 cudaStream_t stream) {
-    if (n == 0) {
-        return;
-    }
-    if (stride == 1 || n == 1) {
-        copy_d2d(dst, src, n, stream);
-    } else if (stride > 1) {
-        copy_runs(dst, 1, src, stride, 1, n, stream);
-    } else {
-        copy_d2d(dst, src, 1, stream);
-        for (std::int64_t filled = 1; filled < n; filled *= 2) {
-            copy_d2d(dst + filled, dst, std::min(filled, n - filled), stream);
-        }
-    }
-}
-
-// A row-major copy of any 2-D view into contiguous dst [rows, cols].
-void pack_matrix(float* dst, const Tensor& t, cudaStream_t stream) {
-    const std::int64_t rows = t.size(0), cols = t.size(1);
-    if (rows == 0 || cols == 0) {
-        return;
-    }
-    const float* src = TensorAccess::data<float>(t);
-    // A dimension of size 1 is never stepped along, so its stride does not matter.
-    const std::int64_t rs = rows == 1 ? cols : t.strides()[0];
-    const std::int64_t cs = cols == 1 ? 1 : t.strides()[1];
-    if (cs == 1 && rs >= cols) {
-        copy_runs(dst, cols, src, rs, cols, rows, stream); // whole rows, one copy
-    } else if (rs == 0) {
-        // Every row is the same: pack the first, then double the filled rows.
-        pack_vector(dst, src, cols, cs, stream);
-        for (std::int64_t filled = 1; filled < rows; filled *= 2) {
-            copy_d2d(dst + filled * cols, dst, std::min(filled, rows - filled) * cols, stream);
-        }
-    } else if (cs == 0) {
-        // Every column is the same: pack the first, then double the filled columns of all rows.
-        copy_runs(dst, cols, src, rs, 1, rows, stream);
-        for (std::int64_t filled = 1; filled < cols; filled *= 2) {
-            copy_runs(dst + filled, cols, dst, cols, std::min(filled, cols - filled), rows, stream);
-        }
-    } else if (rows <= cols) {
-        for (std::int64_t r = 0; r < rows; ++r) { // one strided gather per row
-            copy_runs(dst + r * cols, 1, src + r * rs, cs, 1, cols, stream);
-        }
-    } else {
-        for (std::int64_t c = 0; c < cols; ++c) { // one strided gather per column
-            copy_runs(dst + c, cols, src + c * cs, rs, 1, rows, stream);
-        }
-    }
-}
+using cuda::pack_matrix;
+using cuda::pack_vector;
 
 // A matrix as cuBLAS reads it: `data` is the column-major matrix with leading dimension `ld`,
 // which is the view itself (column_major) or its transpose (a row-major view).

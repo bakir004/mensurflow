@@ -1,0 +1,44 @@
+#version 450
+// dst[dst_offset + i] = src[the i-th element of a strided view, in row-major order]: copy() of a
+// view that is not contiguous (transposed, sliced with steps, broadcast, overlapping), packed on the
+// device. Contiguous views take a transfer command instead (vkCmdCopyBuffer, ops/level1.cpp).
+//
+// The view has up to MAX_DIMS dimensions after the host has merged the ones that are contiguous
+// with each other and dropped those of size 1, so a transposed matrix is two dimensions however
+// large it is. Element i's position comes from i one dimension at a time, innermost first.
+// Values move as 32-bit words, never as floats, so every bit pattern (NaN payloads, -0.0)
+// arrives unchanged.
+//
+// Workgroups walk the elements in a grid-stride loop; there is no barrier().
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in; // the workgroup size, chosen by the host
+
+const uint MAX_DIMS = 8; // mirrors max_copy_dims in ops/level1.cpp
+
+MF_INPUT(0, uint, src)
+MF_OUTPUT(1, uint, dst)
+
+layout(push_constant) uniform Params {
+    uint n;          // elements
+    uint src_offset; // element offsets
+    uint dst_offset;
+    uint dims;       // 1 .. MAX_DIMS; dimension dims - 1 is the innermost
+    uint sizes[MAX_DIMS];
+    uint strides[MAX_DIMS];
+} p;
+
+void main() {
+    const uint threads = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += threads) {
+        uint rest = i;
+        uint at = p.src_offset;
+        for (uint d = p.dims; d > 0; --d) {
+            const uint size = p.sizes[d - 1];
+            at += (rest % size) * p.strides[d - 1];
+            rest /= size;
+        }
+        dst[p.dst_offset + i] = src[at];
+    }
+}

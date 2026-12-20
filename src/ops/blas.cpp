@@ -1,6 +1,6 @@
 // Validation and dispatch for BLAS operations. Kernels receive checked, contiguous inputs, except
 // where a kernel reads strided views in place: matmul (CPU, CUDA, Vulkan), gemm_strided_batched,
-// and matvec, gemv and ger on CUDA and Vulkan.
+// and dot, scal, asum, nrm2, copy, matvec, gemv and ger on CUDA and Vulkan.
 #include "mensurflow/ops/blas.hpp"
 
 #include "core/autograd.hpp"
@@ -37,9 +37,10 @@ void require_matrix(const Tensor& t, const char* op, const char* name) {
     }
 }
 
-// The CUDA and Vulkan level-2 kernels (matvec, gemv, ger) read any non-negative strides in place.
-// Tensor::contiguous() on a GPU gathers through the host, so their inputs are never packed here;
-// the CPU kernels read packed memory, and packing on the CPU is a cheap local copy.
+// The CUDA and Vulkan level-1 and level-2 kernels (dot, scal, asum, nrm2, copy, matvec, gemv, ger)
+// read any non-negative strides in place. Tensor::contiguous() on a GPU gathers through the host,
+// so their inputs are never packed here; the CPU (and Metal) kernels read packed memory, and
+// packing on the CPU is a cheap local copy.
 bool reads_strides(const Tensor& t) {
     return t.device().type == DeviceType::CUDA || t.device().type == DeviceType::Vulkan;
 }
@@ -71,9 +72,9 @@ Tensor dot(const Tensor& a, const Tensor& b, Execution execution) {
         return Tensor::from_host(zero.data(), {}, a.dtype(), a.device());
     }
 
-    // Kernels assume stride 1 so every backend, including MPSGraph, can take the buffer as is.
-    const Tensor x = a.strides()[0] == 1 ? a : a.contiguous();
-    const Tensor y = b.strides()[0] == 1 ? b : b.contiguous();
+    // The CPU and MPSGraph kernels take the buffer as is, so they get stride 1.
+    const Tensor x = packed_unless_strided(a);
+    const Tensor y = packed_unless_strided(b);
     Tensor out = Tensor::empty({}, a.dtype(), a.device());
     detail::dispatch(detail::OpId::Dot, {{x, y}, {out}}, execution);
     return out;
@@ -85,7 +86,7 @@ Tensor scal(float alpha, const Tensor& x, Execution execution) {
     if (x.size(0) == 0) {
         return out;
     }
-    const Tensor input = x.strides()[0] == 1 ? x : x.contiguous();
+    const Tensor input = packed_unless_strided(x);
     detail::dispatch(detail::OpId::Scal, {{input}, {out}, alpha}, execution);
     return out;
 }
@@ -97,7 +98,7 @@ Tensor asum(const Tensor& x, Execution execution) {
         return Tensor::from_host(zero.data(), {}, x.dtype(), x.device());
     }
     Tensor out = Tensor::empty({}, x.dtype(), x.device());
-    const Tensor input = x.strides()[0] == 1 ? x : x.contiguous();
+    const Tensor input = packed_unless_strided(x);
     detail::dispatch(detail::OpId::Asum, {{input}, {out}}, execution);
     return out;
 }
@@ -110,7 +111,7 @@ Tensor nrm2(const Tensor& x, Execution execution) {
     }
 
     Tensor out = Tensor::empty({}, x.dtype(), x.device());
-    const Tensor input = x.strides()[0] == 1 ? x : x.contiguous();
+    const Tensor input = packed_unless_strided(x);
     detail::dispatch(detail::OpId::Nrm2, {{input}, {out}}, execution);
     return out;
 }
@@ -123,7 +124,8 @@ Tensor copy(const Tensor& x, Execution execution) {
     if (x.numel() == 0) {
         return out;
     }
-    const Tensor input = x.contiguous();
+    // CUDA and Vulkan pack a strided view on the device; the CPU kernel copies packed memory.
+    const Tensor input = packed_unless_strided(x);
     detail::dispatch(detail::OpId::Copy, {{input}, {out}}, execution);
     return out;
 }

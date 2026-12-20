@@ -1,8 +1,9 @@
-// The CUDA backend: device memory from the CUDA runtime, and dot, add, sub, mul, the matrix family
-// (matrix.cpp) and BLAS level 2 (level2.cpp) through cuBLAS. Plain C++ that calls the runtime and
-// cuBLAS APIs, so it builds without nvcc.
+// The CUDA backend: device memory from the CUDA runtime, and add, sub, mul, BLAS level 1
+// (level1.cpp), the matrix family (matrix.cpp) and BLAS level 2 (level2.cpp) through cuBLAS. Plain
+// C++ that calls the runtime and cuBLAS APIs, so it builds without nvcc.
 // Registered only when CMake found the CUDA Toolkit (MENSURFLOW_HAS_CUDA).
 #include "backends/backend.hpp"
+#include "backends/cuda/level1.hpp"
 #include "backends/cuda/level2.hpp"
 #include "backends/cuda/matrix.hpp"
 
@@ -74,7 +75,7 @@ class CudaStream final : public Stream {
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
         check(cublasCreate(&cublas_), "cublasCreate");
         check(cublasSetStream(cublas_, stream_), "cublasSetStream");
-        // Results are written to device memory, so dot() never has to wait for the host.
+        // Results are written to device memory, so dot(), asum() and nrm2() never wait for the host.
         check(cublasSetPointerMode(cublas_, CUBLAS_POINTER_MODE_DEVICE), "cublasSetPointerMode");
     }
 
@@ -148,22 +149,6 @@ class CudaStream final : public Stream {
     std::deque<Pending> pending_;
 };
 
-// Ops have already checked shapes and made inputs contiguous, so n and the stride-1 increments
-// only need to fit cuBLAS's 32-bit arguments.
-void dot_kernel(const OpArgs& args, Stream& stream) {
-    auto& s = static_cast<CudaStream&>(stream);
-    const Tensor& x = args.inputs[0];
-    const Tensor& y = args.inputs[1];
-    const std::int64_t n = x.size(0);
-    if (n > INT_MAX) {
-        throw std::invalid_argument("dot: cuBLAS handles at most 2^31-1 elements per call");
-    }
-    s.activate();
-    check(cublasSdot(s.cublas(), static_cast<int>(n), TensorAccess::data<float>(x), 1,
-                     TensorAccess::data<float>(y), 1, TensorAccess::data<float>(args.outputs[0])),
-          "cublasSdot");
-}
-
 // Ops hand elementwise kernels contiguous tensors of equal shape, so n is the output's size.
 int elementwise_length(const char* op, const Tensor& out) {
     if (out.numel() > INT_MAX) {
@@ -172,8 +157,8 @@ int elementwise_length(const char* op, const Tensor& out) {
     return static_cast<int>(out.numel());
 }
 
-// Calls that take a host-side scalar need the handle in host-pointer mode; dot() leaves it in
-// device-pointer mode, so switch for one call and always switch back.
+// Calls that take a host-side scalar need the handle in host-pointer mode; the reductions leave
+// it in device-pointer mode, so switch for one call and always switch back.
 class HostPointerMode {
   public:
     explicit HostPointerMode(cublasHandle_t handle) : handle_(handle) {
@@ -227,7 +212,7 @@ void mul_kernel(const OpArgs& args, Stream& stream) {
           "cublasSdgmm");
 }
 
-// Family kernels (matrix.cpp, level2.cpp) queue their work and return the device workspace they
+// Family kernels (level1.cpp, matrix.cpp, level2.cpp) queue their work and return the device workspace they
 // allocated. Their inputs, outputs and workspace stay alive until the stream passes this point, so
 // a caller may drop any of them as soon as the op returns.
 using FamilyKernel = std::vector<Tensor> (*)(const OpArgs&, cublasHandle_t, cudaStream_t);
@@ -279,7 +264,16 @@ class CudaBackend final : public Backend {
     }
 
     void register_kernels(Dispatcher& dispatcher) override {
-        dispatcher.register_kernel({OpId::Dot, DeviceType::CUDA, DType::F32}, dot_kernel);
+        dispatcher.register_kernel({OpId::Dot, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_dot>);
+        dispatcher.register_kernel({OpId::Scal, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_scal>);
+        dispatcher.register_kernel({OpId::Asum, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_asum>);
+        dispatcher.register_kernel({OpId::Nrm2, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_nrm2>);
+        dispatcher.register_kernel({OpId::Copy, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_copy>);
         dispatcher.register_kernel({OpId::Add, DeviceType::CUDA, DType::F32}, add_kernel);
         dispatcher.register_kernel({OpId::Sub, DeviceType::CUDA, DType::F32}, sub_kernel);
         dispatcher.register_kernel({OpId::Mul, DeviceType::CUDA, DType::F32}, mul_kernel);

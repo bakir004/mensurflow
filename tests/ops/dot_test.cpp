@@ -66,8 +66,8 @@ void test_empty(Device device) {
     test::require(nrm2(none, on).item<float>() == 0.0f, "empty nrm2 is 0");
 }
 
-// scal, asum and nrm2 only have CPU kernels. On a GPU device this runs them on the CPU anyway, which
-// checks that the inputs are copied over and the results come back to the GPU.
+// scal, asum and nrm2 on the CPU for data on any device: on a GPU device this checks that implicit
+// transfers copy the inputs over and bring the results back. gpu_level1_test covers the GPU kernels.
 void test_level_one(Device device) {
     const Execution on = Execution::CPU;
     const Tensor x = Tensor::from_vector(std::vector<float>{-3, 4, -12}, {3}, device);

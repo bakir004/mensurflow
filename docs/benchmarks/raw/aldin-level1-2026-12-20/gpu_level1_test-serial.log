@@ -1,0 +1,6 @@
+level 1 on cpu:0
+AMD Radeon (TM) Graphics: Vulkan validation on, synchronization validation on
+level 1 on vulkan:0
+  chain of 60 ops: 85 dispatches, 0 submits, 0 waits, 11 transfers; reading the 37 results: 1 submits, 1 waits, 0 transfers; the batch had 96 dependency levels and 96 barriers (0 saved)
+Vulkan validation errors: 0
+gpu_level1_test passed

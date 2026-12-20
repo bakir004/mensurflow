@@ -67,6 +67,7 @@ class VulkanBackend final : public Backend {
 
     void register_kernels(Dispatcher& dispatcher) override {
         vk::register_matmul(dispatcher, smallest_limits());
+        vk::register_level1(dispatcher);
         vk::register_level2(dispatcher);
     }
 

@@ -1,0 +1,139 @@
+Test project C:/Users/topca/mensurflow/build-mingw
+      Start 15: elementwise_ops_test
+      Start 26: gemm_packed_test
+      Start 35: gpu_level2_test
+      Start 63: gpu_level2_test_staging
+      Start 34: gpu_level1_test
+      Start 62: gpu_level1_test_staging
+ 1/64 Test #15: elementwise_ops_test .............***Failed    2.79 sec
+      Start 61: vulkan_test
+ 2/64 Test #61: vulkan_test ......................   Passed   13.11 sec
+      Start 22: matmul_test
+ 3/64 Test #22: matmul_test ......................   Passed   10.56 sec
+      Start 27: gemm_pack_test
+ 4/64 Test #27: gemm_pack_test ...................   Passed   11.02 sec
+      Start 64: vulkan_test_staging
+ 5/64 Test #62: gpu_level1_test_staging ..........   Passed   43.89 sec
+      Start 32: gemm_batched_test
+ 6/64 Test #63: gpu_level2_test_staging ..........   Passed   47.24 sec
+      Start 49: axis_reductions_test
+ 7/64 Test #34: gpu_level1_test ..................   Passed   48.20 sec
+      Start 60: shape_nd_test
+ 8/64 Test #64: vulkan_test_staging ..............   Passed   12.73 sec
+      Start 10: tuning_test
+ 9/64 Test #35: gpu_level2_test ..................   Passed   51.17 sec
+      Start 48: optimizer_normalization_test
+10/64 Test #60: shape_nd_test ....................   Passed    7.59 sec
+      Start 57: shape_ops_test
+11/64 Test #32: gemm_batched_test ................   Passed   12.83 sec
+      Start 41: conv2d_test
+12/64 Test #49: axis_reductions_test .............   Passed   10.10 sec
+      Start 21: thread_count_test
+13/64 Test #10: tuning_test ......................   Passed    7.94 sec
+      Start 50: sort_test
+14/64 Test #48: optimizer_normalization_test .....   Passed    6.98 sec
+      Start 58: scatter_masked_test
+15/64 Test #50: sort_test ........................   Passed    2.65 sec
+      Start 59: training_ops_test
+16/64 Test #21: thread_count_test ................   Passed    3.26 sec
+      Start 16: activation_test
+17/64 Test #58: scatter_masked_test ..............   Passed    2.99 sec
+      Start 25: thread_pool_test
+18/64 Test #57: shape_ops_test ...................   Passed    7.49 sec
+      Start 13: elementwise_test
+19/64 Test #41: conv2d_test ......................   Passed    8.77 sec
+      Start 45: var_std_test
+20/64 Test #25: thread_pool_test .................   Passed    5.34 sec
+      Start 20: cast_test
+21/64 Test #13: elementwise_test .................   Passed    4.66 sec
+      Start 55: segment_test
+22/64 Test #16: activation_test ..................   Passed    9.73 sec
+      Start 23: matmul_tile_test
+23/64 Test #55: segment_test .....................   Passed    2.78 sec
+      Start 17: elementwise_extended_test
+24/64 Test #45: var_std_test .....................   Passed    5.37 sec
+      Start  7: autograd_test
+25/64 Test #20: cast_test ........................   Passed    5.14 sec
+      Start 42: max_pool2d_test
+26/64 Test #23: matmul_tile_test .................   Passed    1.37 sec
+      Start  4: buffer_cache_test
+27/64 Test  #4: buffer_cache_test ................   Passed    0.97 sec
+      Start 53: recurrent_test
+28/64 Test #42: max_pool2d_test ..................   Passed    1.54 sec
+      Start  5: tensor_test
+29/64 Test  #5: tensor_test ......................   Passed    0.80 sec
+      Start 47: loss_extended_test
+30/64 Test #17: elementwise_extended_test ........   Passed    3.61 sec
+      Start 12: transfer_test
+31/64 Test #12: transfer_test ....................   Passed    0.97 sec
+      Start 46: softmax_loss_test
+32/64 Test #47: loss_extended_test ...............   Passed    2.09 sec
+      Start  8: device_selection_test
+33/64 Test  #8: device_selection_test ............   Passed    0.83 sec
+      Start 39: random_test
+34/64 Test  #7: autograd_test ....................   Passed    6.59 sec
+      Start 33: gpu_matrix_test
+35/64 Test #46: softmax_loss_test ................   Passed    2.52 sec
+      Start  9: dispatcher_test
+36/64 Test  #9: dispatcher_test ..................   Passed    0.68 sec
+      Start 52: conv_grouped_test
+37/64 Test #39: random_test ......................   Passed    2.15 sec
+      Start 37: movement_test
+38/64 Test #33: gpu_matrix_test ..................   Passed    1.41 sec
+      Start  3: shape_test
+39/64 Test  #3: shape_test .......................   Passed    0.12 sec
+      Start 14: dot_test
+40/64 Test #37: movement_test ....................   Passed    1.14 sec
+      Start 30: reduction_test
+41/64 Test #14: dot_test .........................   Passed    0.98 sec
+      Start 56: einsum_test
+42/64 Test #30: reduction_test ...................   Passed    1.30 sec
+      Start 18: selection_test
+43/64 Test #18: selection_test ...................   Passed    0.99 sec
+      Start 44: argmin_test
+44/64 Test #53: recurrent_test ...................   Passed    9.89 sec
+      Start  6: view_test
+45/64 Test #56: einsum_test ......................   Passed    2.59 sec
+      Start 43: avg_pool2d_test
+46/64 Test #44: argmin_test ......................   Passed    0.86 sec
+      Start 31: p0_extended_test
+47/64 Test  #6: view_test ........................   Passed    0.82 sec
+      Start 29: argmax_test
+48/64 Test #31: p0_extended_test .................   Passed    0.58 sec
+      Start 51: pool_upsample_test
+49/64 Test #43: avg_pool2d_test ..................   Passed    1.35 sec
+      Start 54: prepacked_test
+50/64 Test #29: argmax_test ......................   Passed    1.04 sec
+      Start 11: online_tuning_test
+51/64 Test #51: pool_upsample_test ...............   Passed    1.00 sec
+52/64 Test #52: conv_grouped_test ................   Passed    6.18 sec
+53/64 Test #59: training_ops_test ................   Passed   24.51 sec
+      Start  1: dtype_test
+      Start 28: matvec_test
+      Start  2: device_test
+54/64 Test #54: prepacked_test ...................   Passed    0.94 sec
+      Start 40: indexing_test
+55/64 Test  #1: dtype_test .......................   Passed    0.64 sec
+56/64 Test #11: online_tuning_test ...............   Passed    0.93 sec
+      Start 36: ger_test
+      Start 38: activation_movement_test
+57/64 Test  #2: device_test ......................   Passed    0.78 sec
+58/64 Test #28: matvec_test ......................   Passed    1.04 sec
+      Start 24: affinity_test
+      Start 19: parallel_cutoff_test
+59/64 Test #40: indexing_test ....................   Passed    0.87 sec
+60/64 Test #36: ger_test .........................   Passed    0.63 sec
+61/64 Test #24: affinity_test ....................   Passed    0.16 sec
+62/64 Test #19: parallel_cutoff_test .............   Passed    0.13 sec
+63/64 Test #38: activation_movement_test .........   Passed    0.46 sec
+64/64 Test #26: gemm_packed_test .................   Passed  114.81 sec
+
+98% tests passed, 1 tests failed out of 64
+
+Total Test time (real) = 115.14 sec
+
+The following tests FAILED:
+	 15 - elementwise_ops_test (Failed)
+Errors while running CTest
+Output from these tests are in: C:/Users/topca/mensurflow/build-mingw/Testing/Temporary/LastTest.log
+Use "--rerun-failed --output-on-failure" to re-run the failed cases verbosely.

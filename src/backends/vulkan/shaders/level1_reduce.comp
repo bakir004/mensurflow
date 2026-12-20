@@ -1,0 +1,145 @@
+#version 450
+// dot, asum and nrm2 (BLAS level 1 reductions) over strided f32 vectors, in one or two passes.
+//
+//   OP 0  dot    sum_i x[i] * y[i]
+//   OP 1  asum   sum_i |x[i]|
+//   OP 2  nrm2   sqrt(sum_i x[i]^2), without overflow or underflow in the squares (below)
+//
+// First pass (FROM_PARTIALS false): element i of x is x[x_offset + i * x_stride], and the same for
+// y, so slices with a step, offsets and broadcasts (stride 0) are read in place. Workgroups walk the
+// vector in a grid-stride loop, each thread keeping its own sums; the 256 threads of a workgroup then
+// add theirs in shared memory (a tree, so rounding error grows with log2(256), not 256, as in
+// workgroup_sum.comp). With one workgroup the result is written at once (finish = 1). With several,
+// each writes its sums, WIDTH floats, to result[out_offset + group * WIDTH + c] of a scratch tensor,
+// and a second pass of this shader (FROM_PARTIALS true, one workgroup) adds those up and writes the
+// result. The scheduler sees the scratch written by the first pass and read by the second, and puts
+// a barrier between them.
+//
+// nrm2 follows the reference BLAS snrm2 (LAPACK 3.10, Anderson's algorithm, "Algorithm 978: Safe
+// Scaling in the Level 1 BLAS", ACM TOMS 2017): three sums of squares, for |x| above TBIG scaled
+// down by 2^SBIG_EXP, below TSML scaled up by 2^SSML_EXP, and the rest as they are. Scaling by
+// powers of two is exact, the sums never overflow or underflow on the way, and partial sums from
+// different threads combine by plain addition, which a tree reduction needs. The three are joined
+// at the end (nrm2_finish). A NaN fails every comparison, so it lands in the middle sum and reaches
+// the result; an infinity lands in the big sum and gives +Inf unless a NaN is present.
+//
+// The scaling is ldexp, not a multiplication by a constant: glslc -O (spirv-opt) rewrote
+// (v * 2^-76) * (v * 2^-76) as (v * v) * 2^-152, whose constant is 0 in float32, and so replaced
+// the whole big sum by zero (nrm2 of 3e30 gave 0). Nothing folds ldexp that way.
+//
+// Workgroup-uniform loop bounds: every thread reaches every barrier().
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;                     // THREADS, set by the host
+layout(constant_id = 1) const uint THREADS = 256;    // a power of two
+layout(constant_id = 2) const uint OP = 0;           // 0 dot, 1 asum, 2 nrm2
+layout(constant_id = 3) const bool FROM_PARTIALS = false;
+
+MF_INPUT(0, float, x)
+MF_INPUT(1, float, y) // dot only; the host binds x again for asum and nrm2
+MF_OUTPUT(2, float, result)
+
+layout(push_constant) uniform Params {
+    uint n;          // elements (first pass) or partial results (second pass)
+    uint x_offset;   // element offsets and strides, in elements
+    uint x_stride;
+    uint y_offset;
+    uint y_stride;
+    uint out_offset;
+    uint finish;     // 1: write the result at out_offset; 0: write this workgroup's partial sums
+} p;
+
+// Sums kept per thread and per workgroup: nrm2 has three (small, medium, big), the others one.
+const uint WIDTH = OP == 2 ? 3 : 1;
+
+// Single-precision constants of the reference snrm2 (LAPACK la_constants, for radix 2, 24 digits,
+// exponents -125 .. 128): squares of values in [TSML, TBIG] neither underflow nor overflow, and
+// values outside that range are scaled into it by powers of two.
+const float TSML = 1.0842021724855044e-19; // 2^-63
+const float TBIG = 4503599627370496.0;     // 2^52
+const int SSML_EXP = 75;                   // small values are scaled by 2^75
+const int SBIG_EXP = -76;                  // big values by 2^-76
+
+shared vec3 sums[THREADS];
+
+// The contribution of element i of the first pass's input.
+vec3 term(uint i) {
+    const float a = x[p.x_offset + i * p.x_stride];
+    if (OP == 0) {
+        return vec3(a * y[p.y_offset + i * p.y_stride], 0.0, 0.0);
+    }
+    if (OP == 1) {
+        return vec3(abs(a), 0.0, 0.0);
+    }
+    const float v = abs(a);
+    if (v > TBIG) {
+        const float s = ldexp(v, SBIG_EXP);
+        return vec3(0.0, 0.0, s * s);
+    }
+    if (v < TSML) {
+        const float s = ldexp(v, SSML_EXP);
+        return vec3(s * s, 0.0, 0.0);
+    }
+    return vec3(0.0, v * v, 0.0); // also a NaN, which fails both comparisons
+}
+
+// The partial sums of workgroup i of the first pass.
+vec3 partial(uint i) {
+    const uint at = p.x_offset + i * WIDTH;
+    return OP == 2 ? vec3(x[at], x[at + 1], x[at + 2]) : vec3(x[at], 0.0, 0.0);
+}
+
+// snrm2's last step: the norm from the three sums of squares.
+float nrm2_finish(float small_sum, float medium_sum, float big_sum) {
+    if (big_sum > 0.0) {
+        // The medium sum matters next to the big one only if it is huge; a NaN must propagate.
+        if (medium_sum > 0.0 || isnan(medium_sum)) {
+            big_sum += ldexp(ldexp(medium_sum, SBIG_EXP), SBIG_EXP);
+        }
+        return ldexp(sqrt(big_sum), -SBIG_EXP);
+    }
+    if (small_sum > 0.0) {
+        if (medium_sum > 0.0 || isnan(medium_sum)) {
+            // Both matter: combine the two norms without squaring the smaller one back.
+            const float medium = sqrt(medium_sum);
+            const float small = ldexp(sqrt(small_sum), -SSML_EXP);
+            const float lo = small > medium ? medium : small;
+            const float hi = small > medium ? small : medium;
+            const float r = lo / hi;
+            return sqrt(hi * hi * (1.0 + r * r));
+        }
+        return ldexp(sqrt(small_sum), -SSML_EXP);
+    }
+    return sqrt(medium_sum);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint threads = THREADS * gl_NumWorkGroups.x;
+    vec3 acc = vec3(0.0);
+    for (uint i = gl_WorkGroupID.x * THREADS + tid; i < p.n; i += threads) {
+        acc += FROM_PARTIALS ? partial(i) : term(i);
+    }
+    sums[tid] = acc;
+    barrier();
+    for (uint s = THREADS / 2; s > 0; s /= 2) {
+        if (tid < s) {
+            sums[tid] += sums[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        const vec3 total = sums[0];
+        if (p.finish != 0) {
+            result[p.out_offset] = OP == 2 ? nrm2_finish(total.x, total.y, total.z) : total.x;
+        } else {
+            const uint at = p.out_offset + gl_WorkGroupID.x * WIDTH;
+            result[at] = total.x;
+            if (OP == 2) {
+                result[at + 1] = total.y;
+                result[at + 2] = total.z;
+            }
+        }
+    }
+}

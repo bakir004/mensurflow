@@ -1,0 +1,5 @@
+level 1 on cpu:0
+AMD Radeon (TM) Graphics: Vulkan validation on, synchronization validation on
+level 1 on vulkan:0
+  chain of 60 ops: 85 dispatches, 0 submits, 0 waits, 11 transfers; reading the 37 results: 1 submits, 1 waits, 0 transfers; the batch had 28 dependency levels and 28 barriers (68 saved)
+gpu_level1_test FAILED: --require-cuda: no CUDA device

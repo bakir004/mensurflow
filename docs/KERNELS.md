@@ -88,18 +88,82 @@ result is read, and a 48-op GPU-resident chain: 0 submits, waits and transfers o
 results are read. `--require-cuda`, `--require-vulkan` and `--require-validation` turn a missing
 device or missing synchronization validation into a failure.
 
+### GPU BLAS level 1: `dot`, `scal`, `asum`, `nrm2`, `copy`
+
+| Operation | CUDA | Vulkan |
+|---|---|---|
+| `dot` | `cublasSdot`, result in device memory | `level1_reduce.comp` |
+| `asum` | `cublasSasum`, result in device memory | `level1_reduce.comp` |
+| `nrm2` | `cublasSnrm2` (cuBLAS scales its sums), result in device memory | `level1_reduce.comp`: three scaled sums of squares (reference BLAS `snrm2`) |
+| `scal` | x packed into the output on the device, then `cublasSscal` in place | `scal.comp` |
+| `copy` | one device-to-device copy, or 2-D strided copies (`pack.cpp`) per outer index for a view that is not contiguous | a transfer command (`vkCmdCopyBuffer`) for a contiguous view; `strided_copy.comp` otherwise |
+
+F32 forward on both GPUs (not differentiable, as on the CPU). Inputs are read in place with their
+strides: offsets, every n-th element and, on Vulkan, broadcasts (stride 0). CUDA passes a positive
+stride to cuBLAS as the increment and packs a broadcast on the device first, as for level 2.
+`copy` takes any view of any rank: transposed, sliced, broadcast, overlapping, permuted. It copies
+32-bit words, so NaN payloads and `-0.0` arrive unchanged. Nothing passes through the host: the ops
+no longer call `Tensor::contiguous()` for CUDA and Vulkan inputs. The scalar results of `dot`,
+`asum` and `nrm2` stay on the device until they are read. Empty inputs give a zero (or an empty
+tensor) without a kernel, as on the CPU.
+
+The Vulkan reductions use 256-thread workgroups. Each thread keeps its own sums over a
+grid-stride loop, and the workgroup adds them in shared memory as a tree. A vector of up to 2048
+elements takes one workgroup and one dispatch. A longer one takes one workgroup per 2048 elements,
+at most 256, which write their partial sums to a scratch tensor; a second dispatch of the same
+shader adds them up. The scheduler sees the scratch written by the first dispatch and read by the
+second, so the barrier between them comes from the declared bindings. The reductions of
+different vectors are independent and share dependency levels.
+
+`nrm2` follows the reference BLAS `snrm2` (Anderson, ACM TOMS 2017), since GPUs have no cheap
+float64. Values above 2^52 are scaled by 2^-76 and values below 2^-63 by 2^75, each into its own
+sum of squares; the three sums combine at the end. The scaling is exact and nothing overflows or
+underflows on the way, so `nrm2` of `{3e30, 4e30}` is `5e30` and of `{3e-30, 4e-30}` is `5e-30`.
+PyTorch's float32 `vector_norm` gives `inf` and `0` for those. The scaling uses `ldexp`, not a
+multiplication by a constant. `glslc -O` rewrote `(v * 2^-76)^2` as `v^2 * 2^-152`, whose
+constant is 0 in float32, and so dropped the big values. NaN reaches the result. An infinity
+gives `+Inf` unless there is also a NaN.
+Denormal inputs may be flushed to zero by a GPU; the CPU (float64 sums) keeps them.
+
+NaN and Inf follow IEEE arithmetic on every device: `Inf * 0` and `Inf - Inf` in `dot` give NaN,
+`asum` and `nrm2` of `-Inf` give `+Inf`. With `alpha = 0`, `scal` gives NaN for NaN and Inf
+elements on the CPU and Vulkan. BLAS (so cuBLAS) may skip reading x then and give zeros. That
+case is left out of the CUDA test, as for `gemv`. CUDA keeps inputs, outputs and packing
+workspace alive until its completion event (`retaining_kernel`); Vulkan keeps the bindings alive
+until the batch finishes.
+
+`gpu_level1_test` checks every available backend against a float64 reference and PyTorch's
+answers (`tests/reference/level1_torch.py`). It covers:
+
+- lengths 1 to 3,000,001 around the workgroup and single-pass limits;
+- contiguous, offset, stepped and broadcast vectors, and 17 view kinds for `copy` up to 9-D,
+  checked bit for bit;
+- cancellation and magnitudes from 1e-15 to 1e15;
+- `nrm2` across the whole float range;
+- NaN/Inf, empty inputs and rejected arguments;
+- inputs released before their result is read;
+- a 60-op GPU-resident chain: 0 submits and 0 host waits on Vulkan until the results are read,
+  with 28 dependency levels instead of 96.
+
+`--require-cuda`, `--require-vulkan` and `--require-validation` turn a missing device or missing
+synchronization validation into a failure. See the
+[level-1 report](benchmarks/aldin-ryzen5-7430u-level1-2026-12-20.md) for the verification and
+the benchmarks.
+
 ### The eleven BLAS operations on GPUs
 
 | Operation | CUDA | Vulkan | Owner |
 |---|---|---|---|
-| `dot` | `cublasSdot` | — | Aldin |
-| `scal`, `asum`, `nrm2`, `copy` | — | — | Aldin |
+| `dot`, `scal`, `asum`, `nrm2`, `copy` | cuBLAS, device-side copies | own shaders, transfer command | Aldin |
 | `matvec`, `gemv`, `ger` | cuBLAS | own shaders | Vedad |
 | `matmul`, `gemm`, `gemm_strided_batched` | cuBLAS | own shaders | Asja |
 
 "—" is a NotImplemented error on that device, never a silent CPU fallback. As of the level-2
-report, the Vulkan rows, the matrix family included, pass with synchronization validation and
-zero validation errors on an AMD RX 5700 as well as Asja's NVIDIA RTX 3060.
+report, the Vulkan level-2 and matrix rows pass with synchronization validation and zero
+validation errors on an AMD RX 5700 as well as Asja's NVIDIA RTX 3060. The level-1 row has so far
+passed the same strict run on an AMD Radeon integrated GPU (Ryzen 5 7430U), with the level-2 test
+alongside. Its CUDA code compiles against the CUDA 12.9 headers but has not run on a GPU yet (see
+the level-1 report).
 
 ### CPU, CUDA and Metal operation table
 
@@ -123,7 +187,7 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`sqrt`, `exp`, `sigmoid`|OpenMP, float32; tensor views supported|—|—|
 |`axpy`, `bias_add`|OpenMP, float32; tensor views supported|—|—|
 |`cast`|OpenMP, F32/I32/F16/BF16; tensor views supported, forward only|—|—|
-|`dot`|OpenMP, double accumulation|`cublasSdot`|MPSGraph, untested|
+|`dot`|OpenMP, double accumulation|`cublasSdot` (strided views in place)|MPSGraph, untested|
 |`matvec`|OpenMP, double accumulation per row|`cublasSgemv`|—|
 |`sum`, `mean`, `max`|OpenMP, float32; full and arbitrary-axis reductions|—|—|
 |`argmax`|OpenMP, last-axis float32 input with int64 output|—|—|
@@ -132,7 +196,7 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`matmul`|packed AVX2/FMA GEMM on our own thread pool (without AVX2: a cache-blocked loop whose tile sizes are set with `cpu::set_matmul_blocking`); at or above OpenBLAS 0.3.34 on the measured shapes (Ryzen 9 5900X, see [MATMUL_OPTIMIZATION.md](MATMUL_OPTIMIZATION.md)); CPU autograd backward|—|own shaders: simdgroup_matrix tiles (default, 0.76-0.89x MPS from 1024^3, faster below), a plain tiled kernel, or MPS; tile sizes set with `metal::set_metal_gemm_config` (see `matmul_tile_benchmark`)|
 |`gemm`|alpha, beta and transposes|—|—|
 |`gemm_strided_batched`|packed GEMM per matrix; batch broadcasting, transposes, alpha/beta; threads split the batch or each matrix|—|—|
-|`scal`, `asum`, `nrm2`, `copy`|OpenMP, float32|—|—|
+|`scal`, `asum`, `nrm2`, `copy`|OpenMP, float32 (double accumulation for `asum` and `nrm2`)|cuBLAS (`sscal`, `sasum`, `snrm2`), device-side copies; see [GPU BLAS level 1](#gpu-blas-level-1-dot-scal-asum-nrm2-copy)|—|
 |`gemv`|OpenMP, double accumulation per output; transposes, alpha and beta|`cublasSgemv`|—|
 |`ger`|OpenMP, rows split across threads|`cublasSger`|—|
 |`pow`, `minimum`, `maximum`|OpenMP, with broadcasting|—|—|

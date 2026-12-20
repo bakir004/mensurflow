@@ -1,0 +1,5 @@
+M1 second pass adds only the first workgroup's sums: exit 1; gpu_level1_test FAILED: dot 2049 contiguous on vulkan:0 with offset: got 226.140625, want 449.156250 (tolerance 0.257819)
+M2 first pass declares its scratch as read (no RAW for the scheduler): exit 1; gpu_level1_test FAILED: dot 2049 contiguous on vulkan:0 with offset: got 34.066124, want 449.156250 (tolerance 0.257819)
+M3 nrm2 without scaling (plain squares): exit 1; gpu_level1_test FAILED: nrm2 3e30, 4e30 on vulkan:0: got inf, want 4999999984567896091956135067648.000000 (tolerance 499999998456789601169178624.000000)
+M4 strided copy walks the dimensions outermost first: exit 1; gpu_level1_test FAILED: copy transposed on vulkan:0: entry 1 is -1.375000, want -0.250000
+M5 scal ignores the stride: exit 1; gpu_level1_test FAILED: scal 2 stepped alpha=2.000000 on vulkan:0: entry 1
