@@ -14,6 +14,7 @@
 //
 // The flags turn a missing device, or Vulkan without synchronization validation, into a failure,
 // so a strict run cannot pass by skipping the GPU.
+#include "core/dispatcher.hpp" // detail::NotImplemented, also in builds without Vulkan
 #include "mensurflow/mensurflow.hpp"
 #include "reference/blas.hpp"
 #include "reference/level2_torch.hpp"
