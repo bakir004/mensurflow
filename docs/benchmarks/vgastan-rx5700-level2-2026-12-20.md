@@ -250,14 +250,44 @@ The plan keeps CPU kernels unchanged this week. These are for whoever owns them 
 
 `observe run` already lists `matvec`, `gemv` and `ger`, and finds device support by trying each op,
 so the dashboard needed no change. It ran on `cpu:0` and `vulkan:0` at sizes 64, 256 and 1024 with
-`--check 1`; every Vulkan run matched the CPU (`observe-*.json`). The shared database upload was
-**not** done: there is no `.env` on this machine.
+`--check 1`; every Vulkan run matched the CPU (`observe-*.json`).
 
 | op, 1024 | CPU median, 12 threads | Vulkan median | Vulkan GPU |
 |---|---:|---:|---:|
 | `matvec` | 0.090 ms | 0.132 ms | 0.039 ms |
 | `gemv` | 0.078 ms | 0.108 ms | 0.041 ms |
 | `ger` | 0.241 ms | 0.147 ms | 0.050 ms |
+
+### Shared database
+
+Later the same day, with the team's `.env` in place, the results were saved to the shared Neon
+database through the dashboard's job queue (`serve.py`). They are stored under Vedad, machine
+`DESKTOP-LULEDCM`, revision `ead6f89` (`main`, clean tree). That revision is later than `c0068d9`, so the strict
+level-2 test was rerun on it first: passed, normal and staging, 0 validation errors.
+
+- **27 `measurements`:** `matvec`, `gemv`, `ger` x SIMD, threaded SIMD, Vulkan x small (64), medium
+  (256), large (1024). Every Vulkan row passed its check against the CPU. The "sequential" column
+  cannot be measured here: `observe_scalar` is built only with Clang or GCC.
+- **9 `benchmarks`:** the same ops and sizes, `cpu:0` against PyTorch 2.15 `cpu`. There is no
+  Vulkan-against-PyTorch pair: PyTorch has no AMD GPU device on Windows.
+
+| op | size | CPU threaded | Vulkan median | Vulkan GPU | ours, CPU kernel | PyTorch CPU kernel |
+|---|---:|---:|---:|---:|---:|---:|
+| `matvec` | 64 | 0.0052 | 0.0842 | 0.0138 | 0.0031 | 0.0068 |
+| `matvec` | 256 | 0.0468 | 0.0853 | 0.0151 | 0.0449 | 0.0064 |
+| `matvec` | 1024 | 0.0735 | 0.1105 | 0.0382 | 0.0689 | 0.1003 |
+| `gemv` | 64 | 0.0054 | 0.0856 | 0.0137 | 0.0034 | 0.0020 |
+| `gemv` | 256 | 0.0477 | 0.0890 | 0.0154 | 0.0454 | 0.0060 |
+| `gemv` | 1024 | 0.0738 | 0.1125 | 0.0402 | 0.0699 | 0.1063 |
+| `ger` | 64 | 0.0037 | 0.0868 | 0.0120 | 0.0031 | 0.0070 |
+| `ger` | 256 | 0.0076 | 0.0908 | 0.0141 | 0.0039 | 0.0212 |
+| `ger` | 1024 | 0.0463 | 0.1250 | 0.0496 | 0.0412 | 0.0655 |
+
+Times are ms per call, medians of 1 s of calls (the dashboard's default timing), so they are less
+careful than the benchmark above. They agree with it: Vulkan pays about 0.08 ms per waited call. At
+256 our CPU `matvec` / `gemv` stays on one thread (CPU threaded equals SIMD, 0.047 ms, against
+PyTorch's 0.006 ms), one of the CPU follow-ups below. The job events and a readback of every row
+are in [`raw/vedad-level2-2026-12-20/database/`](raw/vedad-level2-2026-12-20/database/).
 
 ## Limitations and what is still open
 
@@ -267,7 +297,8 @@ so the dashboard needed no change. It ran on `cpu:0` and `vulkan:0` at sizes 64,
   device, but an NVIDIA run of the benchmark would show whether 32K busy threads also suit it.
 - `gemv` reduces in shared memory, not with subgroup operations ([KERNELS.md](../KERNELS.md)
   lists subgroup GEMV as later work).
-- The shared database upload is pending (no `.env`).
+- The machine row in the database lists no GPU name (`gpus: []`): `serve.py`'s `machine_info` does
+  not read GPU names on Windows. The devices (`cpu:0`, `vulkan:0`) are recorded.
 
 ## Reproduce
 

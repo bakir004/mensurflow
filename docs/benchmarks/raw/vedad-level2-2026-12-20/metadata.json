@@ -19,7 +19,7 @@
     6,
     12
   ],
-  "database": "no .env configured; shared database upload not performed (pending)",
+  "database": "uploaded 2026-12-20 evening at ead6f89 (clean): 27 measurements + 9 benchmarks rows under Vedad, machine DESKTOP-LULEDCM; see database/README.md",
   "files": {
     "level2-benchmark.csv": "final gpu_level2_benchmark run (all kernels final)",
     "level2-benchmark-time.txt": "start and end time of that run",
