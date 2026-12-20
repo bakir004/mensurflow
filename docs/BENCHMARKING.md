@@ -11,6 +11,17 @@ CUDA is the cuBLAS-backed reference path. Run benchmark processes sequentially,
 with validation disabled, after correctness checks. See
 [the matrix report](benchmarks/asja-rtx3060-matrix-2026-12-19.md).
 
+`gpu_level2_benchmark` does the same for `matvec`, `gemv` (both transposes) and
+`ger`, at 256/1024/4096 plus tall, wide, single-row and view shapes. It reports
+GB/s and four metrics. `wall` matches the matrix benchmark. `pipelined` is the
+average of 20 calls per readback. `transfer` uploads the inputs, calls once and
+reads the whole result. `gpu` is the Vulkan timestamp time of the shader
+dispatches; it needs a `MENSURFLOW_ENABLE_TRACING` build. CPU caps are 1, half
+and all hardware threads; `--quick` runs only the 1024 cases, one round.
+`benchmarks/blas/level2_torch_benchmark.py` measures `torch.mv`/`addmv`/`addr`
+with the same shapes, caps, sampling and CSV. See
+[the level-2 report](benchmarks/vgastan-rx5700-level2-2026-12-20.md).
+
 Every benchmark in this repository uses the same harness (`benchmarks/bench.hpp`), measures the same
 way, and prints the same table, so numbers written by different people on different machines can be
 put next to each other. This page is the rulebook. Results live in [BENCHMARKS.md](BENCHMARKS.md).
@@ -50,6 +61,8 @@ the threads made it faster.
 | `reduction_benchmark` | sequential vs parallel `sum`, `mean`, and `max`, across configured OpenMP thread counts | `benchmarks/blas/reduction_benchmark.cpp` |
 | `matmul_benchmark` | the same for matrix multiplication, in GFLOP/s | `benchmarks/blas/matmul_benchmark.cpp` |
 | `matvec_benchmark` | sequential vs parallel matrix-vector multiplication across thread counts | `benchmarks/blas/matvec_benchmark.cpp` |
+| `gpu_matrix_benchmark` | `matmul`, `gemm`, `gemm_strided_batched` on CPU, CUDA and Vulkan | `benchmarks/blas/gpu_matrix_benchmark.cpp` |
+| `gpu_level2_benchmark` | `matvec`, `gemv`, `ger` on CPU, CUDA and Vulkan: wall, pipelined, transfer-inclusive and GPU-timestamp time; PyTorch side `benchmarks/blas/level2_torch_benchmark.py` | `benchmarks/blas/gpu_level2_benchmark.cpp` |
 | `argmax_benchmark` | sequential vs parallel last-axis argmax across thread counts | `benchmarks/blas/argmax_benchmark.cpp` |
 | `dot_benchmark` | `dot` on every device, the cost of one API call, API vs direct kernel | `benchmarks/blas/dot_benchmark.cpp` |
 | `elementwise_benchmark` | `add` and `mul` on every device through the public API | `benchmarks/elementwise_benchmark.cpp` |

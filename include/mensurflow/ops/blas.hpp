@@ -52,19 +52,26 @@ Tensor nrm2(const Tensor& x, Execution execution = Execution::Auto);
 Tensor copy(const Tensor& x, Execution execution = Execution::Auto);
 
 // Matrix-vector product of a [M, K] and a [K] tensor, giving a new contiguous [M] tensor on the
-// same device. Both inputs must have the same dtype and device. An empty M gives an empty result;
-// K == 0 gives zeros. Only float32, and only on the CPU so far.
+// same device. Both inputs must have the same dtype and device. Transposed, sliced and expanded
+// views are accepted: CUDA and Vulkan read them in place, the CPU packs them first. An empty M
+// gives an empty result; K == 0 gives zeros. Float32 on CPU, CUDA (cuBLAS) and Vulkan.
+// Not differentiable yet.
+// Throws invalid_argument for wrong ranks, mismatched dimensions, dtypes or devices.
 Tensor matvec(const Tensor& a, const Tensor& x, Execution execution = Execution::Auto);
 
 // General matrix-vector multiply: alpha * op(a) * x + beta * y, where a is [M, N], op(a) is a or
-// its transpose (transpose_a), and y is optional (zeros when null; beta needs a y). Gives a new
-// contiguous vector of op(a)'s row count. Only float32, and only on the CPU so far.
+// its transpose (transpose_a), and y is an optional 1-D tensor (zeros when null; beta needs a y).
+// Gives a new contiguous vector of op(a)'s row count. With beta == 0, y is not read, so NaN or Inf
+// in it does not reach the result (like BLAS and torch.addmv). An empty input dimension gives
+// beta * y, or zeros. Views are accepted as in matvec. Float32 on CPU, CUDA (cuBLAS) and Vulkan.
+// Throws invalid_argument for wrong ranks or lengths, beta without y, mixed dtypes or devices.
 Tensor gemv(const Tensor& a, const Tensor& x, float alpha = 1.0f, const Tensor* y = nullptr,
             float beta = 0.0f, bool transpose_a = false, Execution execution = Execution::Auto);
 
 // Rank-1 update: alpha * outer(x, y) + a, for an [M] x and an [N] y, giving a new contiguous [M, N]
 // tensor. a is optional (zeros when null) and must be [M, N]. All tensors must share dtype and
-// device. Only float32, and only on the CPU so far. Not differentiable yet.
+// device. Views are accepted as in matvec. Float32 on CPU, CUDA (cuBLAS) and Vulkan.
+// Not differentiable yet.
 // Throws invalid_argument for wrong ranks or shapes, mixed dtypes or devices.
 Tensor ger(float alpha, const Tensor& x, const Tensor& y, const Tensor* a = nullptr,
            Execution execution = Execution::Auto);

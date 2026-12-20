@@ -1,5 +1,6 @@
 // Tests ger (rank-1 update): the CPU kernel against a float64 reference at several thread counts and
-// sizes around the parallel cutoff, then mensurflow::ger through the public API.
+// sizes around the parallel cutoff, then mensurflow::ger through the public API on every device
+// (GPU kernels: gpu_level2_test covers views, edge cases and the CUDA/Vulkan paths in depth).
 #include "backends/cpu/ops/blas/blas.hpp"
 #include "backends/cpu/threads.hpp"
 #include "mensurflow/mensurflow.hpp"
@@ -80,14 +81,18 @@ void test_api() {
         const Tensor tx = Tensor::from_vector(x, {4}, device);
         const Tensor ty = Tensor::from_vector(y, {3}, device);
         const Tensor ta = Tensor::from_vector(a, {4, 3}, device);
-        const Tensor out = ger(0.5f, tx, ty, &ta);
-        test::require(out.shape() == Shape{4, 3}, "ger shape");
-        test::require(out.device() == device, "ger result on the wrong device");
-        test::require(test::matches_f32(out.to_vector<float>(), reference(0.5f, x, y, &a)),
-                      "ger values on " + to_string(device));
-        test::require(
-            test::matches_f32(ger(1.0f, tx, ty).to_vector<float>(), reference(1.0f, x, y, nullptr)),
-            "ger without a on " + to_string(device));
+        // Auto runs on the CPU (copying from a GPU and back); also run on the device itself.
+        for (const Execution execution : {Execution::Auto, test::execution_on(device)}) {
+            const Tensor out = ger(0.5f, tx, ty, &ta, execution);
+            test::require(out.shape() == Shape{4, 3}, "ger shape");
+            test::require(out.device() == device, "ger result on the wrong device");
+            test::require(test::matches_f32(out.to_vector<float>(), reference(0.5f, x, y, &a)),
+                          "ger values on " + to_string(device));
+            test::require(
+                test::matches_f32(ger(1.0f, tx, ty, nullptr, execution).to_vector<float>(),
+                                  reference(1.0f, x, y, nullptr)),
+                "ger without a on " + to_string(device));
+        }
     }
     // A strided x (every other element) is accepted.
     const Tensor long_x = Tensor::from_vector(make_input(8, 7), {8});

@@ -1,0 +1,16 @@
+{"tracing":true,"threads":12,"hardware_threads":12,"build":"simd","devices":["cpu:0","vulkan:0"],"op":"gemv","unit":"matrix side N","device":"cpu:0","execution":"cpu","results":[
+{"size":64,"inputs":[[64,64],[64],[64]],"bytes":17152,"flops":8192,"calls":9,"measured_s":5.81e-05,"mean_ms":0.00636666667,"median_ms":0.006,"min_ms":0.0058,"max_ms":0.0088,"p10_ms":0.0058,"p90_ms":0.00704,"rate":1.28670157,"rate_unit":"GFLOP/s","samples_ms":[0.0058,0.0058,0.0059,0.0059,0.006,0.0061,0.0064,0.0066,0.0088],"kernel_ms":0.0025,"gpu_ms":null,"op_ms":0.00345,"check":null,"trace":[
+{"name":"Tensor::empty","ph":"X","pid":0,"tid":0,"ts":0,"dur":0.3,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[64]]}},
+{"name":"kernel","ph":"X","pid":0,"tid":0,"ts":2,"dur":2.5,"args":{"device":"cpu:0","dtype":"f32","inputs":[[64,64],[64],[64]],"outputs":[[64]]}},
+{"name":"gemv","ph":"X","pid":0,"tid":0,"ts":1.7,"dur":3.2,"args":{"device":"cpu:0","dtype":"f32","inputs":[[64,64],[64],[64]],"outputs":[[64]]}},
+{"name":"Tensor::copy_to_host","ph":"X","pid":0,"tid":0,"ts":7,"dur":0.1,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[1]]}}]},
+{"size":256,"inputs":[[256,256],[256],[256]],"bytes":265216,"flops":131072,"calls":9,"measured_s":0.0004581,"mean_ms":0.0508,"median_ms":0.0481,"min_ms":0.048,"max_ms":0.0718,"p10_ms":0.048,"p90_ms":0.05348,"rate":2.58015748,"rate_unit":"GFLOP/s","samples_ms":[0.048,0.048,0.048,0.048,0.0481,0.0481,0.0483,0.0489,0.0718],"kernel_ms":0.0444,"gpu_ms":null,"op_ms":0.0454,"check":null,"trace":[
+{"name":"Tensor::empty","ph":"X","pid":0,"tid":0,"ts":0,"dur":0.2,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[256]]}},
+{"name":"kernel","ph":"X","pid":0,"tid":0,"ts":1.9,"dur":44.3,"args":{"device":"cpu:0","dtype":"f32","inputs":[[256,256],[256],[256]],"outputs":[[256]]}},
+{"name":"gemv","ph":"X","pid":0,"tid":0,"ts":1.6,"dur":45.1,"args":{"device":"cpu:0","dtype":"f32","inputs":[[256,256],[256],[256]],"outputs":[[256]]}},
+{"name":"Tensor::copy_to_host","ph":"X","pid":0,"tid":0,"ts":48.9,"dur":0.1,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[1]]}}]},
+{"size":1024,"inputs":[[1024,1024],[1024],[1024]],"bytes":4206592,"flops":2097152,"calls":9,"measured_s":0.0007572,"mean_ms":0.0840222222,"median_ms":0.0781,"min_ms":0.0745,"max_ms":0.1031,"p10_ms":0.07458,"p90_ms":0.10062,"rate":24.9594922,"rate_unit":"GFLOP/s","samples_ms":[0.0745,0.0746,0.0746,0.0747,0.0781,0.0853,0.0913,0.1,0.1031],"kernel_ms":0.07465,"gpu_ms":null,"op_ms":0.0769,"check":null,"trace":[
+{"name":"Tensor::empty","ph":"X","pid":0,"tid":0,"ts":0,"dur":0.5,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[1024]]}},
+{"name":"kernel","ph":"X","pid":0,"tid":0,"ts":3.6,"dur":74.4,"args":{"device":"cpu:0","dtype":"f32","inputs":[[1024,1024],[1024],[1024]],"outputs":[[1024]]}},
+{"name":"gemv","ph":"X","pid":0,"tid":0,"ts":3,"dur":76,"args":{"device":"cpu:0","dtype":"f32","inputs":[[1024,1024],[1024],[1024]],"outputs":[[1024]]}},
+{"name":"Tensor::copy_to_host","ph":"X","pid":0,"tid":0,"ts":83.6,"dur":0.1,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[1]]}}]}]}

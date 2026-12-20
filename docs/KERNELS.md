@@ -48,6 +48,59 @@ backend; `--require-gpus` requires both CUDA and Vulkan instead of skipping them
 See the [matrix handoff](benchmarks/asja-rtx3060-matrix-2026-12-19.md) for local
 verification, measurements and limitations.
 
+### GPU BLAS level 2: `matvec`, `gemv`, `ger`
+
+| Operation | CUDA | Vulkan |
+|---|---|---|
+| `matvec` | `cublasSgemv` | `gemv.comp` (alpha 1, beta 0) |
+| `gemv` | `cublasSgemv`; alpha/beta epilogue in the call, y copied into the output first | `gemv.comp`: lanes per output and thread layout chosen per call; split reduction with a second pass for few outputs |
+| `ger` | `cublasSger` on the transposed (column-major) output; a copied in first, or zeros | `ger.comp`: one thread per output element; for a transposed `a`, 32 x 32 tiles through shared memory in diagonal order |
+
+F32 forward on both GPUs (not differentiable, as on the CPU). Operands are read in place with
+their strides: a row-major, transposed or sliced matrix, a strided vector. CUDA passes those to
+cuBLAS as a leading dimension and transpose flag or a vector increment, and packs only what cuBLAS
+cannot address (stride-0 broadcasts, matrices strided in both dimensions) with device-to-device
+copies. Vulkan reads every non-negative stride directly. Nothing passes through the host:
+`Tensor::contiguous()` on a GPU still gathers through the host, so the ops no longer call it for
+CUDA and Vulkan inputs. Empty reductions (K = 0) give zeros or `beta * y` on the device. With
+`beta = 0`, `gemv` never reads y, so a NaN in it does not reach the result (as BLAS and
+`torch.addmv`). With `alpha = 0`, BLAS (so cuBLAS) need not read A or x, so NaN or Inf there
+may give `beta * y` on CUDA where the CPU and Vulkan give NaN; finite inputs agree.
+
+The Vulkan `gemv` keeps every thread of a 256-thread workgroup busy. The lanes of one output walk
+the operand's contiguous dimension: the reduction for a row-major A (about `k / 4` lanes, up to 256),
+or the outputs for its transpose (lanes chosen so that `m * lanes` approaches 32K threads, at most
+32). Each lane keeps four sums for four loads in flight, and the lanes combine in shared memory.
+When there are too few workgroups (a single row, short and wide matrices), the reduction is split
+into chunks on the grid's y axis: partial sums go to a `[chunks, m]` scratch tensor, and a second
+dispatch of the same shader sums its columns with alpha and beta. The Vulkan `ger` writes the
+output row by row. When `a`'s columns are contiguous (a transposed view), it reads `a` in tiles down
+the columns instead. The tiles go to workgroups along diagonals, so that power-of-two strides do
+not send all reads to one memory channel. The rules are measured on an RX 5700; see the
+[level-2 report](benchmarks/vgastan-rx5700-level2-2026-12-20.md), which also has the benchmarks. CUDA retains inputs, outputs and packing workspace until its completion event
+(`retaining_kernel` in `cuda/backend.cpp`, shared with the matrix family); Vulkan keeps the bindings
+alive until the batch finishes, as for every kernel.
+
+`gpu_level2_test` checks every available backend against a float64 reference and PyTorch's
+answers (`tests/reference/level2_torch.py`). It covers both transposes, alpha and beta, every view
+kind, empty and NaN/Inf cases and rejected arguments. It also checks inputs released before their
+result is read, and a 48-op GPU-resident chain: 0 submits, waits and transfers on Vulkan until the
+results are read. `--require-cuda`, `--require-vulkan` and `--require-validation` turn a missing
+device or missing synchronization validation into a failure.
+
+### The eleven BLAS operations on GPUs
+
+| Operation | CUDA | Vulkan | Owner |
+|---|---|---|---|
+| `dot` | `cublasSdot` | — | Aldin |
+| `scal`, `asum`, `nrm2`, `copy` | — | — | Aldin |
+| `matvec`, `gemv`, `ger` | cuBLAS | own shaders | Vedad |
+| `matmul`, `gemm`, `gemm_strided_batched` | cuBLAS | own shaders | Asja |
+
+"—" is a NotImplemented error on that device, never a silent CPU fallback. As of the level-2
+report, the Vulkan rows, the matrix family included, pass with synchronization validation and
+zero validation errors on an AMD RX 5700 as well as Asja's NVIDIA RTX 3060.
+
 ### CPU, CUDA and Metal operation table
 
 What exists today. Operations take `Tensor`s (`mensurflow::` namespace; arithmetic uses float32) and an
@@ -71,7 +124,7 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`axpy`, `bias_add`|OpenMP, float32; tensor views supported|—|—|
 |`cast`|OpenMP, F32/I32/F16/BF16; tensor views supported, forward only|—|—|
 |`dot`|OpenMP, double accumulation|`cublasSdot`|MPSGraph, untested|
-|`matvec`|OpenMP, double accumulation per row|—|—|
+|`matvec`|OpenMP, double accumulation per row|`cublasSgemv`|—|
 |`sum`, `mean`, `max`|OpenMP, float32; full and arbitrary-axis reductions|—|—|
 |`argmax`|OpenMP, last-axis float32 input with int64 output|—|—|
 |`argmin`|`*_sequential` and `*_parallel` (rows across threads; rows longer than 16384 split into blocks merged in order), exactly the sequential result; last-axis float32 input with int64 output; argmax's rules (ties select the first index, the first NaN wins); forward only (not differentiable)|—|—|
@@ -79,8 +132,9 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`matmul`|packed AVX2/FMA GEMM on our own thread pool (without AVX2: a cache-blocked loop whose tile sizes are set with `cpu::set_matmul_blocking`); at or above OpenBLAS 0.3.34 on the measured shapes (Ryzen 9 5900X, see [MATMUL_OPTIMIZATION.md](MATMUL_OPTIMIZATION.md)); CPU autograd backward|—|own shaders: simdgroup_matrix tiles (default, 0.76-0.89x MPS from 1024^3, faster below), a plain tiled kernel, or MPS; tile sizes set with `metal::set_metal_gemm_config` (see `matmul_tile_benchmark`)|
 |`gemm`|alpha, beta and transposes|—|—|
 |`gemm_strided_batched`|packed GEMM per matrix; batch broadcasting, transposes, alpha/beta; threads split the batch or each matrix|—|—|
-|`scal`, `asum`, `nrm2`, `copy`, `gemv`|OpenMP, float32|—|—|
-|`ger`|OpenMP, rows split across threads|—|—|
+|`scal`, `asum`, `nrm2`, `copy`|OpenMP, float32|—|—|
+|`gemv`|OpenMP, double accumulation per output; transposes, alpha and beta|`cublasSgemv`|—|
+|`ger`|OpenMP, rows split across threads|`cublasSger`|—|
 |`pow`, `minimum`, `maximum`|OpenMP, with broadcasting|—|—|
 |`erf`, `floor`, `ceil`, `round`, `trunc`, `sign`|OpenMP, F32 forward with ties to even for rounding|—|—|
 |`log1p`, `expm1`, `log2`, `log10`, `tan`, `sinh`, `cosh`, `asin`, `acos`, `atan`, `atan2`, `asinh`, `acosh`, `atanh`|OpenMP, F32 forward with broadcasting for atan2|—|—|
@@ -1040,7 +1094,8 @@ Advanced performance work, only after a correct baseline:
 
 * Register tiling, vectorized loads, and double-buffered tiles for the 16×16 GEMM.
 * Subgroup-reduction GEMV and cooperative-matrix (tensor core) GEMM on Vulkan, as
-in the group's NT-2026 paper; neither is in the repository yet.
+in the group's NT-2026 paper; neither is in the repository yet (the Vulkan `gemv` reduces in
+shared memory).
 * Fused attention to reduce intermediate memory traffic: FlashAttention-style
 tiling with an online softmax, so the full score matrix is never stored.
 * Float16/BFloat16 storage and mixed-precision accumulation on supported hardware.

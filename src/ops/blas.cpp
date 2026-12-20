@@ -1,5 +1,6 @@
-// Validation and dispatch for BLAS operations. Kernels receive checked, contiguous inputs, except the
-// CPU matmul, which reads strided views in place.
+// Validation and dispatch for BLAS operations. Kernels receive checked, contiguous inputs, except
+// where a kernel reads strided views in place: matmul (CPU, CUDA, Vulkan), gemm_strided_batched,
+// and matvec, gemv and ger on CUDA and Vulkan.
 #include "mensurflow/ops/blas.hpp"
 
 #include "core/autograd.hpp"
@@ -34,6 +35,17 @@ void require_matrix(const Tensor& t, const char* op, const char* name) {
         throw std::invalid_argument(std::string(op) + ": " + name + " must be 2-D, got shape " +
                                     to_string(t.shape()));
     }
+}
+
+// The CUDA and Vulkan level-2 kernels (matvec, gemv, ger) read any non-negative strides in place.
+// Tensor::contiguous() on a GPU gathers through the host, so their inputs are never packed here;
+// the CPU kernels read packed memory, and packing on the CPU is a cheap local copy.
+bool reads_strides(const Tensor& t) {
+    return t.device().type == DeviceType::CUDA || t.device().type == DeviceType::Vulkan;
+}
+
+Tensor packed_unless_strided(const Tensor& t) {
+    return reads_strides(t) || t.is_contiguous() ? t : t.contiguous();
 }
 
 } // namespace
@@ -138,13 +150,13 @@ Tensor matvec(const Tensor& a, const Tensor& x, Execution execution) {
         return out;
     }
 
-    if (k == 0) {
+    if (k == 0 && !reads_strides(a)) {
         const std::vector<std::byte> zeros(out.nbytes());
         return Tensor::from_host(zeros.data(), {m}, a.dtype(), a.device());
     }
-    const Tensor matrix = a.is_contiguous() ? a : a.contiguous();
-    const Tensor vector = x.strides()[0] == 1 ? x : x.contiguous();
-    detail::dispatch(detail::OpId::Matvec, {{matrix, vector}, {out}}, execution);
+    // GPU kernels write the zeros of an empty product on the device, without an upload.
+    detail::dispatch(detail::OpId::Matvec,
+                     {{packed_unless_strided(a), packed_unless_strided(x)}, {out}}, execution);
     return out;
 }
 
@@ -152,6 +164,9 @@ Tensor gemv(const Tensor& a, const Tensor& x, float alpha, const Tensor* y, floa
             bool transpose_a, Execution execution) {
     require_matrix(a, "gemv", "a");
     require_vector(x, "gemv", "x");
+    if (y != nullptr) {
+        require_vector(*y, "gemv", "y");
+    }
     if (y == nullptr && beta != 0.0f) {
         throw std::invalid_argument("gemv: beta requires an output vector");
     }
@@ -172,9 +187,14 @@ Tensor gemv(const Tensor& a, const Tensor& x, float alpha, const Tensor* y, floa
         throw std::invalid_argument("gemv: output length does not match matrix dimensions");
     }
     Tensor out = Tensor::empty({output}, a.dtype(), a.device());
-    detail::OpArgs args{{a.contiguous(), x.contiguous()}, {out}};
-    if (y != nullptr) {
-        args.inputs.push_back(y->contiguous());
+    if (output == 0) {
+        return out;
+    }
+    detail::OpArgs args{{packed_unless_strided(a), packed_unless_strided(x)}, {out}};
+    // beta == 0 ignores y, so NaN or Inf in it never reaches the result (BLAS, torch.addmv). It is
+    // not passed at all, and kernels never read it.
+    if (y != nullptr && beta != 0.0f) {
+        args.inputs.push_back(packed_unless_strided(*y));
     }
     args.alpha = alpha;
     args.beta = beta;
@@ -292,11 +312,9 @@ Tensor ger(float alpha, const Tensor& x, const Tensor& y, const Tensor* a, Execu
     if (m == 0 || n == 0) {
         return out;
     }
-    detail::OpArgs args{
-        {x.strides()[0] == 1 ? x : x.contiguous(), y.strides()[0] == 1 ? y : y.contiguous()},
-        {out}};
+    detail::OpArgs args{{packed_unless_strided(x), packed_unless_strided(y)}, {out}};
     if (a != nullptr) {
-        args.inputs.push_back(a->contiguous());
+        args.inputs.push_back(packed_unless_strided(*a));
     }
     args.alpha = alpha;
     detail::dispatch(detail::OpId::Ger, args, execution);

@@ -1,0 +1,16 @@
+{"tracing":true,"threads":12,"hardware_threads":12,"build":"simd","devices":["cpu:0","vulkan:0"],"op":"matvec","unit":"matrix side N","device":"cpu:0","execution":"cpu","results":[
+{"size":64,"inputs":[[64,64],[64]],"bytes":16896,"flops":8192,"calls":9,"measured_s":5.56e-05,"mean_ms":0.00606666667,"median_ms":0.0055,"min_ms":0.0053,"max_ms":0.0099,"p10_ms":0.0053,"p90_ms":0.0071,"rate":1.35032967,"rate_unit":"GFLOP/s","samples_ms":[0.0053,0.0053,0.0054,0.0054,0.0055,0.0056,0.0058,0.0064,0.0099],"kernel_ms":0.0024,"gpu_ms":null,"op_ms":0.0032,"check":null,"trace":[
+{"name":"Tensor::empty","ph":"X","pid":0,"tid":0,"ts":0,"dur":0.2,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[64]]}},
+{"name":"kernel","ph":"X","pid":0,"tid":0,"ts":1.3,"dur":2.4,"args":{"device":"cpu:0","dtype":"f32","inputs":[[64,64],[64]],"outputs":[[64]]}},
+{"name":"matvec","ph":"X","pid":0,"tid":0,"ts":1.1,"dur":2.9,"args":{"device":"cpu:0","dtype":"f32","inputs":[[64,64],[64]],"outputs":[[64]]}},
+{"name":"Tensor::copy_to_host","ph":"X","pid":0,"tid":0,"ts":6.1,"dur":0.1,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[1]]}}]},
+{"size":256,"inputs":[[256,256],[256]],"bytes":264192,"flops":131072,"calls":9,"measured_s":0.0004255,"mean_ms":0.0472,"median_ms":0.0471,"min_ms":0.047,"max_ms":0.048,"p10_ms":0.047,"p90_ms":0.04744,"rate":2.77694915,"rate_unit":"GFLOP/s","samples_ms":[0.047,0.047,0.047,0.0471,0.0471,0.0471,0.0472,0.0473,0.048],"kernel_ms":0.044,"gpu_ms":null,"op_ms":0.04495,"check":null,"trace":[
+{"name":"Tensor::empty","ph":"X","pid":0,"tid":0,"ts":0,"dur":0.3,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[256]]}},
+{"name":"kernel","ph":"X","pid":0,"tid":0,"ts":1.4,"dur":44,"args":{"device":"cpu:0","dtype":"f32","inputs":[[256,256],[256]],"outputs":[[256]]}},
+{"name":"matvec","ph":"X","pid":0,"tid":0,"ts":1.2,"dur":44.5,"args":{"device":"cpu:0","dtype":"f32","inputs":[[256,256],[256]],"outputs":[[256]]}},
+{"name":"Tensor::copy_to_host","ph":"X","pid":0,"tid":0,"ts":47.9,"dur":0,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[1]]}}]},
+{"size":1024,"inputs":[[1024,1024],[1024]],"bytes":4202496,"flops":2097152,"calls":9,"measured_s":0.0007648,"mean_ms":0.0848555556,"median_ms":0.0895,"min_ms":0.0748,"max_ms":0.0912,"p10_ms":0.07528,"p90_ms":0.09016,"rate":24.7143748,"rate_unit":"GFLOP/s","samples_ms":[0.0748,0.0754,0.0816,0.0822,0.0895,0.0895,0.0896,0.0899,0.0912],"kernel_ms":0.07385,"gpu_ms":null,"op_ms":0.07575,"check":null,"trace":[
+{"name":"Tensor::empty","ph":"X","pid":0,"tid":0,"ts":0,"dur":0.4,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[1024]]}},
+{"name":"kernel","ph":"X","pid":0,"tid":0,"ts":2.7,"dur":73.9,"args":{"device":"cpu:0","dtype":"f32","inputs":[[1024,1024],[1024]],"outputs":[[1024]]}},
+{"name":"matvec","ph":"X","pid":0,"tid":0,"ts":2.3,"dur":75.3,"args":{"device":"cpu:0","dtype":"f32","inputs":[[1024,1024],[1024]],"outputs":[[1024]]}},
+{"name":"Tensor::copy_to_host","ph":"X","pid":0,"tid":0,"ts":82,"dur":0.1,"args":{"device":"cpu:0","dtype":"f32","inputs":[],"outputs":[[1]]}}]}]}

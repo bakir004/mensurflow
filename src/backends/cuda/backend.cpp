@@ -1,7 +1,9 @@
-// The CUDA backend: device memory from the CUDA runtime and dot() through cuBLAS. Plain C++ that
-// calls the runtime and cuBLAS APIs, so it builds without nvcc.
+// The CUDA backend: device memory from the CUDA runtime, and dot, add, sub, mul, the matrix family
+// (matrix.cpp) and BLAS level 2 (level2.cpp) through cuBLAS. Plain C++ that calls the runtime and
+// cuBLAS APIs, so it builds without nvcc.
 // Registered only when CMake found the CUDA Toolkit (MENSURFLOW_HAS_CUDA).
 #include "backends/backend.hpp"
+#include "backends/cuda/level2.hpp"
 #include "backends/cuda/matrix.hpp"
 
 #include "core/dispatcher.hpp"
@@ -225,10 +227,15 @@ void mul_kernel(const OpArgs& args, Stream& stream) {
           "cublasSdgmm");
 }
 
-void matrix_kernel(const OpArgs& args, Stream& stream) {
+// Family kernels (matrix.cpp, level2.cpp) queue their work and return the device workspace they
+// allocated. Their inputs, outputs and workspace stay alive until the stream passes this point, so
+// a caller may drop any of them as soon as the op returns.
+using FamilyKernel = std::vector<Tensor> (*)(const OpArgs&, cublasHandle_t, cudaStream_t);
+
+template <FamilyKernel run> void retaining_kernel(const OpArgs& args, Stream& stream) {
     auto& s = static_cast<CudaStream&>(stream);
     s.activate();
-    auto keep = cuda_matrix(args, s.cublas(), s.raw());
+    auto keep = run(args, s.cublas(), s.raw());
     try {
         keep.insert(keep.end(), args.inputs.begin(), args.inputs.end());
         keep.insert(keep.end(), args.outputs.begin(), args.outputs.end());
@@ -276,8 +283,16 @@ class CudaBackend final : public Backend {
         dispatcher.register_kernel({OpId::Add, DeviceType::CUDA, DType::F32}, add_kernel);
         dispatcher.register_kernel({OpId::Sub, DeviceType::CUDA, DType::F32}, sub_kernel);
         dispatcher.register_kernel({OpId::Mul, DeviceType::CUDA, DType::F32}, mul_kernel);
-        dispatcher.register_kernel({OpId::Matmul, DeviceType::CUDA, DType::F32}, matrix_kernel);
-        dispatcher.register_kernel({OpId::GemmBatched, DeviceType::CUDA, DType::F32}, matrix_kernel);
+        dispatcher.register_kernel({OpId::Matmul, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_matrix>);
+        dispatcher.register_kernel({OpId::GemmBatched, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_matrix>);
+        dispatcher.register_kernel({OpId::Matvec, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_matvec>);
+        dispatcher.register_kernel({OpId::Gemv, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_gemv>);
+        dispatcher.register_kernel({OpId::Ger, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_ger>);
         // No Div: cuBLAS cannot divide elementwise. A call reports NotImplemented until a
         // dedicated CUDA kernel exists.
     }

@@ -120,7 +120,8 @@ endif()
 if(NOT MENSURFLOW_CUDA STREQUAL "OFF")
     find_package(CUDAToolkit QUIET)
     if(CUDAToolkit_FOUND)
-        target_sources(mensurflow PRIVATE src/backends/cuda/backend.cpp src/backends/cuda/matrix.cpp)
+        target_sources(mensurflow PRIVATE src/backends/cuda/backend.cpp src/backends/cuda/matrix.cpp
+                                          src/backends/cuda/level2.cpp)
         target_link_libraries(mensurflow PRIVATE CUDA::cudart CUDA::cublas)
         target_compile_definitions(mensurflow PRIVATE MENSURFLOW_HAS_CUDA=1)
         message(STATUS "CUDA backend: enabled (CUDA ${CUDAToolkit_VERSION})")
@@ -157,7 +158,7 @@ endif()
 # libvulkan), so a machine without a Vulkan driver still runs the library, without the backend.
 # Shaders in src/backends/vulkan/shaders are compiled to SPIR-V by glslc at build time and embedded
 # into the library (cmake/embed_spirv.cmake). docs/VULKAN.md explains the design.
-set(MENSURFLOW_VULKAN_SHADERS matmul gemm axpby workgroup_sum)
+set(MENSURFLOW_VULKAN_SHADERS matmul gemm gemv ger axpby workgroup_sum)
 if(NOT MENSURFLOW_VULKAN STREQUAL "OFF")
     find_path(MENSURFLOW_VULKAN_INCLUDE vulkan/vulkan.h
               HINTS ENV VULKAN_SDK /opt/homebrew /usr/local PATH_SUFFIXES include)
@@ -195,6 +196,7 @@ if(NOT MENSURFLOW_VULKAN STREQUAL "OFF")
             src/backends/vulkan/core/pipeline.cpp
             src/backends/vulkan/core/stream.cpp
             src/backends/vulkan/ops/matmul.cpp
+            src/backends/vulkan/ops/level2.cpp
             ${generated_dir}/vulkan_shaders.cpp)
         target_include_directories(mensurflow PRIVATE ${MENSURFLOW_VULKAN_INCLUDE} ${generated_dir})
         target_compile_definitions(mensurflow PRIVATE MENSURFLOW_HAS_VULKAN=1)
@@ -265,6 +267,7 @@ mensurflow_add_test(reduction_test tests/ops/reduction_test.cpp)
 mensurflow_add_test(p0_extended_test tests/ops/p0_extended_test.cpp)
 mensurflow_add_test(gemm_batched_test tests/ops/gemm_batched_test.cpp)
 mensurflow_add_test(gpu_matrix_test tests/ops/gpu_matrix_test.cpp)
+mensurflow_add_test(gpu_level2_test tests/ops/gpu_level2_test.cpp)
 mensurflow_add_test(ger_test tests/ops/ger_test.cpp)
 mensurflow_add_test(movement_test tests/ops/movement_test.cpp)
 mensurflow_add_test(activation_movement_test tests/ops/activation_movement_test.cpp)
@@ -294,6 +297,8 @@ if(MENSURFLOW_HAS_VULKAN)
     # Reaches into the backend (memory and stream statistics), so it needs the Vulkan headers too.
     target_include_directories(gpu_matrix_test PRIVATE ${MENSURFLOW_VULKAN_INCLUDE})
     target_compile_definitions(gpu_matrix_test PRIVATE MF_MATRIX_VULKAN=1)
+    target_include_directories(gpu_level2_test PRIVATE ${MENSURFLOW_VULKAN_INCLUDE})
+    target_compile_definitions(gpu_level2_test PRIVATE MF_LEVEL2_VULKAN=1)
     mensurflow_add_test(vulkan_test tests/ops/vulkan_test.cpp)
     target_include_directories(vulkan_test PRIVATE ${MENSURFLOW_VULKAN_INCLUDE}
                                                    ${CMAKE_CURRENT_BINARY_DIR}/vulkan)
@@ -312,6 +317,10 @@ if(MENSURFLOW_HAS_VULKAN)
     endif()
     set_tests_properties(vulkan_test PROPERTIES ENVIRONMENT "${vulkan_test_env}")
     set_tests_properties(gpu_matrix_test PROPERTIES ENVIRONMENT "${vulkan_test_env}")
+    set_tests_properties(gpu_level2_test PROPERTIES ENVIRONMENT "${vulkan_test_env}")
+    add_test(NAME gpu_level2_test_staging COMMAND gpu_level2_test)
+    set_tests_properties(gpu_level2_test_staging PROPERTIES
+                         ENVIRONMENT "${vulkan_test_env};MENSURFLOW_VULKAN_STAGING=1")
     # Again on the discrete-GPU path (staging buffers and transfer commands), which unified-memory
     # machines never take otherwise.
     add_test(NAME vulkan_test_staging COMMAND vulkan_test)
@@ -445,6 +454,7 @@ mensurflow_add_benchmark(parallel_cutoff_benchmark benchmarks/parallel_cutoff_be
 mensurflow_add_benchmark(cast_benchmark benchmarks/cast_benchmark.cpp)
 mensurflow_add_benchmark(gemm_batched_benchmark benchmarks/blas/gemm_batched_benchmark.cpp)
 mensurflow_add_benchmark(gpu_matrix_benchmark benchmarks/blas/gpu_matrix_benchmark.cpp)
+mensurflow_add_benchmark(gpu_level2_benchmark benchmarks/blas/gpu_level2_benchmark.cpp)
 mensurflow_add_benchmark(ger_benchmark benchmarks/blas/ger_benchmark.cpp)
 mensurflow_add_benchmark(movement_benchmark benchmarks/movement_benchmark.cpp)
 mensurflow_add_benchmark(random_indexing_benchmark benchmarks/random_indexing_benchmark.cpp)
