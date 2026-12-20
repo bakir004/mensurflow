@@ -339,6 +339,11 @@ if(MENSURFLOW_HAS_VULKAN)
     add_test(NAME vulkan_test_staging COMMAND vulkan_test)
     set_tests_properties(vulkan_test_staging PROPERTIES
                          ENVIRONMENT "${vulkan_test_env};MENSURFLOW_VULKAN_STAGING=1")
+    # Again with tensor memory treated as write-combined, as on most integrated GPUs: readbacks
+    # copy on the GPU into cached memory instead of reading uncached memory from the CPU.
+    add_test(NAME vulkan_test_uncached COMMAND vulkan_test)
+    set_tests_properties(vulkan_test_uncached PROPERTIES
+                         ENVIRONMENT "${vulkan_test_env};MENSURFLOW_VULKAN_UNCACHED=1")
 endif()
 
 # Benchmarks are not tests: run them by hand, e.g. ./elementwise_benchmark.

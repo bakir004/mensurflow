@@ -67,6 +67,13 @@ MemoryPool::MemoryPool(VkDevice device, const VkPhysicalDeviceMemoryProperties& 
             }
         }
     }
+    for (std::uint32_t i = 0; i < properties_.memoryTypeCount; ++i) {
+        const auto flags = properties_.memoryTypes[i].propertyFlags;
+        const auto cached = host_visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        if ((flags & cached) == cached) {
+            readback_cached_ = true;
+        }
+    }
 }
 
 MemoryPool::~MemoryPool() {
@@ -144,6 +151,15 @@ std::unique_ptr<Allocation> MemoryPool::create(MemoryKind kind, VkDeviceSize siz
     check(vkBindBufferMemory(device_, buffer, memory, 0), "vkBindBufferMemory");
     allocation->buffer = std::move(owned_buffer);
 
+    // MENSURFLOW_VULKAN_UNCACHED=1 treats tensor memory as write-combined even when it is cached
+    // (as on Apple silicon), so the tests can run the integrated-GPU readback path on any machine.
+    static const bool force_uncached = [] {
+        const char* v = std::getenv("MENSURFLOW_VULKAN_UNCACHED");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    allocation->host_cached =
+        (properties_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0 &&
+        !(force_uncached && kind == MemoryKind::Device);
     if (properties_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
         check(vkMapMemory(device_, memory, 0, VK_WHOLE_SIZE, 0, &allocation->mapped),
               "vkMapMemory");
@@ -280,8 +296,12 @@ VulkanBuffer::VulkanBuffer(Device& device, std::size_t bytes) : device_(&device)
     MENSURFLOW_TRACE_DETAIL(
         (allocation_->from_cache ? "reused from the pool" : "new VkDeviceMemory") +
         std::string(", bucket ") + format_bytes(allocation_->size) +
-        (allocation_->mapped != nullptr ? ", host-mapped (unified memory: uploads are memcpy)"
-                                        : ", device-local (uploads go through staging)"));
+        (allocation_->mapped == nullptr
+             ? ", device-local (uploads go through staging)"
+             : allocation_->host_cached
+                   ? ", host-mapped and cached (unified memory: uploads and readbacks are memcpy)"
+                   : ", host-mapped, write-combined (uploads are memcpy; readbacks copy on the GPU "
+                     "into cached memory first)"));
     if (allocation_->last_use > completed) {
         MENSURFLOW_TRACE_DETAIL("the previous owner's GPU work (batch " +
                                 std::to_string(allocation_->last_use) +

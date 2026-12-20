@@ -52,6 +52,8 @@ struct Allocation {
     DeviceMemory memory;   // declared before buffer: the buffer is destroyed first
     BufferHandle buffer;
     void* mapped = nullptr;     // host address of byte 0, or null for device-only memory
+    bool host_cached = false;   // mapped through the CPU caches; false means write-combined
+                                // (uncached): fast for host writes, very slow for host reads
     std::uint64_t last_use = 0; // the last batch that used it (set when it is released)
     bool from_cache = false;    // set by acquire: handed out again rather than newly allocated
 };
@@ -92,6 +94,10 @@ class MemoryPool {
 
     bool device_memory_mapped() const { return device_mapped_; }
 
+    // Whether readback staging memory is HOST_CACHED. If it is not, copying an uncached tensor
+    // into it first gains nothing, so readbacks memcpy straight out of the tensor instead.
+    bool readback_cached() const { return readback_cached_; }
+
     struct Stats {
         std::size_t live_allocations = 0;   // handed out and not yet released
         std::size_t cached_allocations = 0; // in the pool
@@ -111,6 +117,7 @@ class MemoryPool {
     VkPhysicalDeviceMemoryProperties properties_;
     bool unified_;
     bool device_mapped_ = false;
+    bool readback_cached_ = false;
 
     mutable std::mutex mutex_;
     std::multimap<std::pair<MemoryKind, VkDeviceSize>, std::unique_ptr<Allocation>> cache_;
@@ -147,6 +154,9 @@ class VulkanBuffer final : public detail::Buffer {
     VkDeviceSize capacity() const { return allocation_ ? allocation_->size : 0; }
 
     void* mapped() const { return allocation_ ? allocation_->mapped : nullptr; }
+
+    // Whether host reads of mapped() go through the CPU caches (see Allocation::host_cached).
+    bool host_cached() const { return allocation_ != nullptr && allocation_->host_cached; }
 
     Device& device() const { return *device_; }
 

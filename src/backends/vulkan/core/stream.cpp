@@ -29,22 +29,6 @@ constexpr VkPipelineStageFlags gpu_stages =
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
 constexpr VkAccessFlags gpu_writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 
-// The pipeline stage of a kind of work, what it writes, and everything it may access.
-struct Scope {
-    VkPipelineStageFlags stage;
-    VkAccessFlags writes;
-    VkAccessFlags access;
-};
-
-Scope scope(Work work) {
-    if (work == Work::Compute) {
-        return {VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-    }
-    return {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-}
-
 // Commands one batch holds before it is submitted; bounds the O(n) conflict check per command.
 constexpr std::size_t max_pending = 1024;
 
@@ -629,7 +613,12 @@ void Stream::copy_d2h(void* dst, const detail::Buffer& base, std::size_t offset,
     MENSURFLOW_TRACE_BYTES(bytes);
     const VulkanBuffer& src = vulkan(base);
     std::lock_guard<std::mutex> lock(mutex_);
-    if (const void* mapped = src.mapped()) {
+    // Reading mapped memory directly is only fast when it is HOST_CACHED. Integrated GPUs often
+    // give tensors write-combined memory (fast for the GPU and for host writes), and CPU reads
+    // from it are uncached: about 40 MB/s, so 64 MB took 1.7 s. Such buffers go through a GPU
+    // copy into a cached readback buffer instead (a few ms), like on a discrete GPU.
+    const void* mapped = src.mapped();
+    if (mapped != nullptr && (src.host_cached() || !device_.memory().readback_cached())) {
         // The contract is "wait for all earlier work", not only the work on src.
         MENSURFLOW_TRACE_DETAIL("GPU -> host, unified memory: submit what is recorded, wait for "
                                 "the GPU, then memcpy out of the buffer");
@@ -637,6 +626,10 @@ void Stream::copy_d2h(void* dst, const detail::Buffer& base, std::size_t offset,
         wait_locked(submitted_);
         std::memcpy(dst, static_cast<const std::byte*>(mapped) + offset, bytes);
         return;
+    }
+    if (mapped != nullptr) {
+        MENSURFLOW_TRACE_DETAIL("the tensor is mapped but write-combined (uncached), so reading it "
+                                "directly would crawl; copying it into cached memory first");
     }
     auto staging = device_.memory().acquire(MemoryKind::Readback, bytes, completed());
     Batch& batch = open_batch();
