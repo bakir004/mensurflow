@@ -1,0 +1,100 @@
+#version 450
+// out[i, j] = alpha * x[i] * y[j] + a[i, j]: the BLAS rank-1 update (ger). out is a contiguous
+// m x n matrix; x, y and a have any non-negative strides (a broadcast has stride 0), and a is
+// optional (has_a == 0: zeros, and its binding is not read).
+//
+// Neighbouring threads write neighbouring words of out. They read a the same way when its rows
+// are contiguous (the default path: one invocation per element). When its columns are contiguous
+// (a transposed view, A_COLUMNS), that would put every thread of a wave on its own cache line, so a
+// workgroup moves 32 x 32 tiles through shared memory instead: it reads a tile down the columns,
+// then writes it across the rows. Tiles go to workgroups along diagonals, so that workgroups
+// running together differ in both tile row and tile column: with a power-of-two stride, tiles of
+// one row (or column) would otherwise all start in the same memory channel (5x slower on an
+// RX 5700 at 4096 x 4096). Grid-stride loops in both dimensions lift the device's limit on
+// workgroups per dimension. The order of operations is the CPU kernel's: (alpha x[i]) y[j] + a.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y_id = 1) in; // 64 x 4, or TILE x TILE_ROWS with A_COLUMNS
+layout(constant_id = 2) const bool A_COLUMNS = false;
+
+const uint TILE = 32;
+const uint TILE_ROWS = 8; // each thread moves TILE / TILE_ROWS elements of a tile
+
+MF_INPUT(0, float, x)
+MF_INPUT(1, float, y)
+MF_INPUT(2, float, a)
+MF_OUTPUT(3, float, out_)
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+    uint x_offset; // element offsets and strides, in elements
+    uint x_stride;
+    uint y_offset;
+    uint y_stride;
+    uint a_offset;
+    uint a_row;
+    uint a_col;
+    uint out_offset;
+    uint has_a;
+    float alpha;
+} p;
+
+shared float tile[TILE][TILE + 1]; // tile[column][row]; the padding avoids bank conflicts
+
+float rank1(uint i, uint j) {
+    return p.alpha * x[p.x_offset + i * p.x_stride] * y[p.y_offset + j * p.y_stride];
+}
+
+// One invocation per element; the grid's x walks columns.
+void by_element() {
+    const uint row_step = gl_NumWorkGroups.y * gl_WorkGroupSize.y;
+    const uint col_step = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.y; i < p.m; i += row_step) {
+        const float scale = p.alpha * x[p.x_offset + i * p.x_stride];
+        for (uint j = gl_GlobalInvocationID.x; j < p.n; j += col_step) {
+            float value = scale * y[p.y_offset + j * p.y_stride];
+            if (p.has_a != 0) {
+                value += a[p.a_offset + i * p.a_row + j * p.a_col];
+            }
+            out_[p.out_offset + i * p.n + j] = value;
+        }
+    }
+}
+
+// A_COLUMNS (the host sets it only with a): the loops depend on the workgroup alone, so every
+// barrier is reached by the whole workgroup. The grid's x walks tile rows, its y diagonals:
+// diagonal d of tile row ti is tile column (ti + d) mod tile_cols, each once.
+void by_tile() {
+    const uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+    const uint tile_rows = (p.m + TILE - 1) / TILE, tile_cols = (p.n + TILE - 1) / TILE;
+    for (uint ti = gl_WorkGroupID.x; ti < tile_rows; ti += gl_NumWorkGroups.x) {
+        for (uint d = gl_WorkGroupID.y; d < tile_cols; d += gl_NumWorkGroups.y) {
+            const uint tj = (ti % tile_cols + d) % tile_cols;
+            const uint i0 = ti * TILE, j0 = tj * TILE;
+            for (uint c = ly; c < TILE; c += TILE_ROWS) { // down the columns: lx walks rows of a
+                const uint i = i0 + lx, j = j0 + c;
+                if (i < p.m && j < p.n) {
+                    tile[c][lx] = a[p.a_offset + i * p.a_row + j * p.a_col];
+                }
+            }
+            barrier();
+            for (uint r = ly; r < TILE; r += TILE_ROWS) { // across the rows: lx walks columns of out
+                const uint i = i0 + r, j = j0 + lx;
+                if (i < p.m && j < p.n) {
+                    out_[p.out_offset + i * p.n + j] = rank1(i, j) + tile[lx][r];
+                }
+            }
+            barrier(); // the tile is overwritten by the next iteration
+        }
+    }
+}
+
+void main() {
+    if (A_COLUMNS) { // a specialization constant: the same branch for the whole dispatch
+        by_tile();
+    } else {
+        by_element();
+    }
+}

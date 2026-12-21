@@ -1,0 +1,3 @@
+level 2 on cpu:0
+AMD Radeon RX 5700: Vulkan validation off, synchronization validation off
+gpu_level2_test FAILED: --require-validation: synchronization validation is off

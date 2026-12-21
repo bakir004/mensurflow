@@ -1,0 +1,117 @@
+Test project E:/asja/mensurflow/mensurflow/build-opt
+      Start  1: dtype_test
+ 1/56 Test  #1: dtype_test .......................   Passed    0.01 sec
+      Start  2: device_test
+ 2/56 Test  #2: device_test ......................   Passed    0.01 sec
+      Start  3: shape_test
+ 3/56 Test  #3: shape_test .......................   Passed    0.01 sec
+      Start  4: buffer_cache_test
+ 4/56 Test  #4: buffer_cache_test ................   Passed    0.02 sec
+      Start  5: tensor_test
+ 5/56 Test  #5: tensor_test ......................   Passed    0.01 sec
+      Start  6: view_test
+ 6/56 Test  #6: view_test ........................   Passed    0.01 sec
+      Start  7: autograd_test
+ 7/56 Test  #7: autograd_test ....................   Passed    0.16 sec
+      Start  8: device_selection_test
+ 8/56 Test  #8: device_selection_test ............   Passed    0.01 sec
+      Start  9: dispatcher_test
+ 9/56 Test  #9: dispatcher_test ..................   Passed    0.01 sec
+      Start 10: tuning_test
+10/56 Test #10: tuning_test ......................   Passed    0.51 sec
+      Start 11: transfer_test
+11/56 Test #11: transfer_test ....................   Passed    0.01 sec
+      Start 12: elementwise_test
+12/56 Test #12: elementwise_test .................   Passed    0.42 sec
+      Start 13: dot_test
+13/56 Test #13: dot_test .........................   Passed    0.02 sec
+      Start 14: elementwise_ops_test
+14/56 Test #14: elementwise_ops_test .............   Passed    1.20 sec
+      Start 15: activation_test
+15/56 Test #15: activation_test ..................   Passed    0.84 sec
+      Start 16: elementwise_extended_test
+16/56 Test #16: elementwise_extended_test ........   Passed    0.40 sec
+      Start 17: selection_test
+17/56 Test #17: selection_test ...................   Passed    0.06 sec
+      Start 18: parallel_cutoff_test
+18/56 Test #18: parallel_cutoff_test .............   Passed    0.01 sec
+      Start 19: cast_test
+19/56 Test #19: cast_test ........................   Passed    0.15 sec
+      Start 20: thread_count_test
+20/56 Test #20: thread_count_test ................   Passed    0.76 sec
+      Start 21: matmul_test
+21/56 Test #21: matmul_test ......................   Passed    2.35 sec
+      Start 22: matmul_tile_test
+22/56 Test #22: matmul_tile_test .................   Passed    0.24 sec
+      Start 23: affinity_test
+23/56 Test #23: affinity_test ....................   Passed    0.01 sec
+      Start 24: thread_pool_test
+24/56 Test #24: thread_pool_test .................   Passed    0.82 sec
+      Start 25: gemm_packed_test
+25/56 Test #25: gemm_packed_test .................   Passed   42.30 sec
+      Start 26: gemm_pack_test
+26/56 Test #26: gemm_pack_test ...................   Passed    4.69 sec
+      Start 27: matvec_test
+27/56 Test #27: matvec_test ......................   Passed    0.01 sec
+      Start 28: argmax_test
+28/56 Test #28: argmax_test ......................   Passed    0.01 sec
+      Start 29: reduction_test
+29/56 Test #29: reduction_test ...................   Passed    0.02 sec
+      Start 30: p0_extended_test
+30/56 Test #30: p0_extended_test .................   Passed    0.01 sec
+      Start 31: gemm_batched_test
+31/56 Test #31: gemm_batched_test ................   Passed    4.33 sec
+      Start 32: ger_test
+32/56 Test #32: ger_test .........................   Passed    0.04 sec
+      Start 33: movement_test
+33/56 Test #33: movement_test ....................   Passed    0.14 sec
+      Start 34: activation_movement_test
+34/56 Test #34: activation_movement_test .........   Passed    0.01 sec
+      Start 35: random_test
+35/56 Test #35: random_test ......................   Passed    0.28 sec
+      Start 36: indexing_test
+36/56 Test #36: indexing_test ....................   Passed    0.04 sec
+      Start 37: conv2d_test
+37/56 Test #37: conv2d_test ......................   Passed    1.12 sec
+      Start 38: max_pool2d_test
+38/56 Test #38: max_pool2d_test ..................   Passed    0.28 sec
+      Start 39: avg_pool2d_test
+39/56 Test #39: avg_pool2d_test ..................   Passed    0.10 sec
+      Start 40: argmin_test
+40/56 Test #40: argmin_test ......................   Passed    0.03 sec
+      Start 41: var_std_test
+41/56 Test #41: var_std_test .....................   Passed    0.45 sec
+      Start 42: softmax_loss_test
+42/56 Test #42: softmax_loss_test ................   Passed    0.26 sec
+      Start 43: loss_extended_test
+43/56 Test #43: loss_extended_test ...............   Passed    0.11 sec
+      Start 44: optimizer_normalization_test
+44/56 Test #44: optimizer_normalization_test .....   Passed    2.84 sec
+      Start 45: axis_reductions_test
+45/56 Test #45: axis_reductions_test .............   Passed    4.03 sec
+      Start 46: sort_test
+46/56 Test #46: sort_test ........................   Passed    1.33 sec
+      Start 47: pool_upsample_test
+47/56 Test #47: pool_upsample_test ...............   Passed    0.03 sec
+      Start 48: conv_grouped_test
+48/56 Test #48: conv_grouped_test ................   Passed    0.14 sec
+      Start 49: recurrent_test
+49/56 Test #49: recurrent_test ...................   Passed    0.13 sec
+      Start 50: prepacked_test
+50/56 Test #50: prepacked_test ...................   Passed    0.01 sec
+      Start 51: segment_test
+51/56 Test #51: segment_test .....................   Passed    0.36 sec
+      Start 52: einsum_test
+52/56 Test #52: einsum_test ......................   Passed    0.04 sec
+      Start 53: shape_ops_test
+53/56 Test #53: shape_ops_test ...................   Passed    2.33 sec
+      Start 54: scatter_masked_test
+54/56 Test #54: scatter_masked_test ..............   Passed    0.94 sec
+      Start 55: training_ops_test
+55/56 Test #55: training_ops_test ................   Passed    0.48 sec
+      Start 56: shape_nd_test
+56/56 Test #56: shape_nd_test ....................   Passed    3.22 sec
+
+100% tests passed out of 56
+
+Total Test time (real) =  78.23 sec

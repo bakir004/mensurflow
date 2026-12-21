@@ -1,0 +1,17 @@
+Source base before Asja demo: 6739a633080bcc63016b59e895ad3b21021ad52d
+OS: Windows 11 Pro 10.0.26300; compiler: MSVC 1951; Release; native CPU flags OFF
+GPU: NVIDIA GeForce RTX 3060; NVIDIA Vulkan driver: 617.42; API: 1.4.351
+System Vulkan loader instance version: 1.4.341
+SDK: Vulkan SDK 1.4.363.1; Khronos validation layer: 1.4.363; shaderc: 2026.4
+SDK installer: https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe
+SDK installer SHA256: C02932BD9A968B22D404536108ADAACAC908C081CD6B0113F5BFEFC523DD0A6A
+Installer Authenticode verified: Valid, LunarG, Inc.
+SDK extracted locally with copy_only=1 under build-vulkan-asja/deps/sdk
+VK_LAYER_PATH=E:/asja/mensurflow/mensurflow/build-vulkan-asja/deps/sdk/Bin
+MENSURFLOW_VULKAN_VALIDATION=1 for positive and full-suite runs
+First run: 2026-12-13 17:47:10 CET; vulkan_test --fork-join-demo --require-validation; exit 0
+Forced staging: MENSURFLOW_VULKAN_STAGING=1; same strict command; exit 0
+Negative control: MENSURFLOW_VULKAN_VALIDATION=0; same strict command; expected/observed exit 1
+Full suite after mixed-device dot test fix: 58/58 pass, 100.00 seconds
+CPU-only dot test also passes in build-opt
+This is the first integration run, not Vedad independent verification.

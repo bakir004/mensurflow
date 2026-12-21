@@ -222,7 +222,35 @@ enum class OpId {
     HuberLoss,
     SmoothL1Loss,
     KlDiv,
-    Accuracy
+    Accuracy,
+    Selu,
+    Celu,
+    Mish,
+    Softsign,
+    Hardshrink,
+    Softshrink,
+    ThresholdedRelu,
+    BitwiseAnd,
+    BitwiseOr,
+    BitwiseXor,
+    BitwiseNot,
+    ShiftLeft,
+    ShiftRight,
+    // Shape, indexing and activation-backward ops of the 2026-12-01 plan (Vedad).
+    LeakyReluBackward,
+    EluBackward,
+    SoftplusBackward,
+    GatherNd,
+    ScatterNd,
+    AsStridedBackward,
+    Bitcast,
+    DepthToSpace,
+    SpaceToDepth,
+    SpaceToBatch,
+    BatchToSpace,
+    ReverseSequence,
+    CountUnique,
+    Unique,
 };
 
 const char* op_name(OpId op);
@@ -316,6 +344,12 @@ struct OpArgs {
     float label_smoothing = 0.0f;
     bool log_target = false; // KL divergence: the target is in log space.
     bool right = false; // Bucketize/searchsorted: insert after equal boundaries.
+    // depth_to_space / space_to_depth: {block}; space_to_batch / batch_to_space: one block size per
+    // blocked dimension (their paddings or crops are in `padding`, (before, after) per dimension).
+    std::vector<std::int64_t> block_shape{};
+    bool crd = false;      // depth_to_space / space_to_depth: CRD channel order instead of DCR.
+    int spatial_axis = 1;  // space_to_batch / batch_to_space: the first blocked dimension.
+    int batch_axis = 1;    // reverse_sequence: the batch axis (`axis` is the sequence axis).
     TuningConfig tuning{}; // Set by dispatch() from the active tuner; only tunable kernels read it.
 };
 
@@ -392,9 +426,10 @@ class Dispatcher {
 };
 
 // The device an op runs on, given the caller's choice and the device its inputs live on:
-// CPU -> cpu:0; GPU -> data_device if it is a GPU, else the first available CUDA or Metal
-// device (runtime_error if there is none); Auto -> cpu:0. Inside a tuned algorithm, dispatch()
-// first replaces Auto with the device the tuner stored for the call, if any (core/tuning.hpp).
+// CPU -> cpu:0; GPU -> data_device if it is a GPU, else the first available CUDA, Metal or
+// Vulkan device (runtime_error if there is none); Auto -> cpu:0. Inside a tuned algorithm,
+// dispatch() first replaces Auto with the device the tuner stored for the call, if any
+// (core/tuning.hpp).
 Device execution_device(Execution execution, Device data_device);
 
 // Runs `op` where `execution` says (see execution_device). The inputs must all be on one device;

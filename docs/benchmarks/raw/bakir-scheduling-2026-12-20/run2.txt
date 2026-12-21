@@ -1,0 +1,24 @@
+scheduling benchmark on vulkan:0: median of 5 rounds x 30 iterations per schedule
+program        n |   wall ser   wall lev speedup |    gpu ser    gpu lev speedup |  overlap barriers | same result
+chain         64 |      336.8      341.9   0.99x |      270.8      261.1   1.04x | 0.80/0.75   8/8   | yes
+chain        128 |      408.7      394.7   1.04x |      274.4      273.1   1.00x | 0.85/0.88   8/8   | yes
+chain        256 |      613.3      612.5   1.00x |      394.2      394.0   1.00x | 0.96/0.96   8/8   | yes
+chain        512 |     1871.7     1876.3   1.00x |     1581.5     1579.1   1.00x | 0.98/0.98   8/8   | yes
+wide          64 |      337.5      299.9   1.13x |      258.9      153.7   1.68x | 0.86/0.86   8/1   | yes
+wide         128 |      422.6      386.8   1.09x |      267.8      238.0   1.13x | 0.90/0.92   8/1   | yes
+wide         256 |      645.3      608.6   1.06x |      414.9      439.1   0.94x | 0.96/0.95   8/1   | yes
+wide         512 |     1897.4     1856.2   1.02x |     1608.5     1626.9   0.99x | 0.98/0.99   8/1   | yes
+heads         64 |      344.2      321.3   1.07x |      269.1      171.5   1.57x | 0.89/0.88   8/2   | yes
+heads        128 |      427.0      408.8   1.04x |      280.0      216.1   1.30x | 0.91/0.93   8/2   | yes
+heads        256 |      644.0      620.2   1.04x |      414.5      419.3   0.99x | 0.96/0.96   8/2   | yes
+heads        512 |     1900.5     1887.6   1.01x |     1609.4     1623.5   0.99x | 0.99/0.98   8/2   | yes
+attention     64 |      304.2      299.3   1.02x |      208.1      175.4   1.19x | 0.92/0.83   6/4   | yes
+attention    128 |      362.2      359.9   1.01x |      208.9      166.4   1.26x | 0.93/0.93   6/4   | yes
+attention    256 |      518.6      512.6   1.01x |      305.9      299.8   1.02x | 0.96/0.96   6/4   | yes
+attention    512 |     1490.2     1480.2   1.01x |     1206.9     1204.1   1.00x | 0.98/0.98   6/4   | yes
+tree          64 |      485.2      456.5   1.06x |      531.4      362.5   1.47x | 0.78/0.86  15/4   | yes
+tree         128 |      657.2      627.6   1.05x |      538.7      380.6   1.42x | 0.85/0.90  15/4   | yes
+tree         256 |     1155.4     1119.5   1.03x |      840.1      819.4   1.03x | 0.96/0.96  15/4   | yes
+tree         512 |     3440.9     3393.5   1.01x |     3112.5     3082.5   1.01x | 0.99/0.97  15/4   | yes
+
+wall: host time per iteration (record + submit + wait), microseconds. gpu: GPU span per batch from timestamps. overlap: serial/levels. barriers per iteration: serial/levels (each includes the batch-start barrier).

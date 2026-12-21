@@ -1,0 +1,27 @@
+{
+  "base_revision": "9aa2e731dec106ce001a1aa58068d250b4a11a6f",
+  "candidate": "base revision plus uncommitted matrix-family changes; unrelated local ignore/skill changes excluded",
+  "os": "Windows-11-10.0.26300-SP0",
+  "cpu": "AMD Ryzen 9 5900X; 12 cores / 24 logical CPUs",
+  "gpu": "name, driver_version, memory.total [MiB]\nNVIDIA GeForce RTX 3060, 617.42, 12288 MiB",
+  "compiler": "MSVC 1951 Release, Visual Studio 18 2026",
+  "cuda_toolkit": "13.4.92",
+  "vulkan_sdk": "1.4.363.1; shaders target Vulkan 1.2",
+  "timing": "resident inputs, allocation + dispatch + one-element readback; output destruction excluded; validation disabled",
+  "sampling": "3 warmups, 9 timed samples, 3 rounds per case; sequential benchmark process",
+  "cpu_caps": [
+    1,
+    12,
+    24
+  ],
+  "torch": "2.15.0+cpu; MKL 2026.2; no PyTorch CUDA build available",
+  "database": "No .env configured; shared database upload not performed",
+  "commands": [
+    "cmake -S . -B build-gpu-matrix -G \"Visual Studio 18 2026\" -A x64 -DMENSURFLOW_CUDA=ON -DMENSURFLOW_VULKAN=ON -DMENSURFLOW_ENABLE_TRACING=ON -DMENSURFLOW_VULKAN_INCLUDE=<SDK>/Include -DMENSURFLOW_GLSLC=<SDK>/Bin/glslc.exe",
+    "cmake --build build-gpu-matrix --config Release --parallel 12",
+    "ctest --test-dir build-gpu-matrix -C Release --output-on-failure",
+    "gpu_matrix_test.exe --require-gpus --require-validation (validation + shader-access analysis enabled; repeat with staging=1)",
+    "gpu_matrix_benchmark.exe (validation off)",
+    "observe.exe run --op <matmul|gemm|gemm_strided_batched> --device <cuda:0|vulkan:0> --execution gpu --sizes 64,256 --repeat 9 --kernel-calls 10 --check 1"
+  ]
+}

@@ -1,13 +1,18 @@
-// The CUDA backend: device memory from the CUDA runtime and dot() through cuBLAS. Plain C++ that
-// calls the runtime and cuBLAS APIs, so it builds without nvcc.
+// The CUDA backend: device memory from the CUDA runtime, and add, sub, mul, BLAS level 1
+// (level1.cpp), the matrix family (matrix.cpp) and BLAS level 2 (level2.cpp) through cuBLAS. Plain
+// C++ that calls the runtime and cuBLAS APIs, so it builds without nvcc.
 // Registered only when CMake found the CUDA Toolkit (MENSURFLOW_HAS_CUDA).
 #include "backends/backend.hpp"
+#include "backends/cuda/level1.hpp"
+#include "backends/cuda/level2.hpp"
+#include "backends/cuda/matrix.hpp"
 
 #include "core/dispatcher.hpp"
 #include "core/registry.hpp"
 #include "core/tensor_access.hpp"
 
 #include <climits>
+#include <deque>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <mutex>
@@ -70,12 +75,15 @@ class CudaStream final : public Stream {
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
         check(cublasCreate(&cublas_), "cublasCreate");
         check(cublasSetStream(cublas_, stream_), "cublasSetStream");
-        // Results are written to device memory, so dot() never has to wait for the host.
+        // Results are written to device memory, so dot(), asum() and nrm2() never wait for the host.
         check(cublasSetPointerMode(cublas_, CUBLAS_POINTER_MODE_DEVICE), "cublasSetPointerMode");
     }
 
     ~CudaStream() override {
         cudaSetDevice(device_);
+        cudaStreamSynchronize(stream_);
+        for (auto& p : pending_) cudaEventDestroy(p.event);
+        pending_.clear();
         cublasDestroy(cublas_);
         cudaStreamDestroy(stream_);
     }
@@ -89,6 +97,26 @@ class CudaStream final : public Stream {
     cublasHandle_t cublas() const { return cublas_; }
 
     cudaStream_t raw() const { return stream_; }
+
+    void retain(std::vector<Tensor> tensors) {
+        while (!pending_.empty()) {
+            const auto status = cudaEventQuery(pending_.front().event);
+            if (status == cudaErrorNotReady) break;
+            check(status, "cudaEventQuery");
+            check(cudaEventDestroy(pending_.front().event), "cudaEventDestroy");
+            pending_.pop_front();
+        }
+        cudaEvent_t event = nullptr;
+        try {
+            check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "cudaEventCreate");
+            check(cudaEventRecord(event, stream_), "cudaEventRecord");
+            pending_.push_back({event, std::move(tensors)});
+        } catch (...) {
+            cudaStreamSynchronize(stream_);
+            if (event) cudaEventDestroy(event);
+            throw;
+        }
+    }
 
     void copy_h2d(Buffer& dst, std::size_t offset, const void* src, std::size_t bytes) override {
         activate();
@@ -109,29 +137,17 @@ class CudaStream final : public Stream {
     void synchronize() override {
         activate();
         check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize");
+        for (auto& p : pending_) check(cudaEventDestroy(p.event), "cudaEventDestroy");
+        pending_.clear();
     }
 
   private:
     int device_;
     cudaStream_t stream_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
+    struct Pending { cudaEvent_t event; std::vector<Tensor> tensors; };
+    std::deque<Pending> pending_;
 };
-
-// Ops have already checked shapes and made inputs contiguous, so n and the stride-1 increments
-// only need to fit cuBLAS's 32-bit arguments.
-void dot_kernel(const OpArgs& args, Stream& stream) {
-    auto& s = static_cast<CudaStream&>(stream);
-    const Tensor& x = args.inputs[0];
-    const Tensor& y = args.inputs[1];
-    const std::int64_t n = x.size(0);
-    if (n > INT_MAX) {
-        throw std::invalid_argument("dot: cuBLAS handles at most 2^31-1 elements per call");
-    }
-    s.activate();
-    check(cublasSdot(s.cublas(), static_cast<int>(n), TensorAccess::data<float>(x), 1,
-                     TensorAccess::data<float>(y), 1, TensorAccess::data<float>(args.outputs[0])),
-          "cublasSdot");
-}
 
 // Ops hand elementwise kernels contiguous tensors of equal shape, so n is the output's size.
 int elementwise_length(const char* op, const Tensor& out) {
@@ -141,8 +157,8 @@ int elementwise_length(const char* op, const Tensor& out) {
     return static_cast<int>(out.numel());
 }
 
-// Calls that take a host-side scalar need the handle in host-pointer mode; dot() leaves it in
-// device-pointer mode, so switch for one call and always switch back.
+// Calls that take a host-side scalar need the handle in host-pointer mode; the reductions leave
+// it in device-pointer mode, so switch for one call and always switch back.
 class HostPointerMode {
   public:
     explicit HostPointerMode(cublasHandle_t handle) : handle_(handle) {
@@ -196,6 +212,25 @@ void mul_kernel(const OpArgs& args, Stream& stream) {
           "cublasSdgmm");
 }
 
+// Family kernels (level1.cpp, matrix.cpp, level2.cpp) queue their work and return the device workspace they
+// allocated. Their inputs, outputs and workspace stay alive until the stream passes this point, so
+// a caller may drop any of them as soon as the op returns.
+using FamilyKernel = std::vector<Tensor> (*)(const OpArgs&, cublasHandle_t, cudaStream_t);
+
+template <FamilyKernel run> void retaining_kernel(const OpArgs& args, Stream& stream) {
+    auto& s = static_cast<CudaStream&>(stream);
+    s.activate();
+    auto keep = run(args, s.cublas(), s.raw());
+    try {
+        keep.insert(keep.end(), args.inputs.begin(), args.inputs.end());
+        keep.insert(keep.end(), args.outputs.begin(), args.outputs.end());
+        s.retain(std::move(keep));
+    } catch (...) {
+        cudaStreamSynchronize(s.raw());
+        throw;
+    }
+}
+
 class CudaBackend final : public Backend {
   public:
     CudaBackend() {
@@ -229,10 +264,29 @@ class CudaBackend final : public Backend {
     }
 
     void register_kernels(Dispatcher& dispatcher) override {
-        dispatcher.register_kernel({OpId::Dot, DeviceType::CUDA, DType::F32}, dot_kernel);
+        dispatcher.register_kernel({OpId::Dot, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_dot>);
+        dispatcher.register_kernel({OpId::Scal, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_scal>);
+        dispatcher.register_kernel({OpId::Asum, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_asum>);
+        dispatcher.register_kernel({OpId::Nrm2, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_nrm2>);
+        dispatcher.register_kernel({OpId::Copy, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_copy>);
         dispatcher.register_kernel({OpId::Add, DeviceType::CUDA, DType::F32}, add_kernel);
         dispatcher.register_kernel({OpId::Sub, DeviceType::CUDA, DType::F32}, sub_kernel);
         dispatcher.register_kernel({OpId::Mul, DeviceType::CUDA, DType::F32}, mul_kernel);
+        dispatcher.register_kernel({OpId::Matmul, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_matrix>);
+        dispatcher.register_kernel({OpId::GemmBatched, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_matrix>);
+        dispatcher.register_kernel({OpId::Matvec, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_matvec>);
+        dispatcher.register_kernel({OpId::Gemv, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_gemv>);
+        dispatcher.register_kernel({OpId::Ger, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_ger>);
         // No Div: cuBLAS cannot divide elementwise. A call reports NotImplemented until a
         // dedicated CUDA kernel exists.
     }

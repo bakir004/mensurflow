@@ -1,0 +1,115 @@
+#version 450
+// out[i] = alpha * sum_j op(A)[i, j] * x[j] + beta * y[i]: BLAS level 2 (matvec and gemv).
+//
+// op(A) is m x k. Element (i, j) is a[a_offset + i * a_out + j * a_red], so a row-major A, its
+// transpose, a slice with a step and a broadcast (stride 0) are all the same shader; x and y have a
+// stride each. out is contiguous.
+//
+// A workgroup of OUT_T * RED_T threads computes OUT_T outputs. The RED_T threads (lanes) of one
+// output each sum every RED_T-th product of the row, in four independent sums so that four loads
+// are in flight, then add their partial sums in shared memory (a tree, so rounding error grows
+// with log(RED_T), not RED_T). The host picks, per call, the lane count and which index varies
+// fastest between neighbouring threads, so that they read neighbouring addresses of A:
+//
+//   REDUCE_INNER   thread t works on output t / RED_T, products t % RED_T, t % RED_T + RED_T, ...
+//                  For a row-major A (contiguous rows): RED_T threads read consecutive words.
+//   otherwise      thread t works on output t % OUT_T, products t / OUT_T, ...
+//                  For the transpose of a row-major A (contiguous columns): OUT_T threads read
+//                  consecutive words.
+//
+// Split reduction. With few outputs there are too few workgroups to keep the GPU busy, so the host
+// may cut the reduction into chunks of k_chunk products along the grid's y axis. Chunk s then
+// writes its partial sums to row s of a [splits, m] scratch tensor (alpha 1, beta 0), and a second
+// dispatch of this shader adds them up: a gemv of the transposed scratch with an all-ones x
+// (unit_x), which applies the real alpha and beta.
+//
+// Workgroups walk the outputs in a grid-stride loop, so m is not limited by the device's maximum
+// workgroup count. The loop bounds depend only on the workgroup, so every thread of a workgroup
+// reaches every barrier().
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;                 // OUT_T * RED_T, set by the host
+layout(constant_id = 1) const uint OUT_T = 8;    // outputs per workgroup
+layout(constant_id = 2) const uint RED_T = 32;   // threads per output; a power of two
+layout(constant_id = 3) const bool REDUCE_INNER = true;
+
+MF_INPUT(0, float, a)
+MF_INPUT(1, float, x)
+MF_INPUT(2, float, y)
+MF_OUTPUT(3, float, out_)
+
+layout(push_constant) uniform Params {
+    uint m;          // outputs
+    uint k;          // products per output
+    uint a_offset;   // element offsets and strides, in elements
+    uint a_out;      // A's stride between outputs (rows of op(A))
+    uint a_red;      // A's stride along the reduction (columns of op(A))
+    uint x_offset;
+    uint x_stride;
+    uint y_offset;
+    uint y_stride;
+    uint out_offset; // chunk s writes out_[out_offset + s * m + i]
+    uint k_chunk;    // products per chunk of a split reduction; k when not split
+    uint unit_x;     // 1: x is all ones and its binding is not read
+    float alpha;
+    float beta;      // 0: y is not read
+} p;
+
+const uint THREADS = OUT_T * RED_T;
+// The distance between the partial sums of one output in partial[].
+const uint LANE_STEP = REDUCE_INNER ? 1 : OUT_T;
+
+shared float partial[THREADS];
+
+float x_at(uint j) {
+    return p.unit_x != 0 ? 1.0 : x[p.x_offset + j * p.x_stride];
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint o = REDUCE_INNER ? tid / RED_T : tid % OUT_T; // which output of the block
+    const uint r = REDUCE_INNER ? tid % RED_T : tid / OUT_T; // which lane of its reduction
+
+    const uint chunk = gl_WorkGroupID.y;
+    const uint j_begin = chunk * p.k_chunk;
+    const uint j_end = min(p.k, j_begin + p.k_chunk);
+    const uint blocks = (p.m + OUT_T - 1) / OUT_T;
+
+    for (uint block = gl_WorkGroupID.x; block < blocks; block += gl_NumWorkGroups.x) {
+        const uint i = block * OUT_T + o;
+        float sum = 0.0;
+        if (i < p.m) {
+            const uint row = p.a_offset + i * p.a_out;
+            // Four independent sums keep four loads of A in flight per thread.
+            float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            uint j = j_begin + r;
+            for (; j + 3 * RED_T < j_end; j += 4 * RED_T) {
+                s0 = fma(a[row + j * p.a_red], x_at(j), s0);
+                s1 = fma(a[row + (j + RED_T) * p.a_red], x_at(j + RED_T), s1);
+                s2 = fma(a[row + (j + 2 * RED_T) * p.a_red], x_at(j + 2 * RED_T), s2);
+                s3 = fma(a[row + (j + 3 * RED_T) * p.a_red], x_at(j + 3 * RED_T), s3);
+            }
+            for (; j < j_end; j += RED_T) {
+                s0 = fma(a[row + j * p.a_red], x_at(j), s0);
+            }
+            sum = (s0 + s1) + (s2 + s3);
+        }
+        partial[tid] = sum;
+        barrier();
+        for (uint s = RED_T / 2; s > 0; s /= 2) {
+            if (r < s) {
+                partial[tid] += partial[tid + s * LANE_STEP];
+            }
+            barrier();
+        }
+        if (r == 0 && i < p.m) {
+            float result = p.alpha * partial[tid];
+            if (p.beta != 0.0) {
+                result += p.beta * y[p.y_offset + i * p.y_stride];
+            }
+            out_[p.out_offset + chunk * p.m + i] = result;
+        }
+        barrier(); // the next block overwrites partial[]
+    }
+}

@@ -485,6 +485,30 @@ int main() {
 
         // Strided operands (transposed, padded, interleaved) and a padded C, with the single-thread
         // and the threaded kernel, with default and tiny block sizes.
+        // Direct 2-5 row products: vector tails, odd depth, transposed/interleaved A,
+        // every B layout (including the fallback), and a padded output row stride.
+        for (int rows = 2; rows <= 5; ++rows) {
+            // Both sides of the direct-path depth limit, including the packed fallback.
+            for (int depth : {1024, 1025}) {
+                check_strided(cpu::matmul_f32_packed_strided, "few rows depth boundary", 2, 1,
+                              rows, 67, depth);
+                cpu::set_max_threads(12);
+                check_strided(cpu::matmul_f32_packed_parallel_strided,
+                              "few rows depth boundary parallel", 2, 1, rows, 513, depth);
+            }
+            for (int kind_a = 0; kind_a < 5; ++kind_a) {
+                for (int kind_b = 0; kind_b < 5; ++kind_b) {
+                    check_strided(cpu::matmul_f32_packed_strided, "few rows", kind_a, kind_b,
+                                  rows, 67, 35);
+                    for (int threads : {1, 6, 12, 24}) {
+                        cpu::set_max_threads(threads);
+                        check_strided(cpu::matmul_f32_packed_parallel_strided, "few rows parallel",
+                                      kind_a, kind_b, rows, 513, 257);
+                    }
+                }
+            }
+        }
+        cpu::set_max_threads(saved_threads);
         const std::int64_t strided_shapes[][3] = {{1, 1, 1},      {5, 15, 7},     {13, 33, 255},
                                                   {37, 50, 300},  {169, 17, 300}, {64, 64, 64},
                                                   {200, 100, 70}, {9, 200, 5}};

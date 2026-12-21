@@ -225,13 +225,16 @@ void test_backward_rules() {
         check_values(op, {-0.75f}, output.to_vector<float>());
         test::require(output.requires_grad(), std::string(op.name) + " records the pending operation");
         const std::string name(op.name);
-        if (name != "gelu" && name != "gelu_tanh" && name != "silu") {
-            test::require_throws<std::logic_error>(
-                [&] { output.backward(); }, name + " backward is not implemented");
-        } else {
-            output.backward();
-            test::require(x.grad().defined(), name + " backward computes a gradient");
-        }
+        // Every activation has a backward kernel now (leaky_relu, elu and softplus since the
+        // 2026-12-01 plan): its gradient matches a central difference of the float64 reference.
+        output.backward();
+        test::require(x.grad().defined(), name + " backward computes a gradient");
+        const double h = 1e-4;
+        const double numeric = (op.reference(-0.75 + h) - op.reference(-0.75 - h)) / (2.0 * h);
+        const double got = x.grad().item<float>();
+        test::require(std::abs(got - numeric) <= 1e-4 * (1.0 + std::abs(numeric)),
+                      name + " gradient " + std::to_string(got) + ", expected " +
+                          std::to_string(numeric));
     }
 }
 

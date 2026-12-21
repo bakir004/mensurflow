@@ -1,0 +1,44 @@
+{
+  "person": "Aldin",
+  "date": "2026-12-20",
+  "revision": "4084c26 plus the uncommitted level-1 changes (docs/worklog/aldin-20-12-2026.md)",
+  "machine": {
+    "type": "laptop",
+    "cpu": "AMD Ryzen 5 7430U, 6 cores / 12 threads",
+    "memory": "16 GB LPDDR4X-4266, 2 x 8 GB (13.8 GB visible to Windows), shared with the GPU",
+    "power": "on battery when checked after the runs",
+    "gpu": "AMD Radeon Graphics (integrated, Vega, 7 CUs; unified memory)",
+    "gpu_driver": "AMD 31.0.21921.13001 (driverInfo 23.19.21.13), Vulkan API 1.3.260",
+    "os": "Windows 11 Home, build 26300"
+  },
+  "toolchain": {
+    "compiler": "g++ 16.2.0 (MSYS2 UCRT64), OpenMP 5.2",
+    "cmake": "4.5.1",
+    "ninja": "1.13.2",
+    "glslc": "shaderc 2026.4, glslang 16.3.0",
+    "vulkan_validation_layer": "1.4.363 (MSYS2 mingw-w64-ucrt-x86_64-vulkan-validation-layers), found through VK_ADD_LAYER_PATH=C:\\msys64\\ucrt64\\bin",
+    "pytorch": "2.16.0+cpu (.venv-reference)",
+    "cuda_headers": "CUDA 12.9 from NVIDIA's pip wheels: nvidia-cuda-runtime-cu12 12.9.79, nvidia-cublas-cu12 12.9.2.10, nvidia-cuda-nvcc-cu12 12.9.86, nvidia-cuda-cccl-cu12 12.9.27"
+  },
+  "build": "cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release -DMENSURFLOW_VULKAN=ON -DMENSURFLOW_ENABLE_TRACING=ON && cmake --build build-mingw -j8",
+  "environment_for_validation": {
+    "VK_ADD_LAYER_PATH": "C:\\msys64\\ucrt64\\bin",
+    "MENSURFLOW_VULKAN_VALIDATION": "1",
+    "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC": "true"
+  },
+  "commands": {
+    "ctest.log": "ctest --test-dir build-mingw -j6",
+    "gpu_level1_test-staging0.log": "build-mingw/gpu_level1_test.exe --require-vulkan --require-validation",
+    "gpu_level1_test-staging1.log": "MENSURFLOW_VULKAN_STAGING=1 build-mingw/gpu_level1_test.exe --require-vulkan --require-validation",
+    "gpu_level1_test-serial.log": "MENSURFLOW_VULKAN_SCHEDULE=serial build-mingw/gpu_level1_test.exe --require-vulkan --require-validation",
+    "negative-control-validation-off.log": "MENSURFLOW_VULKAN_VALIDATION=0 build-mingw/gpu_level1_test.exe --require-validation (must fail)",
+    "negative-control-require-cuda.log": "build-mingw/gpu_level1_test.exe --require-cuda (must fail: no CUDA here)",
+    "mutations.txt": "five deliberate bugs, one at a time, each followed by gpu_level1_test --require-vulkan --require-validation; sources restored after each",
+    "cuda-compile-check.log": "g++ -std=c++17 -fsyntax-only -Wall -Wextra -Iinclude -Isrc -I<wheels>/nvidia/{cuda_runtime,cublas,cuda_nvcc,cuda_cccl}/include src/backends/cuda/{level1,pack,level2,backend,matrix}.cpp",
+    "level1-benchmark.csv": "MENSURFLOW_VULKAN_VALIDATION=0 build-mingw/gpu_level1_benchmark.exe",
+    "level1-torch-benchmark.csv": ".venv-reference/Scripts/python benchmarks/blas/level1_torch_benchmark.py",
+    "observe-<op>-vulkan.json": "MENSURFLOW_VULKAN_VALIDATION=0 build-mingw/observability/observe.exe run --op <op> --device vulkan:0 --execution gpu --sizes 16384,1048576,16777216 --repeat 9 --kernel-calls 10 --check 1",
+    "observe-<op>-cpu.json": "build-mingw/observability/observe.exe run --op <op> --device cpu:0 --execution cpu --sizes 16384,1048576,16777216 --repeat 9 --kernel-calls 10 --check 1",
+    "summary.csv": "median of all 27 samples, minimum, spread of the three round medians, GB/s at the median, per row of both benchmark CSVs"
+  }
+}

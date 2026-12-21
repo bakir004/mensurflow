@@ -133,6 +133,9 @@ void test_runs_elsewhere() {
 
 int main() {
     return test::run("dispatcher_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         test_table();
         test_message_names_the_missing_kernel();
         test_registry();

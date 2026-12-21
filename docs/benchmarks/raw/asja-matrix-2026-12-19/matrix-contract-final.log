@@ -1,0 +1,6 @@
+matrix contract on cpu:0
+matrix contract on cuda:0
+Vulkan synchronization validation enabled
+matrix contract on vulkan:0
+Vulkan validation errors: 0
+gpu_matrix_test passed

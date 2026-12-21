@@ -89,6 +89,14 @@ Tensor conv_transpose2d(const Tensor& x, const Tensor& weight, const Tensor* bia
                         Size2d output_padding = {0, 0}, Size2d dilation = {1, 1},
                         std::int64_t groups = 1, Execution execution = Execution::Auto);
 
+// Transposed 1D convolution: x [N,C_in,L], weight [C_in,C_out/groups,K].
+// L_out = (L-1)*stride - 2*padding + dilation*(K-1) + output_padding + 1.
+// 0 <= output_padding < stride; lowers to conv_transpose2d, including autograd.
+Tensor conv_transpose1d(const Tensor& x, const Tensor& weight, const Tensor* bias = nullptr,
+                        std::int64_t stride = 1, std::int64_t padding = 0,
+                        std::int64_t output_padding = 0, std::int64_t dilation = 1,
+                        std::int64_t groups = 1, Execution execution = Execution::Auto);
+
 // ---- Pooling -------------------------------------------------------------------------------
 //
 // Conventions shared by max_pool2d and avg_pool2d:

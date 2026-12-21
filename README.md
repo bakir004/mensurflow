@@ -3,8 +3,7 @@
 Mensurflow is a C++17 tensor and numerical-kernel library.
 
 It provides a common `Tensor` API, device selection, backend dispatch, CPU
-kernels, and optional CUDA and Metal integrations. Vulkan is planned but
-is not yet implemented.
+kernels, and optional CUDA, Metal and Vulkan integrations.
 
 ## Current status
 
@@ -14,7 +13,7 @@ is not yet implemented.
 | CPU backend | Implemented |
 | CUDA backend | Optional; partial |
 | Metal backend | Optional; partial and hardware validation pending |
-| Vulkan backend | Planned |
+| Vulkan backend | Optional; matmul and transfers ([docs/VULKAN.md](docs/VULKAN.md)) |
 | Graph runtime | Partial; CPU reverse-mode autograd |
 | Autograd and training | CPU float32 training path implemented |
 | Mixed precision | Planned |
@@ -29,6 +28,8 @@ varies by operation and backend.
 - OpenMP is optional
 - CUDA Toolkit is optional
 - Metal and MPSGraph are optional and available only on macOS
+- Vulkan is optional: the Vulkan headers and `glslc` at build time (Vulkan SDK, or on macOS
+  `brew install vulkan-headers vulkan-loader molten-vk shaderc`), a Vulkan 1.2 driver at run time
 
 ## Build and test
 
@@ -65,6 +66,7 @@ The available CMake options are:
 |---|---|---|
 | `MENSURFLOW_CUDA` | `AUTO`, `ON`, `OFF` | `AUTO` |
 | `MENSURFLOW_METAL` | `AUTO`, `ON`, `OFF` | `AUTO` |
+| `MENSURFLOW_VULKAN` | `AUTO`, `ON`, `OFF` | `AUTO` |
 | `MENSURFLOW_OPENMP` | `ON`, `OFF` | `ON` |
 | `MENSURFLOW_NATIVE` | `ON`, `OFF` | `OFF` |
 | `MENSURFLOW_TORCH_BENCHMARK` | `ON`, `OFF` | `OFF` |
@@ -125,11 +127,31 @@ Tensor r = dot(x, y, Execution::GPU); // CPU, GPU, or Auto (the default)
 
 - `Execution::CPU` runs on the CPU.
 - `Execution::GPU` runs on the GPU the inputs live on, otherwise the first
-  available CUDA or Metal device.
-- `Execution::Auto` lets the library choose; for now it always chooses the CPU.
+  available CUDA, Metal or Vulkan device.
+- `Execution::Auto` (the default) runs where the inputs live.
 
-If an operation runs away from its data, the inputs are copied over and the
-result is copied back.
+Data moves only when the program moves it, so every transfer is a visible line
+of code ([`transfer.hpp`](include/mensurflow/transfer.hpp)):
+
+```cpp
+Tensor w = weights.to(gpu);                  // host -> GPU
+Tensor y = matmul(x.to(gpu), w);             // runs on the GPU; y stays there
+std::vector<float> out = y.to_vector<float>(); // GPU -> host
+```
+
+- `.to()` to the device a tensor is already on copies nothing and returns the
+  same memory.
+- An `Execution` that names another device than the inputs' throws
+  `TransferRequired`, and its message names the `.to(...)` to write.
+- `set_transfers(Transfers::Implicit)` (or `MENSURFLOW_TRANSFERS=implicit`)
+  brings back the older automatic copies. Those are counted and traced as
+  `implicit transfer`.
+- `transfer_stats()` counts every move.
+
+Kernels with tunable settings tune themselves while the program runs. Call
+`mensurflow::init(argc, argv)` and run with `--mf-autotune` once; later runs
+read the results ([`autotune.hpp`](include/mensurflow/autotune.hpp),
+[`examples/online_autotune.cpp`](examples/online_autotune.cpp)).
 
 ## Supported operations
 
@@ -260,9 +282,9 @@ not silently redirect an operation to another device.
 | Unary elementwise operations | Yes | No | No | No |
 | `dot` | Yes | Yes | Implemented, hardware validation pending | No |
 | `matvec` | Yes | No | No | No |
-| `matmul` | Yes | No | Yes | No |
+| `matmul` | Yes | No | Yes | Yes (tunable) |
 | `argmax` | Yes | No | No | No |
-| Tensor transfers | Yes | Yes | Yes | No |
+| Tensor transfers | Yes | Yes | Yes | Yes |
 
 GPU-specific capabilities depend on the SDK, driver, and hardware available at
 runtime.
@@ -322,90 +344,33 @@ Benchmark results and instructions are documented in
 
 ## Observability dashboard
 
-`observability/` holds a dashboard for the kernels, which you open in a browser. It can run any public op on
-any device, sweep sizes, break one call into its steps, and show a timeline of every kernel call. It needs
-Python 3 (standard library only) and no other packages.
+`observability/` holds the team's dashboard, which you open in a browser. It has three pages:
+- **Kernels:** run every kernel every way it is implemented (CPU sequential, SIMD and threaded; Metal, MPSGraph,
+  CUDA, Vulkan).
+- **Programs:** trace demo programs.
+- **Benchmarks:** race both against PyTorch.
 
-### Run it
+Each kernel also has a page with its signature (input parameters in blue, tunable ones in green), the team's
+times, its history, and a grid auto-tuner with a live heatmap.
 
-Linux and macOS:
+Results go to the team's shared Neon Postgres database, under the person who ran them. Without a database they
+stay in a local file.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMENSURFLOW_ENABLE_TRACING=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMENSURFLOW_ENABLE_TRACING=ON   # macOS + Homebrew libomp: -DOpenMP_ROOT=/opt/homebrew/opt/libomp
 cmake --build build --target observe observe_scalar
-python3 observability/serve.py
+python3 -m venv observability/.venv
+observability/.venv/bin/pip install -r observability/requirements.txt          # + requirements-bench.txt for PyTorch
+observability/.venv/bin/python observability/serve.py --migrate                 # once
+observability/.venv/bin/python observability/serve.py                           # http://localhost:8765
 ```
 
-Windows (x64 Developer Command Prompt):
+On Windows the venv's Python is `observability\.venv\Scripts\python`. The database URL comes from `.env`
+(`neon init` writes it; it is git-ignored).
 
-```powershell
-cmake -S . -B build -DMENSURFLOW_ENABLE_TRACING=ON
-cmake --build build --config Release --target observe
-python observability\serve.py
-```
-
-Then open <http://localhost:8765>. `serve.py` looks for the `observe` binary under `build/`. Point it
-somewhere else with `--bin <path>`, or change the port with `--port <n>`. Stop it with Ctrl+C. On macOS with
-Homebrew's libomp, add `-DOpenMP_ROOT=/opt/homebrew/opt/libomp` to the configure line.
-
-`MENSURFLOW_ENABLE_TRACING=ON` compiles the trace spans into the library. Without it the dashboard still
-times everything, but the call breakdowns and the Programs page have no library spans.
-
-### Use it
-
-The thread count (`OMP_NUM_THREADS`), the size and the minimum time per size are set in the sidebar and apply to
-every run.
-
-The page has a sidebar and four kinds of pages. The sidebar has the **Kernels / Programs / History** tabs at the
-top, the settings shared by every run below them (size, threads, minimum time per size), and every op listed by
-group. The dots next to an op show which devices have a result for it.
-
-| Page | What it shows |
-|---|---|
-| **Kernels** | Every op on every device at one size: median time and rate (GB/s, or GFLOP/s for matrix products). The fastest device is marked, and cells without a registered kernel are greyed out. The CPU has three columns: *sequential*, *SIMD* and *threaded SIMD* (the normal cpu:0 run), followed by the other devices and the SIMD, thread and total gains. Use *Run all*, a group's *▶ run group* (or a column's button in that row), or ▶ for a single cell. Click an op to open its page. |
-| **Op page** (click an op) | Everything about one op. **Results**: the same cells, one row each (the CPU three ways, then the other devices), with run buttons and the gains. **Sweep**: chosen devices or CPU versions over a list of sizes, with rate and time charts, p10/median/p90 and each call's self-time breakdown. **Call breakdown**: a flame chart of one call (op function, dispatcher, `kernel`, allocations, copies, waiting for the result), each step's self time averaged over N calls, and the tracing overhead. |
-| **Programs** | A timeline of a whole program: *Trace demo program* runs an MLP training step, with its code shown below. Hover a line to light up its spans. *Open trace file* loads a trace saved by your own program. |
-| **History** | Every run made from the dashboard, filterable, with trends over repeated runs. |
-
-The CPU versions are *sequential* (1 thread, the library built without auto-vectorization by `observe_scalar`),
-*SIMD* (1 thread) and *threaded SIMD* (the Threads setting). They aren't available with MSVC, which can't turn
-auto-vectorization off. *Execution* in a sweep or call breakdown can differ from where the data is: data on
-`cpu:0` with `gpu` execution measures the copy path.
-
-All results (kernel runs, sweeps, the last call breakdown and the last program trace) are stored in
-`observability/results/observe.db`, a SQLite file of zlib-compressed JSON that isn't committed. The dashboard
-restores them after a page reload or a server restart. *Clear history* deletes them.
-
-Each op's description in the dashboard is the comment above its declaration in
-`include/mensurflow/ops/*.hpp`, so documenting an op there also documents it in the dashboard.
-
-### Trace your own program
-
-Add `observability/` to the include path, build with tracing on, and write a trace file. You can open it in
-the Programs page, in chrome://tracing or in <https://ui.perfetto.dev>:
-
-```cpp
-#include "trace_collector.hpp"
-
-observe::TraceCollector trace;      // starts collecting
-// ... mensurflow calls ...
-trace.write("run.trace.json");
-```
-
-### How tracing works
-
-`include/mensurflow/trace.hpp` defines one macro, `MENSURFLOW_TRACE(...)`. When tracing is on, it opens a
-span that lasts until the end of the scope and passes the span (name, device, dtype, shapes, times) to a hook
-that the collector sets. When tracing is off, it expands to nothing. The library places it in `dispatch()`
-(the dispatch and the kernel call) and in the `Tensor` functions that allocate and copy. To trace something
-else, add one line:
-
-```cpp
-MENSURFLOW_TRACE("my_step", device, inputs, outputs);
-```
-
-`observe` uses only the public API. More details are in
-[`observability/README.md`](observability/README.md).
+To add a demo program, drop one file into `observability/programs/`. Everything else (pages, timing rules, the
+database schema, how the PyTorch comparison is kept fair) is described in
+[observability/README.md](observability/README.md).
 
 ## Formatting
 
@@ -435,6 +400,7 @@ src/ops/                  Validation and public operation dispatch
 src/backends/cpu/         CPU implementations
 src/backends/cuda/        CUDA backend
 src/backends/metal/       Metal backend
+src/backends/vulkan/      Vulkan backend (core/ plumbing, ops/ kernels, shaders/ GLSL)
 tests/                    Correctness tests
 benchmarks/               Performance benchmarks
 observability/            Tracing collector, runner and browser dashboard
@@ -448,6 +414,12 @@ The detailed plans are:
 - [`docs/plan/ARCHITECTURE.md`](docs/plan/ARCHITECTURE.md)
 - [`docs/plan/KERNELS_ROADMAP.md`](docs/plan/KERNELS_ROADMAP.md)
 - [`docs/plan/VULKAN_DESIGN.md`](docs/plan/VULKAN_DESIGN.md)
+- [`docs/plan/ONLINE_AUTOTUNING.md`](docs/plan/ONLINE_AUTOTUNING.md): tuning while the program runs (`--mf-autotune`), with no wrappers; the framework is in place, the search and GPU timing are next
+- [`docs/plan/SCHEDULING.md`](docs/plan/SCHEDULING.md): the GPU scheduling contract: dependency levels instead of a barrier per command, buffer renaming, and how to measure overlap
+- [`docs/plan/GPU_MEMORY.md`](docs/plan/GPU_MEMORY.md): plan for GPU out-of-memory handling and memory statistics
+- [`docs/plan/ADVANTAGES.md`](docs/plan/ADVANTAGES.md): where this library can do better than PyTorch and TensorFlow
+- [`docs/plan/OBSERVABILITY_REWRITE.md`](docs/plan/OBSERVABILITY_REWRITE.md): the new dashboard: shared Neon results per person, Kernels / Programs / Benchmarks (vs PyTorch) views, grid autotune UI
+- [`docs/VULKAN.md`](docs/VULKAN.md): the Vulkan backend as built, with an architecture diagram
 - [`docs/AUTOTUNING.md`](docs/AUTOTUNING.md): tuning kernel settings for an algorithm (`mf::Tuner`)
 
 The next implementation milestones are:
@@ -456,5 +428,5 @@ The next implementation milestones are:
 2. Decide whether optional GEMM parameters (`alpha`, `beta`, and transpose
    flags) are needed before backend work.
 3. Improve CPU GEMM and reduction performance.
-4. Integrate the Vulkan backend.
+4. Port more kernels to the Vulkan backend (elementwise, reductions, softmax).
 5. Add graph execution, neural-network layers, and autograd.

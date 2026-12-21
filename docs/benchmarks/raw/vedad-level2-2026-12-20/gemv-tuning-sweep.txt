@@ -1,0 +1,87 @@
+Vulkan gemv tuning sweep, AMD Radeon RX 5700, 2026-12-20 (validation off).
+
+Tool: a scratch program (not kept in the repository) that calls
+gemv(a, x, 0.75, &y, -0.5, transpose) on vulkan:0 for each shape below, 3 warm-ups and 15 timed
+calls, and prints the median of the GPU timestamps of the "gpu:gemv" spans (all dispatches of the
+call), in microseconds. Temporary environment overrides of the layout constants in
+src/backends/vulkan/ops/level2.cpp were compiled in for the sweep only, and removed afterwards.
+N = no transpose (A row-major, lanes along the reduction), T = transpose (A's columns are the
+reduction). tall = 65536x32, wide = 32x65536, row = 1x1048576.
+
+1. Starting point: fixed layouts, rows 8 outputs x 32 lanes, columns 64 outputs x 4 lanes;
+   split when fewer than MF_BUSY=128 workgroups; at least MF_MINP=64 products per lane per chunk.
+N256=7.2 N1024=44.2 N4096=249.5 T256=29.0 T1024=35.8 T4096=210.8 Ntall=105.4 Ttall=78.1 Nwide=83.0 Twide=44.1 Nrow=119.8
+
+   Split thresholds (busy workgroups x min products per lane):
+busy=128 minp=8 : N256=7.4 N1024=43.8 N4096=248.5 T256=18.7 T1024=23.1 T4096=211.0 Ntall=106.4 Ttall=80.6 Nwide=81.6 Twide=44.7 Nrow=120.8
+busy=128 minp=32 : N256=7.4 N1024=42.6 N4096=249.6 T256=22.8 T1024=22.8 T4096=213.5 Ntall=105.6 Ttall=79.6 Nwide=84.9 Twide=44.6 Nrow=120.4
+busy=128 minp=64 : N256=7.6 N1024=47.7 N4096=251.2 T256=29.7 T1024=31.6 T4096=212.8 Ntall=105.8 Ttall=79.8 Nwide=80.8 Twide=44.6 Nrow=120.3
+busy=512 minp=8 : N256=7.6 N1024=55.3 N4096=251.1 T256=19.4 T1024=29.4 T4096=210.4 Ntall=106.3 Ttall=106.3 Nwide=104.6 Twide=44.8 Nrow=120.0
+busy=512 minp=32 : N256=7.6 N1024=45.2 N4096=249.9 T256=23.0 T1024=22.9 T4096=209.6 Ntall=106.6 Ttall=105.0 Nwide=103.4 Twide=44.4 Nrow=120.1
+busy=512 minp=64 : N256=7.4 N1024=43.3 N4096=253.1 T256=29.5 T1024=38.4 T4096=209.2 Ntall=106.5 Ttall=81.2 Nwide=78.8 Twide=44.3 Nrow=121.6
+busy=2048 minp=8 : N256=7.2 N1024=54.6 N4096=241.6 T256=18.6 T1024=29.2 T4096=208.5 Ntall=106.6 Ttall=233.4 Nwide=111.8 Twide=44.7 Nrow=129.2
+busy=2048 minp=32 : N256=7.3 N1024=45.0 N4096=243.8 T256=22.3 T1024=22.5 T4096=209.2 Ntall=106.0 Ttall=106.4 Nwide=104.3 Twide=44.7 Nrow=121.0
+busy=2048 minp=64 : N256=7.0 N1024=43.8 N4096=248.6 T256=28.6 T1024=36.2 T4096=196.2 Ntall=106.3 Ttall=86.7 Nwide=87.0 Twide=44.6 Nrow=120.8
+
+   Lanes per output (busy=512, minp=32), rows layout, then columns layout:
+rowlanes=16 : N256=10.0 N1024=47.9 N4096=341.9 T256=22.9 T1024=22.6 T4096=209.7 Ntall=62.6 Ttall=106.4 Nwide=121.6 Twide=44.6 Nrow=156.0
+rowlanes=64 : N256=6.8 N1024=38.2 N4096=221.2 T256=22.1 T1024=24.4 T4096=209.8 Ntall=72.6 Ttall=106.2 Nwide=68.8 Twide=44.5 Nrow=73.7
+rowlanes=128 : N256=6.0 N1024=30.3 N4096=214.6 T256=22.1 T1024=23.0 T4096=210.1 Ntall=72.7 Ttall=104.0 Nwide=54.4 Twide=39.8 Nrow=41.8
+coloutputs=32 : N256=7.4 N1024=45.1 N4096=252.6 T256=21.2 T1024=25.3 T4096=210.5 Ntall=105.6 Ttall=55.4 Nwide=101.3 Twide=66.0 Nrow=121.2
+coloutputs=128 : N256=7.6 N1024=46.0 N4096=249.6 T256=25.5 T1024=33.7 T4096=221.6 Ntall=106.2 Ttall=183.0 Nwide=113.5 Twide=39.0 Nrow=120.2
+coloutputs=256 : N256=7.3 N1024=43.4 N4096=250.8 T256=28.2 T1024=49.6 T4096=228.0 Ntall=105.9 Ttall=349.2 Nwide=121.9 Twide=29.9 Nrow=116.4
+
+   Conclusion: no single lane count suits every shape; the best one depends on the shape.
+
+2. Shader loop unrolled into four independent sums; every layout forced (force=1 rows layout,
+   force=2 columns layout) at every lane count. "unrolled default" is step 1's starting point.
+unrolled default : N256=7.4 N1024=47.7 N4096=252.2 T256=30.6 T1024=36.8 T4096=208.7 Ntall=109.4 Ttall=79.9 Nwide=84.8 Twide=44.1 Nrow=116.6
+force=1 lanes=1 : N256=56.5 N1024=196.6 N4096=20664.2 T256=33.7 T1024=47.7 T4096=212.6 Ntall=251.6 Ttall=229.4 Nwide=692.4 Twide=32.2 Nrow=993.8
+force=1 lanes=4 : N256=23.2 N1024=96.8 N4096=3046.0 T256=30.3 T1024=35.6 T4096=216.7 Ntall=51.2 Ttall=79.2 Nwide=267.0 Twide=47.2 Nrow=427.7
+force=1 lanes=8 : N256=20.6 N1024=60.6 N4096=948.0 T256=21.2 T1024=33.1 T4096=330.6 Ntall=44.6 Ttall=52.4 Nwide=191.1 Twide=70.0 Nrow=263.7
+force=1 lanes=16 : N256=9.8 N1024=55.1 N4096=340.5 T256=15.1 T1024=35.6 T4096=617.1 Ntall=65.8 Ttall=53.1 Nwide=146.2 Twide=118.8 Nrow=195.5
+force=1 lanes=32 : N256=7.6 N1024=41.4 N4096=253.5 T256=15.0 T1024=106.8 T4096=1397.5 Ntall=109.6 Ttall=62.5 Nwide=79.0 Twide=283.6 Nrow=122.9
+force=1 lanes=64 : N256=6.9 N1024=38.1 N4096=225.5 T256=16.0 T1024=130.6 T4096=1794.9 Ntall=211.1 Ttall=77.4 Nwide=57.0 Twide=476.3 Nrow=72.3
+force=1 lanes=128 : N256=6.4 N1024=35.0 N4096=216.6 T256=18.4 T1024=197.6 T4096=4506.4 Ntall=403.4 Ttall=105.4 Nwide=51.3 Twide=794.5 Nrow=49.9
+force=1 lanes=256 : N256=8.0 N1024=31.9 N4096=218.2 T256=21.4 T1024=390.3 T4096=16246.8 Ntall=781.0 Ttall=108.6 Nwide=46.4 Twide=1287.0 Nrow=47.9
+force=2 lanes=1 : N256=92.6 N1024=211.0 N4096=21088.8 T256=35.0 T1024=52.6 T4096=223.2 Ntall=268.3 Ttall=238.2 Nwide=753.6 Twide=30.2 Nrow=1150.2
+force=2 lanes=4 : N256=62.0 N1024=325.9 N4096=5374.1 T256=31.0 T1024=32.4 T4096=209.9 Ntall=71.8 Ttall=79.6 Nwide=489.1 Twide=44.6 Nrow=535.9
+force=2 lanes=8 : N256=35.0 N1024=193.5 N4096=2204.4 T256=21.1 T1024=30.3 T4096=199.5 Ntall=62.8 Ttall=51.6 Nwide=444.1 Twide=67.4 Nrow=317.7
+force=2 lanes=16 : N256=9.2 N1024=80.5 N4096=664.1 T256=16.8 T1024=31.0 T4096=240.2 Ntall=66.1 Ttall=52.1 Nwide=206.8 Twide=94.0 Nrow=196.0
+force=2 lanes=32 : N256=7.6 N1024=47.6 N4096=260.1 T256=15.0 T1024=21.3 T4096=400.9 Ntall=102.6 Ttall=62.3 Nwide=78.4 Twide=183.5 Nrow=122.0
+force=2 lanes=64 : N256=6.6 N1024=39.2 N4096=229.3 T256=15.0 T1024=54.0 T4096=691.1 Ntall=195.1 Ttall=57.7 Nwide=62.2 Twide=373.8 Nrow=72.1
+force=2 lanes=128 : N256=6.5 N1024=33.4 N4096=212.8 T256=15.1 T1024=113.8 T4096=2833.7 Ntall=386.2 Ttall=75.2 Nwide=54.0 Twide=704.9 Nrow=49.8
+force=2 lanes=256 : N256=8.4 N1024=31.7 N4096=216.3 T256=21.2 T1024=383.0 T4096=15699.5 Ntall=762.8 Ttall=107.2 Nwide=50.4 Twide=1232.4 Nrow=47.7
+
+   Reading: N cases want many lanes (about k / 4, up to 256); T cases want lanes so that
+   m * lanes is about 32K threads, at most 32 (T4096 best at 4-8, T256 at 16-64, Ttall at 8-16);
+   a workgroup should never hold more outputs than there are.
+
+3. The rule (now in choose_layout), with its constants swept around the chosen values
+   (busy threads 32768, min products 64 at first, column-lane cap 32, rows lanes = k / 4):
+adaptive default  : N256=7.0 N1024=32.4 N4096=218.4 T256=7.1 T1024=22.7 T4096=198.8 Ntall=45.0 Ttall=63.4 Nwide=51.7 Twide=33.5 Nrow=47.0
+busy=16384 : N256=6.8 N1024=32.3 N4096=218.3 T256=15.0 T1024=26.1 T4096=363.1 Ntall=44.8 Ttall=83.0 Nwide=76.2 Twide=30.0 Nrow=48.0
+busy=65536 : N256=6.9 N1024=32.5 N4096=218.0 T256=15.0 T1024=22.7 T4096=238.2 Ntall=44.8 Ttall=64.0 Nwide=51.6 Twide=32.2 Nrow=48.1
+busy=131072 : N256=6.9 N1024=32.4 N4096=217.7 T256=7.2 T1024=29.5 T4096=405.1 Ntall=44.0 Ttall=64.9 Nwide=51.7 Twide=39.6 Nrow=47.6
+minp=8 : N256=6.9 N1024=31.8 N4096=217.6 T256=14.4 T1024=22.6 T4096=199.6 Ntall=44.6 Ttall=64.9 Nwide=51.7 Twide=34.4 Nrow=39.5
+minp=16 : N256=7.0 N1024=32.5 N4096=218.6 T256=15.0 T1024=29.6 T4096=199.3 Ntall=44.5 Ttall=64.6 Nwide=51.8 Twide=30.3 Nrow=42.4
+minp=32 : N256=6.6 N1024=32.0 N4096=218.3 T256=15.0 T1024=29.6 T4096=200.0 Ntall=44.5 Ttall=63.6 Nwide=50.5 Twide=29.9 Nrow=40.0
+minp=128 : N256=6.8 N1024=31.8 N4096=218.7 T256=14.5 T1024=21.4 T4096=198.4 Ntall=44.5 Ttall=83.2 Nwide=77.7 Twide=30.0 Nrow=76.8
+colcap=8 : N256=7.0 N1024=32.2 N4096=218.8 T256=19.7 T1024=37.5 T4096=197.6 Ntall=44.8 Ttall=52.1 Nwide=51.5 Twide=30.4 Nrow=47.6
+colcap=16 : N256=7.0 N1024=32.2 N4096=217.5 T256=15.1 T1024=30.4 T4096=200.0 Ntall=45.0 Ttall=52.0 Nwide=52.2 Twide=30.3 Nrow=48.1
+colcap=64 : N256=7.0 N1024=32.4 N4096=219.1 T256=15.0 T1024=28.5 T4096=198.8 Ntall=44.4 Ttall=60.1 Nwide=51.5 Twide=30.3 Nrow=48.3
+rowdiv=2 : N256=6.6 N1024=32.4 N4096=218.7 T256=14.4 T1024=28.4 T4096=199.7 Ntall=66.0 Ttall=64.7 Nwide=51.6 Twide=30.2 Nrow=48.4
+rowdiv=8 : N256=7.7 N1024=35.5 N4096=218.3 T256=15.0 T1024=21.6 T4096=198.6 Ntall=51.3 Ttall=64.5 Nwide=51.6 Twide=29.8 Nrow=48.0
+adaptive again    : N256=6.8 N1024=32.2 N4096=218.0 T256=15.1 T1024=29.5 T4096=198.3 Ntall=44.5 Ttall=65.0 Nwide=52.0 Twide=30.1 Nrow=47.8
+
+   T256 alternates between about 7 and 15 us, and T1024 between about 22 and 30 us, from one run
+   of the program to the next with the same settings ("adaptive default" vs "adaptive again"):
+   run-to-run noise at this size, not an effect of the knobs. Chosen: busy 32768, minp 32
+   (Nrow 47 -> 40), column cap 32, rows lanes k / 4.
+
+4. Unrolled loop (kept) against a plain loop, with the chosen rule and minp 32, three runs:
+simple loop  : N256=6.8 N1024=32.8 N4096=224.2 T256=7.3 T1024=26.9 T4096=212.3 Ntall=45.4 Ttall=66.0 Nwide=50.4 Twide=31.0 Nrow=39.3
+simple loop  : N256=6.8 N1024=32.0 N4096=224.6 T256=7.5 T1024=25.4 T4096=214.9 Ntall=45.9 Ttall=65.9 Nwide=51.8 Twide=31.2 Nrow=34.4
+simple loop  : N256=6.9 N1024=32.7 N4096=223.6 T256=14.4 T1024=26.0 T4096=213.8 Ntall=45.6 Ttall=65.8 Nwide=52.6 Twide=31.2 Nrow=37.8
+   The unrolled loop is 3% (N4096) to 7% (T4096) faster on the large shapes, where bandwidth matters;
+   the plain loop is slightly faster on the single row (35-39 against 40 us).

@@ -34,7 +34,7 @@ i7-10510U laptop has not been measured yet. OpenBLAS is the prebuilt 0.3.34 x64 
 | 19 | Approaches measured and rejected | Tiles per thread re-swept for strategy 4; masked edge tiles considered | 16 tiles stays best; partial edge tiles cost at most 2% (n = 1025, 2047), not worth a kernel |
 | 20 | Manual unrolling and broadcast placement in the 6x16 kernel | 8 new variants (unrolled x2/x4, broadcasts pipelined one row ahead in the 16th register, with and without a compiler fence), a kernel-only benchmark, assembly of each | The default kernel already runs at 97.7% of the core's FMA peak by itself. Unrolling without a fence spills (64-75% of peak); with the fence it is spill-free but equal (98.0%, noise); pipelining costs ~1%. Default unchanged |
 | 21 | Prefetching, second round (write-intent C prefetch now the default) | 6 kernel prefetch modes, 4 between-tile modes, prefetch in the B packer; also fixed `gemm_tune_benchmark` (variants started from a blank configuration, not the defaults) | PREFETCHW of the C tile before the depth loop: 0 to +3.5% (n = 1024, 12 threads: 914 -> 942 GFLOP/s), never more than 0.7% behind. B prefetch, next-tile and next-A-panel prefetch: no gain or worse |
-| 22 | Own thread pool instead of the OpenMP region (now the default) | `thread_pool.hpp/.cpp`: persistent workers that spin for 2 ms after a call and then sleep, each on its own condition variable; workers outside the current team sleep at once; a spin barrier. OpenMP stays as the fallback for nested and concurrent calls | n = 512 on 12 threads 802 -> 940 GFLOP/s (+17%), n = 1024 +3% (and +34% after idle time); small rectangular products up to 2x (mlp 784->512, batch 64: 329 -> 663) |
+| 22 | Own thread pool instead of the OpenMP region (now the default) | `thread_pool.hpp/.cpp`: persistent workers that spin for 2 ms (50 ms since section 33) after a call and then sleep, each on its own condition variable; workers outside the current team sleep at once; a spin barrier. OpenMP stays as the fallback for nested and concurrent calls | n = 512 on 12 threads 802 -> 940 GFLOP/s (+17%), n = 1024 +3% (and +34% after idle time); small rectangular products up to 2x (mlp 784->512, batch 64: 329 -> 663) |
 | 23 | Neural-network shapes: benchmark and private B packing | `gemm_shapes_openblas_benchmark` (21 products a network makes); for products with few rows each thread packs a few B panels into its own L2-sized buffer and uses them at once, instead of writing all of packed B through L3 or memory; the packer prefetches 8 rows ahead | m = 32, n = k = 4096: 173 -> 430 GFLOP/s (OpenBLAS 389); logits 64x32000x768: 255 -> 629; one thread 64 -> 86. The three shapes that lost to OpenBLAS (0.43x, 0.69x, 0.85x) now win |
 | 24 | One row (batch 1) without packing; pinning from 4M multiply-adds | `row_times_matrix`: B read in place, four rows per pass, threads split the columns | mlp 784->512 at batch 1: 8 -> 38 GFLOP/s (12x OpenBLAS); 784x512x16 on 12 threads 124 -> 271. All 21 shapes ahead of OpenBLAS, geometric mean 1.88x; square sizes 42 of 42 |
 | 25 | Balance: equal column blocks, static tiles, finer row tiles, more threads for small products, a caller that shares a worker's core | `balanced_nc`; `static_items` (each thread owns a fixed run of the tiles); `fine_rows`; `min_macs_per_thread` 256K; `pool_run` can leave out the worker on the caller's core; `thread_pool_benchmark`; first run at n = 8192; 4 input-gradient shapes | n = 8192 on one thread 87 -> 107 GFLOP/s (was 0.83x OpenBLAS). 32x4096x4096 430 -> 455-540; weight gradients 872 -> 1052 and 271 -> 478; attention scores 145 -> 241; conv 196 px 702 -> 952; n = 256 on 12 threads 593 -> 746. 25 of 25 shapes ahead (geometric mean 1.94x), squares 49 of 49 up to n = 8192 |
@@ -1521,6 +1521,218 @@ Notes on these results:
 sizes and thread counts (`docs/plan/MATMUL_PORTING.md`). A result that wins on most shapes of one
 kind of CPU becomes a default there, behind a condition that is false on the 5900X.
 
+### 32. The M3 Pro's first run, and what it changed
+
+Bakir ran the NEON kernel on his Apple M3 Pro (5 performance + 6 efficiency cores) on
+2026-12-02: `docs/benchmarks/bakir-m3pro-2026-12-02.md`, tuner file
+`docs/benchmarks/tuning/bakir-m3pro-2026-12-02.txt`. It was one run, on battery.
+
+| | Geometric mean over the 25 shapes |
+|---|---|
+| NEON vs the plain loops it replaced | **2.87x** |
+| Against OpenBLAS 0.3.34 | **0.98x** (ahead on 16 of 25; 1.07-1.64x on every large product) |
+| Against Accelerate (AMX units, not NEON) | 0.45x |
+
+- **The kernel itself is fine.** One thread reaches 120-127 GFLOP/s on large products, about 95%
+  of the ~130 GFLOP/s P-core peak, level with OpenBLAS.
+- **11 threads beat 5 on every large product** (646 against 421-432 at 256 x 4096 x 4096). So the
+  efficiency cores help even with an equal split, and the tuner never preferred 5. A weighted
+  split is not urgent.
+- **The losses were the two special paths, which ARM did not have.** One row, 1 x 512 x 784, ran at
+  1-2 GFLOP/s (0.50x the old loops, 0.22x OpenBLAS). The 10-class head, 64 x 10 x 512, ran at
+  7 GFLOP/s (0.58x). Both went through packing for a tile that is mostly empty.
+- **Small products measured 3-4x lower in the shapes benchmark than in the tuner.** For
+  example, 64 x 512 x 784 on 5 threads: 85-97 GFLOP/s against 394. Even one thread is affected
+  (27-31 GFLOP/s, against 120 on large products). The likely cause is the benchmark's 300 ms pause
+  before each library. An idle Apple core drops its clock and takes tens of milliseconds to come
+  back, longer than a small product is timed (7 samples of 2 ms). Large products run for seconds,
+  so they are not affected. Not yet confirmed on the M3.
+
+**Changes (2026-12-05).**
+
+1. **NEON one-row and narrow paths** (`gemm_special_neon.hpp`): `row_times_matrix`,
+   `row_times_packed` (12-column panels) and the dot-product narrow path, all ports of the AVX2
+   ones.
+   - The narrow path takes 4 rows x 6 columns: 24 accumulators of the 32 registers.
+   - The compiled loop (clang, aarch64) has 24 `fmla` and 5 loads per 4 depth steps, with no
+     spills.
+   - Checked against a float64 reference with an x86 emulation of the intrinsics: every shape of
+     the test lists, strided A, transposed B, depth cut into blocks.
+   - The macOS CI job runs `gemm_packed_test` on them. **Not timed on ARM yet.**
+   - x86 code is unchanged except the renamed guard (`avx2_paths` -> `special_paths`,
+     `NR == 16` -> `NR == row_packed_nr`).
+2. **One-row thread count, all CPUs.** One row does one multiply-add per float of B it reads, so
+   its time is reading B. The multiply-add rule gave 1 x 512 x 784 one thread (0.4M
+   multiply-adds), and the one-row path then took at most n / 256 threads. Now it takes one thread
+   per 128 KB of B and at least 32 columns per thread, one per core.
+   - The 5900X, `shape=` A/B of the old exe against the new, alternated 5 times at 12 threads.
+     Medians are in GFLOP/s, with the range in brackets:
+
+     | Shape | Old | New |
+     |---|---|---|
+     | 1 x 512 x 784 | 39 (38-39) | 48 (41-124) |
+     | 1 x 1024 x 1024 | 75 (62-79) | 104 (54-110) |
+     | 1 x 768 x 3072 | 66 (56-67) | 70 (59-108) |
+     | 1 x 4096 x 4096, 1 x 32000 x 768 | level (memory-bound) | level |
+
+   - **The new numbers are bimodal:** about 45 or about 110 for the same call. B (1.6-4 MB) fits in
+     the L2s of 12 cores together, so when each thread meets its columns of B in its own L2 again,
+     the product runs from L2; when it does not, from L3. The low mode is still at or above the old
+     number.
+   - The second thread of a core was tried and dropped. 1 x 1024 x 1024 on 24 threads ran at
+     49-63 GFLOP/s, against 54-104 on 12.
+3. **`warm=` in the shapes benchmark:** milliseconds of calls after the pause, before timing.
+   The default is 100 on macOS and 0 elsewhere, so 5900X numbers are unchanged. The header prints
+   both the pause and the warm-up.
+
+**Still open on ARM:** vectorized packers (plan step 5c); a rerun on mains power with the warm-up,
+which should show the real small-product numbers; the tuner again with `retune=1`.
+
+### 33. Where the threads wait, and calls after idle time (pool spin 2 ms -> 50 ms)
+
+**Why.** AMD uProf (2026-11-18, `docs/worklog/asja-18-11-2026.md`) put 14% of the time of 2048³ on
+24 threads in `pool_barrier`. That raised the question of whether the threads wait for each other
+(uneven work) and whether a better split would win it back.
+
+**Per-thread breakdown** (`gemm_thread_benchmark sizes=2048 parallel=4,5 pool=1 pin=1 rounds=7`,
+2026-12-05). Waiting is wall time minus the packing and kernel time of the average thread:
+
+| Threads | GFLOP/s, back to back | Kernel per thread | Packing | Waiting |
+|---|---|---|---|---|
+| 6 (unpinned) | 590 | 27.0 ms | 1.3 ms | 3.5% |
+| 12 | 1110 | 13.8 ms | 0.9 ms | 3.3% |
+| 24, strategy 5 | 1132 | 13.1 ms | 1.1 ms | 2.2% |
+
+- **The threads hardly wait: 2-5%.** The 14% in uProf is not uneven work. The most likely
+  explanation is that uProf counted the spinning between the calls of its loop, and the second
+  thread of a core spinning beside its working sibling. A better split could win at most about 3%.
+- **One outlier,** strategy 4 on 24 threads (31% warm, 52% cold, 997 GFLOP/s), did not appear for
+  strategy 5 or in the unpinned run. Probably one noisy sample.
+
+**Calls after idle time were the real loss.** These are the same calls after 5 ms of idle:
+
+| Threads | Back to back | After 5 ms idle | Kernel per thread after idle |
+|---|---|---|---|
+| 12 | 1110 | 873 (-21%) | 13.8 -> 16.8 ms |
+| 24 | 1132 | 695-736 (-35 to -39%) | 13.1 -> 21.9 ms |
+
+The kernel itself runs slower after idle; the threads do not wait more.
+
+**The cause: the pool's workers slept, and their cores went idle.** Workers spun for 2 ms after a
+call, then slept (section 22, never tuned). With a 10 ms spin the slowdown disappears completely:
+12 threads 854 -> 1108, 24 threads 728 -> 1140.
+
+A new program, `pool_spin_benchmark`, models a program's loop: a product, then something else, for
+several spin values. The product is 2048³ at 24 threads, through `mf::matmul`, in GFLOP/s.
+
+| Between products | Spin 2 ms | 10 ms | 50 ms | 200 ms |
+|---|---|---|---|---|
+| nothing | 965 | 959 | 962 | 956 |
+| relu + add over C (OpenMP ops) | 947 (4.47 ms) | 949 (4.42) | 952 (4.61) | 946 (4.89) |
+| 1-20 ms of single-threaded work on the caller | 952-960 | 950-964 | 958-961 | 960-963 |
+| idle ~10-14 ms (`sleep(1 ms)` on Windows) | **784-794** | 961-964 | 957-959 | 943-961 |
+| idle ~29 ms | **885** | 942 | 959 | 950 |
+| idle 60-110 ms | 957-960 | 945-954 | 950-957 | 953-958 |
+
+- **The loss needs the whole machine to go idle.** Single-threaded work on the caller keeps it
+  away even when the workers are asleep.
+- **It only hits idle gaps of about 3-30 ms.** Longer gaps are fine even at 2 ms. This fits power
+  states that cost most when a call lands while the chip is entering them. It is not the wake-up
+  of the threads.
+- **512 x 3072 x 768** showed no idle loss at either spin value.
+
+**conv2d** (`conv2d_benchmark --pauses=1,3,10 --spin-us=2000` against `50000`, ResNet-18/50 shapes,
+batch 1 and 32, 12 and 24 threads, two alternated runs). These runs used a build with an
+uncommitted edit to `conv2d.cpp`; it was the same build for both spin values.
+
+- **After a pause, up to 2x faster.** Forward at batch 32 after 10 ms idle went from 360-400 to
+  800-890 GFLOP/s (layer1, layer3, conv1). Batch-1 backward after 3-10 ms idle went from 255-290
+  to 550-570 (layer1).
+- **Back to back at batch 1, 1.1-1.6x faster** on the layers whose call has several parallel steps
+  (layer3 and layer4 forward: 396 -> 583, 314 -> 495). The gaps inside one call were long enough for
+  the workers to sleep.
+- **Nothing got clearly slower.** The worst cells were -2%, all batch-32 backward on 24 threads
+  (345 against 354). One single -6% cell did not repeat.
+
+**Change: the default spin is now 50 ms** (`thread_pool.cpp`; `set_pool_spin_us` still overrides
+it). MKL and the OpenMP runtimes spin 200 ms by default. After the change, `gemm_thread_benchmark`
+at 2048: 12 threads 1112 back to back, 1117 after idle; 24 threads 1150 and 1120. Before, after idle
+was 873 and 695-736.
+
+**What it costs.** After the last call, the team's workers keep their cores busy for 50 ms (they
+give the core away every 20 microseconds). That is more power on a laptop between calls, and less
+CPU for other programs in that window. Workers outside the last team still sleep at once, so a
+smaller team does not run next to spinning workers.
+
+**Found along the way: a fresh output buffer costs up to 3x.** `mf::matmul` on 512 x 3072 x 768
+ran at 365 GFLOP/s, against 1158 for the kernel into a reused buffer. The kernel called directly:
+
+| Product | Output reused | Output fresh from `new` |
+|---|---|---|
+| 512 x 3072 x 768 | 1158 | 398 |
+| 2048³ | 1171 | 1042 |
+| 64 x 512 x 784 (128 KB output) | 613 | 604 |
+
+- Windows hands out large blocks fresh from the OS and takes them back on free. The 24 threads then
+  page-fault into the new output at the same time, which costs about 4 ms on a 2 ms product.
+- A single-threaded memset of the same 6 MB costs only 0.6 ms more when the memory is fresh, so it
+  is the concurrent faults that cost.
+- Every op that returns a large tensor pays this, not only matmul. The fix would be a CPU allocator
+  that keeps freed large blocks for reuse. That changes how much memory the library holds, so it is
+  an open item, not done. (Done in section 34.)
+
+### 34. Freed large CPU buffers kept for reuse
+
+**Why.** See the end of section 33. On Windows a large block comes fresh from the system on every
+allocation, and the threads of a parallel kernel then page-fault into the new output at the same
+time. Through `mf::matmul` this cost up to 3x.
+
+**What.** `src/backends/cpu/buffer_cache.hpp/.cpp`, used by every CPU tensor (`CpuBuffer` in
+`backend.cpp`):
+
+- Blocks of 256 KB and up are rounded to a size class (at most 1/8 larger). When freed, they go
+  into a list per class instead of back to the system.
+- An allocation takes the most recently freed block of its class.
+- The cache holds at most a limit: the smaller of 1 GB and a quarter of physical memory, or
+  `MENSURFLOW_CPU_CACHE_MB` (0 turns it off). Past the limit, the least recently freed blocks
+  go back first. `set_buffer_cache_limit` and `release_buffer_cache` change it at run time.
+- Smaller blocks use the heap as before; the heap already reuses them.
+- Reused memory is not cleared. `Tensor::empty` never promised cleared memory, and all tests pass.
+
+**Measured** (2026-12-05, 5900X, 24 threads, `pool_spin_benchmark` through `mf::matmul`,
+`MENSURFLOW_CPU_CACHE_MB=0` against the default, two alternated runs, GFLOP/s):
+
+| Product | Cache off | Cache on |
+|---|---|---|
+| 512 x 3072 x 768 | 106-364 | 1196 (the kernel alone: 1158) |
+| 2048³ | 914-961 | 1068-1161 |
+| 256 x 4096 x 4096 | 754-768 | 1037-1046 |
+| 64 x 512 x 784 (128 KB output, below the cache) | 673 | 669-673 |
+
+The elementwise ops gain more than the product. In `relu` + `add` over the output, both outputs
+are fresh too:
+
+- 512 x 3072: 2.2-2.3 ms -> 0.31-0.34 ms (7x);
+- 2048 x 2048: 4.7-5.1 ms -> 2.4 ms;
+- 256 x 4096: 2.2 ms -> 0.39 ms.
+
+Every op that returns a large tensor gains the same way. That includes conv, pooling and the
+backward pass, though none of those has been timed through the API yet.
+
+**Cost.** Up to the limit (1 GB on this machine) of freed memory stays with the process. A network
+reuses the same few sizes, so in practice the cache holds about one step's worth of temporaries.
+
+**Tests.** `buffer_cache_test`:
+
+- reuse by size class, most recent block first;
+- small blocks bypass the cache;
+- the limit is kept, lowering it gives blocks back, and 0 turns the cache off;
+- 6 threads allocating and freeing at once;
+- a product repeated on recycled outputs gives identical results.
+
+Built for macOS and Linux with Zig. Not timed on Linux, where glibc's allocator behaves
+differently.
+
 ## Where we stand against OpenBLAS (Ryzen 9 5900X, latest run, default settings)
 
 `matmul_openblas_benchmark 128 256 512 1024 2048 4096 8192`, OpenBLAS 0.3.34, after section 25
@@ -1629,7 +1841,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | Item | Why |
 |---|---|
 | Threaded efficiency (85-89% of the 1333 GFLOP/s chip peak at n = 2048-4096; level with OpenBLAS at n = 2048 on 4-8 threads) | Overlapped packing and multi-panel `pack_b` are done (sections 16, 18). Left: the micro-kernel runs at about 94% of peak under 12 threads against 97% under 6, and 1.4-3% barrier wait remains |
-| The slowdown of calls after idle time (sections 14, 16) | Now the largest loss: n = 2560-3072 at 12-24 threads lose up to 20% in the median and after-idle modes against back to back. Only with both chiplets, grows with the packing buffers, not cross-chiplet panel sharing, not clock ramp-up. Next test: BIOS "DF C-states" off (the user's decision, it changes idle power) |
+| The slowdown of calls after idle time (sections 14, 16, 33) | Mostly fixed in section 33: the pool's workers now spin 50 ms instead of 2 ms, and 2048 after 5 ms idle is level with back to back. Left: idle gaps longer than 50 ms whose call lands in the bad window (not seen at 60-110 ms gaps); the size dependence of sections 14 and 16 (n = 2560-3072) has not been rechecked with the new spin. BIOS "DF C-states" off is still untested (the user's decision, it changes idle power) |
+| Fresh output buffers (sections 33, 34) | Fixed on Windows by the buffer cache (section 34). Left: time conv and a whole training step through the API with and without it, and measure on Linux and macOS |
 | Strategy 5 at n = 1024 | Much faster back to back (1054-1088) but erratic in the other modes; if the slowdown above is fixed, the chiplet split may pay off at larger sizes too |
 | Linux timings and the i7 laptop | The Linux pinning code (sysfs topology, `pthread_setaffinity_np`) compiles and passes `affinity_test` and `gemm_packed_test` on the GitHub Ubuntu runner, but nothing has been timed on Linux; the i7 (4 cores, 8 threads, 256 KB L2) has no threaded measurements, and its small-L2 defaults are untested |
 | Quiet-machine repeat runs | All numbers here are single runs; OpenBLAS at 24 threads varies by up to 40% |
@@ -1640,8 +1853,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | Repeat the reference comparison on a quiet machine, on other hardware, and with oneDNN, BLIS and LIBXSMM | Section 27 is one noisy run on one two-chiplet processor. Before any claim outside this machine: repeat runs, an EPYC and an Intel machine, the square-matrix table with MKL and AOCL-BLIS, and the libraries a framework actually calls for these shapes (oneDNN) |
 | 2 to 5 rows | 2 to 5 rows fill only part of the 6 rows of the tile (4 x 512 x 784: 31 GFLOP/s on one thread). A multi-row version of `row_times_matrix` would help. Narrow outputs (n below 16) are done (section 28), except with an A that is not contiguous along the depth |
 | Thread count for small products | Now 256K multiply-adds per thread, at most half the B panels below 4M, one chiplet split from 4M, caller pinned from 12M. These limits were set on a handful of shapes each; cubes of 96-200 and depths of 8-32 are still uneven (160 x 160 x 160: 286-378 on 12 threads, 315 on 4) |
-| Time the NEON and AVX-512 kernels (section 30) | Neither has run on real hardware for speed. On the M3 Pro: `gemm_shapes_openblas_benchmark` against Accelerate (not wired in yet), then a block-size sweep. Then vectorized ARM packers, a weighted split for performance and efficiency cores, and NEON versions of the one-row and narrow paths. AVX-512 needs a rented machine (Zen 4/5 or a Xeon), a 12-row A packer, and a comparison against `MENSURFLOW_GEMM_NO_AVX512=1` |
-| Thread counts for one-row, narrow and small products (section 31) | The tuner found 1.39-1.48x on batch 1 and on the 10-class head with 12 threads instead of the 1-2 the rules give, and 1.10-1.20x on batch 16-32. Check by alternated A/B with `shape=` and a forced team, then loosen the rules (at least 256 columns per thread for one row, `m / 32` for narrow outputs, `min_macs_per_thread`). Recheck the 1.73x of 784 x 512 x 16 on 24 threads, probably a noisy default. Maybe add the layout of the operands to the tuner's key |
+| ARM after the first M3 Pro run (section 32) | NEON one-row and narrow paths are written but not timed. Next on the M3: rerun the shapes benchmark plugged in (with the new warm-up) to confirm the small-product numbers, then NEON packers (A in 8-row, B in 12-column panels). Block sizes and the P/E split showed no gain in the tuner. AVX-512 still needs a rented machine (Zen 4/5 or a Xeon), a 12-row A packer, and a comparison against `MENSURFLOW_GEMM_NO_AVX512=1` |
+| Thread counts for narrow and small products (section 31) | One row is done (section 32). Left: the 10-class head (the tuner found 1.48x with 6-12 threads; the narrow path needs `m / 32`) and batch 16-32 (1.10-1.20x). Check by alternated A/B with `shape=`, then loosen `m / 32` and `min_macs_per_thread`. Recheck the 1.73x of 784 x 512 x 16 on 24 threads, probably a noisy default. Maybe add the layout of the operands to the tuner's key. The one-row speed is bimodal (B in the L2s or not, section 32) |
 | Fuse alpha and beta into the kernel (probably another time) | `gemm` applies alpha and beta as separate elementwise passes over C (`mul`, `scal`, `add`, each a full read and write plus a temporary). Fusing them into the micro-kernel's C update (scale the accumulators by alpha, add beta times the old C when storing) would remove those passes and temporaries. Estimated cost of the passes at n = 2048 (not measured): about 4 ms on top of a 16 ms product with both alpha and beta, about 1 ms with alpha only, and several times the product when k is small. It only matters for `gemm` calls with alpha other than 1 or beta other than 0; `matmul` and the backward pass are unaffected. Decided to postpone until such calls are on a hot path; measure `gemm` against `matmul` first |
 
 ## Files
@@ -1651,6 +1864,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | `src/backends/cpu/ops/gemm/gemm_packed.hpp`, `.cpp` | The kernel, packing, threading, CPU detection and block sizes |
 | `src/backends/cpu/ops/gemm/gemm_kernel_avx512.hpp` | The 12 x 32 AVX-512 micro-kernel (section 30) |
 | `src/backends/cpu/ops/gemm/gemm_kernel_neon.hpp` | The 8 x 12 NEON micro-kernel for 64-bit ARM (section 30) |
+| `src/backends/cpu/ops/gemm/gemm_special_neon.hpp` | NEON one-row and narrow-output paths (section 32) |
+| `docs/benchmarks/bakir-m3pro-2026-12-02.md` | First M3 Pro run: old vs NEON vs OpenBLAS vs Accelerate, tuner summary |
 | `src/backends/cpu/backend.cpp` | Selects the packed kernel for `matmul` |
 | `src/backends/cpu/ops/gemm/gemm_pack.hpp` | Scalar and AVX2 packing, including the strided layouts |
 | `src/ops/blas.cpp`, `src/backends/cpu/backend.cpp` | `matmul` passes strided CPU views on without a copy |
@@ -1673,6 +1888,8 @@ n = 4096 (89%, before: about 1142; up to 1228 back to back in the thread benchma
 | `benchmarks/blas/gemm_shapes_tune_benchmark.cpp`, `gemm_shapes.hpp` | The auto-tuner on the 25 shapes (section 31); the shared shape list |
 | `docs/benchmarks/tuning/` | The tuner's results files, one per machine and date |
 | `benchmarks/blas/thread_pool_benchmark.cpp` | What a pool team costs: an empty call, a barrier, a call with fixed work, per team size |
+| `src/backends/cpu/buffer_cache.hpp`, `.cpp` | Freed large CPU buffers kept for reuse (section 34); test `tests/core/buffer_cache_test.cpp` |
+| `benchmarks/blas/pool_spin_benchmark.cpp` | A product followed by elementwise ops, caller work or idle time, per pool spin value (section 33) |
 | `CMakeLists.txt`, `docs/BENCHMARKING.md` | Build options and how to run the comparison |
 
 ## Design references

@@ -234,8 +234,9 @@ void test_api(Device device) {
 
         // Auto runs on the CPU (copying from a GPU and back); on the CPU also try it explicitly.
         for (const Execution execution : {Execution::Auto, on}) {
-            if (execution != Execution::Auto && device.type != DeviceType::CPU) {
-                continue; // no GPU kernel yet; checked in test_errors
+            if (execution != Execution::Auto && device.type != DeviceType::CPU &&
+                device.type != DeviceType::CUDA && device.type != DeviceType::Vulkan) {
+                continue; // other GPU backends still have no batched GEMM
             }
             const Tensor out = gemm_strided_batched(ta, tb, t.alpha, has_c ? &tc : nullptr, t.beta,
                                                     t.transpose_a, t.transpose_b, execution);
@@ -308,12 +309,14 @@ void test_errors() {
             continue;
         }
         test::require_throws<E>([&] { gemm_strided_batched(a, b.to(device)); }, "mixed devices");
-        test::require_throws<std::runtime_error>(
-            [&] {
-                gemm_strided_batched(a.to(device), b.to(device), 1.0f, nullptr, 0.0f, false, false,
-                                     Execution::GPU);
-            },
-            "no GPU kernel yet");
+        if (device.type != DeviceType::CUDA && device.type != DeviceType::Vulkan) {
+            test::require_throws<std::runtime_error>(
+                [&] {
+                    gemm_strided_batched(a.to(device), b.to(device), 1.0f, nullptr, 0.0f, false, false,
+                                         Execution::GPU);
+                },
+                "no GPU kernel yet");
+        }
     }
 }
 
@@ -321,6 +324,9 @@ void test_errors() {
 
 int main() {
     return test::run("gemm_batched_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         test_kernels();
         for (Device device : list_devices()) {
             test_api(device);

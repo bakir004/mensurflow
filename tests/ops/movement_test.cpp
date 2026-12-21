@@ -257,6 +257,9 @@ void test_pad_edges() {
 
 int main() {
     return test::run("movement_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         test_concat_kernel();
         test_pad_kernel();
         for (Device device : list_devices()) {

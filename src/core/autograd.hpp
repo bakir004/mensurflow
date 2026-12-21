@@ -54,5 +54,12 @@ Tensor reduce_gradient(const Tensor& gradient, const Shape& target_shape);
 Tensor view_gradient(const Tensor& gradient, const Shape& parent_shape, std::int64_t view_offset,
                      const Strides& view_strides);
 
+// The gradient of a view that may read an element more than once (as_strided): a float32 tensor of
+// n elements, zero except where the view reads, where the view's gradient is added (in row-major
+// order of the view, so repeated elements add up the same way at every thread count).
+// view_offset and view_strides place the view in those n elements.
+Tensor strided_gradient(const Tensor& gradient, std::int64_t n, std::int64_t view_offset,
+                        const Strides& view_strides);
+
 } // namespace autograd
 } // namespace mensurflow::detail

@@ -1,148 +1,263 @@
 # Observability
 
-A dashboard for mensurflow's kernels: run any public op on any device, sweep sizes, see a trace of every kernel
-call, and keep a history of the results. Everything lives in this folder; the library itself only has the
-tracing macro.
+A dashboard for mensurflow's kernels, shared by the team (Aldin, Asja, Bakir, Tarik, Vedad):
+- run any kernel every way it is implemented;
+- trace demo programs;
+- race both against PyTorch;
+- auto-tune the kernels that have settings.
 
-## What is in the library
-
-- `include/mensurflow/trace.hpp`: the `MENSURFLOW_TRACE(...)` macro and a hook pointer. With
-  `MENSURFLOW_ENABLE_TRACING` defined, the macro opens a span that ends with the enclosing scope and passes
-  one event (op name, device, dtype, input and output shapes, start and end time) to the hook. Without it the
-  macro expands to nothing and its arguments are not evaluated.
-- One-line `MENSURFLOW_TRACE(...)` spans at the points where a call spends its time:
-  - `detail::dispatch()` (`src/core/dispatcher.cpp`): one span for the dispatch, named after the op, and one
-    named `kernel` around the backend kernel call. Every public op in `src/ops` goes through `dispatch()`.
-  - `src/core/tensor.cpp`: `Tensor::empty` (allocation), `Tensor::to` (copy to another device),
-    `Tensor::copy_to_host`, `Tensor::from_host`, `Tensor::copy_from` and `Tensor::contiguous`.
-
-  Ops built on other kernels (for example `gemm` using the matmul kernel, or autograd's backward ops) show up
-  under the kernels they dispatch. `split` returns views and dispatches nothing, so it has no span.
-
-The library only creates events. It never stores, prints or sends them. To trace an op-level function by
-name, add `MENSURFLOW_TRACE(__func__, device, inputs, outputs);` at its start.
-
-## What is in this folder
-
-| file | what it does |
-|---|---|
-| `CMakeLists.txt` | the `MENSURFLOW_ENABLE_TRACING` option, the `observe` target, and `observe_scalar` (the runner linked to a copy of the library built without auto-vectorization) |
-| `trace_collector.hpp` | header-only collector: sets the hook, stores events, writes Chrome trace JSON |
-| `observe.cpp` | the runner: a table of every public op with input builders, timing and tracing; prints JSON |
-| `serve.py` | standard-library HTTP server: serves the page and runs `observe` for it |
-| `index.html` | the dashboard (no external scripts) |
-| `results/observe.db` | every result, stored by `serve.py` (created on first run, not committed) |
-| `results/tuning.txt` | the auto-tuner's results file for the dashboard's tunes ([format](../docs/AUTOTUNING.md#the-results-file), not committed) |
+Every result goes to the team's Neon Postgres database under the person who ran it and the machine it ran on, so
+everyone sees everyone's times. The library itself only has the tracing macro; everything else is in this folder.
 
 ## Run it
 
 ```sh
 cmake -S . -B build -DMENSURFLOW_ENABLE_TRACING=ON      # add -DOpenMP_ROOT=/opt/homebrew/opt/libomp on macOS
 cmake --build build --target observe observe_scalar
-python3 observability/serve.py                          # or --bin <path to observe> --port 8765
-# open http://localhost:8765
+
+python3 -m venv observability/.venv
+observability/.venv/bin/pip install -r observability/requirements.txt         # the database driver
+observability/.venv/bin/pip install -r observability/requirements-bench.txt   # optional: PyTorch, for Benchmarks
+observability/.venv/bin/python observability/serve.py --migrate                # once: create or update the tables
+observability/.venv/bin/python observability/serve.py                          # http://localhost:8765
 ```
 
-Tracing is off by default. Without it the dashboard still times everything, but the call breakdowns and the
-Programs page are empty. Turning it on adds about one atomic load per op call while no collector is attached.
+- **Database connection:** `serve.py` reads `DATABASE_URL` (pooled) and `DATABASE_URL_UNPOOLED` (direct, used by
+  `--migrate`) from the repository's `.env`, which `neon init` writes. `.env` is git-ignored: ask a teammate for
+  it, or run `neon init` with the project id.
+- **Without a database:** with no `.env`, no `psycopg`, or `--local`, results go to `results/local.db` on this
+  computer only. The pill at the top right says which store is in use.
+- **Your name:** choose yourself in the top bar once; the browser remembers it. `MENSURFLOW_USER=Asja` preselects
+  it. Every run is saved under that name.
 
-## Stored results
+## Files
 
-`serve.py` stores every result in `results/observe.db`, a SQLite file. Each row holds the time, the kind, the
-op, the device, and the full result as zlib-compressed JSON. The kinds are `run` (Kernels and Sweep cells,
-tagged with the tab and column), `call`, `program` and `tune`. When the page loads, it restores:
-- the Kernels cells: the latest result per op, column and size
-- the sweeps: the latest per op, column and execution
-- the last call breakdown
-- the last demo trace
-- the last autotune per op and device (the tuned settings themselves live in `results/tuning.txt`)
+| file | what it does |
+|---|---|
+| `observe.cpp` | the C++ runner: a table of every public op with input builders; `list`, `run`, `call`, `program`, `space`, `tune`; prints JSON |
+| `programs/*.cpp` | demo programs, one per file, registered with `MF_PROGRAM` (`programs/registry.hpp`); `programs/torch/<name>.py` is the PyTorch version of the same program |
+| `bench/torch_bench.py`, `bench/torch_ops.py` | the PyTorch runner and the table that maps each of our ops to its torch call with the same shapes |
+| `serve.py` | HTTP server (standard library): the job queue, Server-Sent Events, the API |
+| `store.py` | the database: Neon Postgres, or the local SQLite fallback, with the same methods |
+| `db/migrations/*.sql` | the schema, applied in order by `serve.py --migrate` |
+| `web/` | the page: `index.html`, `css/neon.css`, and one ES module per view in `js/` (no build step, no external scripts) |
+| `trace_collector.hpp` | header-only collector: sets the trace hook, stores events, writes Chrome trace JSON |
+| `CMakeLists.txt` | the `MENSURFLOW_ENABLE_TRACING` option, `observe`, and `observe_scalar` (linked to a copy of the library built without auto-vectorization) |
 
-*Clear history* empties the file. An older `results/history.jsonl` is imported once and renamed. To look at the
-data outside the dashboard:
+## The pages
+
+### Top bar
+
+The top bar holds everything shared by all pages:
+- **You:** who you are.
+- **Size:** small, medium or large. For example, matmul runs at N = 64, 256 or 1024, and elementwise ops at 16K,
+  1M or 16M elements.
+- **Threads:** `OMP_NUM_THREADS`; empty means all.
+- **Timing:**
+  - **Duration:** as many calls as fit in that many seconds.
+  - **Count:** exactly that many calls.
+
+  Either way the median is reported.
+- **Database pill:** which store is in use.
+
+The sidebar lists every kernel by group. A dot means an implementation exists on this machine:
+- blue: CPU
+- orange: Metal shaders
+- pink: MPSGraph
+- green: CUDA
+- red: Vulkan
+
+### Kernels
+
+There is one compact row per kernel:
+- **Kernel:** the name (shortened in the middle past 20 characters; hover for the full signature and comment) with
+  its description under it.
+- **CPU:** three lines:
+  - *seq*: one thread, built without auto-vectorization (`observe_scalar`);
+  - *SIMD*: one thread;
+  - *thr*: threaded SIMD.
+- **Metal, MPSGraph, CUDA, Vulkan:**
+  - A metal:0 result goes under MPSGraph for the ops the Metal backend runs through MPSGraph (dot, add, sub, mul,
+    div), and under Metal for our own shaders.
+  - **Columns** hides or shows any column.
+  - "—" means not implemented; "n/a" means this machine has no such device.
+
+Every cell, every row (all ways of one kernel), every group and *Run all* has a ▶ button. Runs go through a
+single queue (see below), and cells show a spinner until their result arrives.
+
+**Showing** picks whose times are shown: your latest, the team's best (with the person named), or any one person.
+
+Colours and marks:
+- **green:** the fastest way to run the kernel;
+- **amber:** more than 10% slower than the same person's previous run on the same machine;
+- **✕:** the GPU result differs from the CPU's (each GPU run is checked against the CPU on the same inputs).
+
+**Copy as Markdown** copies the table as you see it.
+
+### Kernel page (`#kernel/<name>`)
+
+- **Signature:** the call as `name(inputs ; tunable settings)`.
+  - The **blue** parameters are the user's: tensor shapes, scalars, and the call's key, for example `m=256 n=256
+    k=256`. Tuning results are stored per key.
+  - The **green** parameters are the kernel's settings: tile sizes, team size and so on, with their defaults. They
+    can be set by hand or found by the auto-tuner. Hover one to see the values the tuner tries.
+  - *Tunable on* switches between devices.
+- **Times:** each person's latest time per way of running the kernel at the current size. Hover a time for the
+  machine, the commit and the spread.
+- **History:** every run over time, yours or everyone's, one colour per way of running it.
+- **Auto-tune:**
+  - **Grid** measures every allowed point of the kernel's fixed value lists. Each tunable kernel declares the
+    values per setting, for example Metal tiles `8, 16, 32, 48, 64, 96, 128` (not only powers of two). *Binary
+    sampling* is the faster coordinate search.
+  - Every point is first checked against the default's result, then timed.
+  - The page shows:
+    - progress with an estimate of the time left;
+    - the default and best times and the speed-up;
+    - a **heatmap** of any two settings of a variant: each cell is the best time over the variant's other
+      settings;
+    - every measured point in order.
+  - When the search ends, the tuner times the chosen point again next to the default (confirmation rounds), and
+    that result is what is stored. The stored tune goes to the database and to `results/tuning.txt`, the file
+    the library reads.
+  - **Stored tunes** lists everyone's tunes of the kernel; click one to show it.
+
+### Programs
+
+- Pick a program from the dropdown, a device and iterations, then **Trace**.
+- The page shows:
+  - the timeline, with one lane per thread plus a GPU lane of the device's own timestamps on Vulkan;
+  - stats: wall time, time per iteration, kernel calls, bytes moved each way, dispatches per submit, host waiting
+    on the GPU, GPU busy, **GPU overlap** (the commands' GPU time over each batch's span: above 1.0× they ran
+    together), the result against the CPU, the program's data moves (explicit `Tensor::to` moves, implicit
+    moves, bytes) and any `ctx.metric(...)` the program reports;
+  - time by span;
+  - every event;
+  - the program's source. Hover a line to light up its spans, or a span to light up its line.
+- **Runs** lists everyone's stored runs of the program (with the trace); click one to reopen it.
+- **Open trace file** loads any file written by `TraceCollector::write()`; Perfetto and chrome://tracing open the
+  same files.
+
+**Adding a program.** Drop a file in `programs/` and rebuild `observe` (the folder is globbed, so cmake picks it
+up):
+
+```cpp
+#include "registry.hpp"
+using namespace mensurflow;
+
+MF_PROGRAM(two_layer, "x W1, relu, W2") {               // MF_PROGRAM_ON(id, "...", "vulkan") prefers a device
+    Tensor x = observe::random_tensor({256, 512}, 1, ctx.device);   // setup: not timed, not traced
+    Tensor w1 = observe::random_tensor({512, 512}, 2, ctx.device);
+    Tensor w2 = observe::random_tensor({512, 10}, 3, ctx.device);
+    ctx.begin();                                        // the trace and the clock start here
+    for (int i = 0; i < ctx.iterations; ++i) {
+        observe::wait_for(matmul(relu(matmul(x, w1, ctx.execution), ctx.execution), w2, ctx.execution));
+    }
+    ctx.end();                                          // ... and stop here
+    // ctx.check(max_abs_error, max_abs_value, elements) reports a result check, if the program has one
+    // ctx.metric("barriers saved", n) adds a stat card
+}
+```
+
+The inputs must be on the device the program runs on (or moved with `.to(ctx.device)`): ops never move
+data by themselves (`include/mensurflow/transfer.hpp`). `programs/explicit_branches.cpp` shows explicit
+moves and the GPU scheduler: four independent heads that the Vulkan stream records in two dependency
+levels, one barrier instead of seven (`docs/plan/SCHEDULING.md`). Run it with
+`MENSURFLOW_VULKAN_SCHEDULE=serial` in the server's environment to compare against a barrier per command.
+
+To race it against PyTorch, add `programs/torch/two_layer.py` with
+`def run(device, iterations, begin, end)` doing the same work. See `programs/torch/mlp.py`.
+
+### Benchmarks (ours against PyTorch)
+
+Pick a device pair: cpu:0 against torch cpu, metal:0 against mps, vulkan:0 against mps or cuda, and cuda:0
+against cuda. Each kernel row and each program with a PyTorch twin has a ▶.
+
+Both sides get the same machine, input shapes (f32), thread count (the Threads setting, or every hardware thread
+on both), warm-up and timing setting. Inputs are on the device before anything is timed. Two numbers are reported
+per side:
+
+| | ours | PyTorch |
+|---|---|---|
+| **kernel** (the headline) | the library's own spans. CPU: entering the op to returning (outermost spans; tracing builds). Vulkan: the GPU timestamps. Metal: the `kernel` span. | CPU: the profiler's time of the outermost `aten::` op per call (dispatcher entry to return; no Python or binding). MPS/CUDA: device events around back-to-back calls, divided by the calls. |
+| **wall** | one synchronized call: the op plus reading one element | one synchronized call from Python: the op plus `synchronize()` |
+
+Programs report time per iteration of the whole body between `begin()` and `end()`, untraced, with the device
+synchronized at both ends.
+
+## Runs, jobs and timing
+
+Every measurement is a job in one queue served by one worker thread, so two measurements never share the machine.
+The page follows each job over Server-Sent Events (`GET /api/jobs/<id>/events`). *Stop* cancels what is queued
+and ends the running process. The sidebar footer shows what is running.
+
+Timing works as follows:
+- **Before timing:** each size gets one warm-up call.
+- **Timed calls:** back to back, either for the Duration (as many as fit, at least one) or for the Count. Each
+  timed call reads one element of its result, which waits for a GPU to finish. The median is stored, along with
+  the mean, p10, p90 and minimum.
+- **After timing,** with tracing compiled in, 10 more calls run with the trace hook attached. They give:
+  - `kernel_ms`: the median of the `kernel` spans;
+  - `gpu_ms`: the median of the GPU timestamps, on Vulkan;
+  - `op_ms`: the median of the outermost spans.
+
+  The hook never runs during timed calls.
+
+## The database
+
+Tables (`db/migrations/001_init.sql`):
+- **`people`:** the five names.
+- **`machines`:** a hash of CPU, GPUs, OS and hostname, plus those fields.
+- **`measurements`:** one row per kernel, mode, person, machine, size and run. It holds:
+  - the times (ms per call) and sample count;
+  - the timing setting and threads;
+  - the check against the CPU;
+  - the git commit, and whether the tree was modified.
+- **`program_runs`:** with the gzip trace.
+- **`benchmarks`:** ours against PyTorch.
+- **`tune_runs`:** the full tune report.
+
+The view `latest_measurements` is the newest row per person, machine, kernel, mode and size, which is what the
+tables show. History reads every row.
+
+To look at the data directly:
 
 ```sh
-sqlite3 observability/results/observe.db "select datetime(time, 'unixepoch'), kind, op, device from results"
+set -a; . ./.env; set +a
+psql "$DATABASE_URL" -c "select p.name, kernel, mode, size_label, median_ms, created_at
+                         from latest_measurements l join people p on p.id = l.person_id order by kernel, mode"
 ```
 
-## Op descriptions
+To change the schema, add `db/migrations/002_<what>.sql` and run `serve.py --migrate`. Applied versions are
+recorded in `schema_migrations`.
 
-An op's description is the comment directly above its declaration in `include/mensurflow/ops/*.hpp`.
-`serve.py` reads those comments every time the page loads. Hover an op in the Kernels table to see the
-signature, the full comment and the file and line as a tooltip. The op's page shows the same at the top. To change a description, edit the
-header comment. A comment that applies to a whole section of a header is separated from the declarations by a
-blank line, so it isn't attached to the first one.
+## What is in the library
 
-## Pages
+- **Tracing macros.** `include/mensurflow/trace.hpp` has the `MENSURFLOW_TRACE(...)` macro and a hook pointer.
+  With `MENSURFLOW_ENABLE_TRACING` defined, the macro opens a span that ends with the enclosing scope and passes
+  one event to the hook: op name, device, dtype, shapes, start and end. Without it, the macro expands to nothing.
+- **Where the spans are:**
+  - `detail::dispatch()` has one span named after the op and one named `kernel` around the backend kernel;
+  - `Tensor::empty`, `to`, `copy_to_host`, `from_host`, `copy_from` and `contiguous` have their own spans;
+  - the Vulkan backend has `vk::` spans for data movement, and its GPU timestamps arrive as `gpu:` spans on a
+    lane of their own.
+- **Tuning hooks.** `TuneOptions::on_point` reports each measured point (the dashboard's live progress), and
+  `TuneOptions::space_only` reports each call's search space (`TunedCall::regions`) without measuring (the
+  signature and the heatmap axes).
 
-The sidebar holds the **Kernels / Programs / History** tabs, the settings that apply to every run (size,
-threads (`OMP_NUM_THREADS`), minimum time per size), and every op by group. Each op links to its own page. The
-address bar keeps the page (`#kernels`, `#programs`, `#history`, `#op/<name>`), so reloading or going back works.
-
-- **Kernels**: every op × every device at one size (small, medium or large), with median time and rate (GB/s
-  of inputs + output, or GFLOP/s for matrix products). The fastest device per op is marked, and cells without a
-  registered kernel are greyed out. Support is found by calling each op once at a tiny size on each device
-  when the page loads. Clicking an op opens its page. *Run all* goes through the whole matrix (or the filtered rows). Each group row (blas, elementwise,
-  reduction, ...) has *▶ run group* for every device and *▶ <device>* for one device. *Stop* cancels after the current
-  cell.
-- **Kernels, CPU columns**: the CPU has three columns, each kernel run three ways, plus the speedups between
-  them (SIMD gain = sequential / SIMD, thread gain = SIMD / threaded, total = sequential / threaded):
-  - *sequential*: 1 thread, `observe_scalar`. Same sources, compiled with `-fno-vectorize -fno-slp-vectorize`
-    (Clang) or `-fno-tree-vectorize` (GCC).
-  - *SIMD*: 1 thread, the normal build.
-  - *threaded SIMD*: the Threads setting (default all), the normal build. This is the plain cpu:0 result.
-
-  The thread count is set through `OMP_NUM_THREADS`, which every kernel (and the GEMM's own thread team) reads.
-  Hand-written intrinsics (the x86 AVX2 GEMM micro-kernel) and libc's `memcpy` stay vectorized even in the
-  sequential build. MSVC has no switch to turn auto-vectorization off, so there the sequential column is
-  unavailable. Gains are only shown when all three results are at the same size.
-- **Op page** (`#op/<name>`): everything about one op, in four sections:
-  - **Results**: the op's Kernels cells, one row each (the CPU three ways, then the other devices), with *Run
-    all*, *CPU (3 ways)*, *GPU devices* and *Stop*, and the SIMD, thread and total gains.
-  - **Sweep**, **Call breakdown** and **Autotune**, described in the next three items.
-
-  Each op keeps its own last sweep, call breakdown and autotune, so switching ops doesn't lose them.
-- **Sweep** (on the op page): chosen devices and sizes. The two single-thread CPU versions can be checked next to the
-  devices to plot all three versions against size. It shows rate and time charts, p10/median/p90, and the kernels
-  the call dispatched (from the trace). *Execution* can differ from where the data is: data on `cpu:0` with
-  `gpu` execution measures the copy-to-GPU-and-back path.
-- **Call breakdown** (on the op page): where the time of one call goes. The runner calls the op N times and wraps each call in its own
-  spans: `call` (from entering the op until the result can be read), `<op>()` (until the function returns)
-  and `read result` (waiting for the device). The library's spans sit inside them. The section shows one call as
-  a flame chart (the median call by default; any call can be picked), and a table of each step's *self time*
-  (its time minus the spans inside it) averaged over the calls. That separates argument checks and setup (the
-  op function's self time), dispatch, allocation, host-device copies, the kernel, and waiting for the result.
-  It also times the same calls with tracing detached, which shows the tracing overhead.
-- **Autotune** (on the op page): tunes the op for one device and size with `mf::Tuner` (`observe tune`). The
-  section first lists, per device, what the op's tunable kernel is keyed on (the *input parameters*, for
-  matmul `m, n, k`, plus the thread count on the CPU) and which *settings* it tunes. *Autotune* runs the op once,
-  checks every candidate setting against the default's result, times each one, and keeps the fastest in
-  `results/tuning.txt`; *Measure again* re-measures a call that is already stored. For each tuned call it shows:
-  the input parameters with their values, the tuned parameters next to their defaults (changed ones in green),
-  the call's and the whole op's time before and after, the search as a chart of every measured point in order
-  (coloured by kernel variant, hollow when timing stopped early) against the default, and slices of the time along
-  each argument through the best point. Below that, every stored result
-  for the op (all devices and machines in the file). With execution **auto** (the default here) it also chooses
-  the device for each `Execution::Auto` call and shows a *Device choice* panel: each device's time per call
-  including the copies there and back, the chosen one, and the speedup over the CPU; stored choices are listed too.
-  So far only `matmul` has tunable settings; every op can have its device chosen.
-- **Programs**: a timeline of kernel calls, one lane per thread, with totals per op. *Trace demo program* runs an
-  MLP training step (forward, backward, concat, pad, dropout) on the chosen device. *Open trace file* loads any
-  file written by `TraceCollector::write()`. The same files also open in chrome://tracing and in
-  https://ui.perfetto.dev.
-- **History**: every run, filterable by op and device, with the median of repeated runs over time.
-
-## Timing rules
-
-Each size gets one warm-up call. Timed calls then run until the minimum time has passed, with at least 5 and at
-most 5000 calls. Each timed call reads one element of its result, which waits for a GPU to finish. After
-timing, one more call runs with the collector attached, so the trace hook never runs during the timed calls.
-GPU spans measure the time spent in the call, and the GPU may still be working when a span ends.
-
-## Tracing your own program
+### Tracing your own program
 
 ```cpp
 #include "trace_collector.hpp"            // add observability/ to the include path
 observe::TraceCollector trace;            // starts collecting
 // ... mensurflow calls ...
 trace.write("run.trace.json");           // open it on the Programs page
+```
+
+Inside the library, a span is one macro. Two more annotate it, and all three compile to nothing without
+`-DMENSURFLOW_ENABLE_TRACING=ON`:
+
+```cpp
+MENSURFLOW_TRACE("vk::upload", device);     // a span from here to the end of the scope
+MENSURFLOW_TRACE_BYTES(bytes);              // data this step moved (the "bytes" column)
+MENSURFLOW_TRACE_DETAIL("staging copy recorded into batch " + std::to_string(n));  // "what happened"
 ```

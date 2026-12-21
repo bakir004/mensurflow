@@ -1,0 +1,36 @@
+#version 450
+// d = alpha a + beta b, elementwise over n f32 values: the smallest useful compute kernel, used by
+// the minimal API's tests and demos (backends/vulkan/api.hpp).
+//
+// One invocation per element. The grid is rounded up to whole workgroups, so the last workgroup
+// may be partial: invocations past n return before touching memory (there is no barrier() here,
+// so returning early is allowed). Each invocation loads its a and b into local temporaries,
+// computes into a third, and stores it once.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in; // the workgroup size, chosen by the host
+
+MF_INPUT(0, float, a)
+MF_INPUT(1, float, b)
+MF_OUTPUT(2, float, d)
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint a_offset; // element offsets of each vector in its buffer
+    uint b_offset;
+    uint d_offset;
+    float alpha;
+    float beta;
+} p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return; // bounds check: the partial last workgroup
+    }
+    const float x = a[p.a_offset + i];
+    const float y = b[p.b_offset + i];
+    const float r = p.alpha * x + p.beta * y;
+    d[p.d_offset + i] = r;
+}

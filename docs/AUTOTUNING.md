@@ -122,7 +122,9 @@ the two above. `tests/core/tuning_test.cpp` checks both on a synthetic function 
    the op is timed through the normal dispatch, **including copying the inputs there and the result
    back** (the data stays where it lives). A device's tunable kernel settings are tuned first, so
    every device is compared at its best, and its result must agree with the CPU's. The fastest is
-   stored. Without a stored choice, `Execution::Auto` runs on the CPU, as before.
+   stored. Without a stored choice, `Execution::Auto` runs where the inputs live (with implicit
+   transfers: on the CPU). The device a tuned `Algorithm` chooses is the one place where an op
+   still moves its own data; those moves are counted as implicit (`mensurflow/transfer.hpp`).
 5. Times the whole algorithm with and without the results, and saves the file. If the tuned run was
    slower, everything this tune added is dropped.
 

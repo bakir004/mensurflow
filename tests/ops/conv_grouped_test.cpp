@@ -267,6 +267,78 @@ void test_infinity_in_input() {
     }
 }
 
+void test_conv_transpose1d() {
+    for (int groups : {1, 2, 4}) {
+        const int n = 2, ci = 4, co = groups * 3, len = 5, kernel = 3, stride = 2, pad = 1, dil = 2;
+        const int out = (len - 1) * stride - 2 * pad + dil * (kernel - 1) + 2;
+        const auto xv = test::random_values(n * ci * len, 101);
+        const auto wv = test::random_values(ci * (co / groups) * kernel, 102);
+        const auto bv = test::random_values(co, 103);
+        auto x = Tensor::from_vector(xv, {n, ci, len});
+        auto w = Tensor::from_vector(wv, {ci, co / groups, kernel});
+        auto b = Tensor::from_vector(bv, {co});
+        // Independent scatter reference, in double, including bias-only padding positions.
+        std::vector<double> expected(n * co * out);
+        for (int batch = 0; batch < n; ++batch)
+            for (int oc = 0; oc < co; ++oc)
+                for (int p = 0; p < out; ++p)
+                    expected[(batch * co + oc) * out + p] = bv[oc];
+        for (int batch = 0; batch < n; ++batch)
+            for (int ic = 0; ic < ci; ++ic)
+                for (int p = 0; p < len; ++p)
+                    for (int oc = 0; oc < co / groups; ++oc)
+                        for (int k = 0; k < kernel; ++k) {
+                            const int q = p * stride - pad + k * dil;
+                            const int channel = (ic / (ci / groups)) * (co / groups) + oc;
+                            if (q >= 0 && q < out)
+                                expected[(batch * co + channel) * out + q] +=
+                                    double(xv[(batch * ci + ic) * len + p]) *
+                                    wv[(ic * (co / groups) + oc) * kernel + k];
+                        }
+        for (int threads : {1, 2, 12, 24}) {
+            mensurflow::cpu::set_max_threads(threads);
+            const auto y = conv_transpose1d(x, w, &b, stride, pad, 1, dil, groups);
+            test::require(y.shape() == Shape({n, co, out}), "transpose1d shape");
+            test::require_close(y.to_vector<float>(), expected, 1e-5, 1e-5,
+                                "transpose1d reference");
+        }
+        std::vector<Tensor> args{x, w, b};
+        for (int parameter = 0; parameter < 3; ++parameter) {
+            auto tracked = args;
+            const auto values = args[parameter].to_vector<float>();
+            tracked[parameter] = Tensor::from_vector(values, args[parameter].shape());
+            tracked[parameter].set_requires_grad(true);
+            auto forward = [&](const std::vector<Tensor>& a) {
+                return conv_transpose1d(a[0], a[1], &a[2], stride, pad, 1, dil, groups);
+            };
+            const auto weights = test::random_values(n * co * out, 104);
+            test::weighted_loss(forward(tracked), weights).backward();
+            const auto numeric = test::numeric_gradient(
+                [&](const std::vector<float>& v) {
+                    auto changed = args;
+                    changed[parameter] = Tensor::from_vector(v, args[parameter].shape());
+                    return forward(changed).to_vector<float>();
+                },
+                values, weights, 1e-3f);
+            test::require_close(tracked[parameter].grad().to_vector<float>(), numeric, 2e-3, 3e-3,
+                                "transpose1d gradient");
+        }
+        auto xs = x.transpose(1, 2).contiguous().transpose(1, 2);
+        test::require_close(
+            conv_transpose1d(xs, w, nullptr, stride, pad, 1, dil, groups).to_vector<float>(),
+            conv_transpose1d(x, w, nullptr, stride, pad, 1, dil, groups).to_vector<float>(), 1e-5,
+            1e-5, "transpose1d strided no bias");
+    }
+    test::require_throws<std::invalid_argument>(
+        [] {
+            conv_transpose1d(Tensor::ones({1, 2, 3}), Tensor::ones({2, 1, 3}), nullptr, 2, 0, 2);
+        },
+        "transpose1d output padding");
+    test::require_throws<std::invalid_argument>(
+        [] { conv_transpose1d(Tensor::ones({1, 2, 3, 4}), Tensor::ones({2, 1, 3})); },
+        "transpose1d rank");
+}
+
 void test_errors() {
     using E = std::invalid_argument;
     const Tensor x = Tensor::ones({1, 4, 6, 6});
@@ -299,6 +371,7 @@ int main() {
         test_parallel();
         test_conv1d();
         test_conv_transpose2d();
+        test_conv_transpose1d();
         test_infinity_in_input();
         test_errors();
     });

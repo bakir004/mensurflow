@@ -30,9 +30,146 @@ bit-identical CPU/GPU reductions.
 
 ## Current implementation status
 
+### GPU matrix family
+
+| Operation | CUDA | Vulkan |
+|---|---|---|
+| `matmul` | cuBLAS SGEMM; row/column-major views read directly, other strides packed on device | Existing tunable tiled shader for contiguous inputs; tiled strided path for views |
+| `gemm` | Matrix family owns alpha/beta and optional C; no separate scaling kernel required | Tiled shader with alpha/beta epilogue and strided C |
+| `gemm_strided_batched` | One cuBLAS strided-batched call for regular batches; per-matrix device fallback for irregular layouts | One tiled dispatch per matrix; arbitrary batch broadcasting and input strides |
+
+F32 forward execution only on GPUs; the existing autograd engine remains CPU-only.
+The matrix family accepts empty products, offsets, transposes, sliced/expanded
+views, and optional broadcast C for batched GEMM. CUDA retains matrix buffers and
+packing workspace until its completion event; Vulkan uses stream-owned bindings.
+No intermediate host packing/readback is needed for these operations. The
+`gpu_matrix_test` target checks scalar references on every available supported
+backend; `--require-gpus` requires both CUDA and Vulkan instead of skipping them.
+See the [matrix handoff](benchmarks/asja-rtx3060-matrix-2026-12-19.md) for local
+verification, measurements and limitations.
+
+### GPU BLAS level 2: `matvec`, `gemv`, `ger`
+
+| Operation | CUDA | Vulkan |
+|---|---|---|
+| `matvec` | `cublasSgemv` | `gemv.comp` (alpha 1, beta 0) |
+| `gemv` | `cublasSgemv`; alpha/beta epilogue in the call, y copied into the output first | `gemv.comp`: lanes per output and thread layout chosen per call; split reduction with a second pass for few outputs |
+| `ger` | `cublasSger` on the transposed (column-major) output; a copied in first, or zeros | `ger.comp`: one thread per output element; for a transposed `a`, 32 x 32 tiles through shared memory in diagonal order |
+
+F32 forward on both GPUs (not differentiable, as on the CPU). Operands are read in place with
+their strides: a row-major, transposed or sliced matrix, a strided vector. CUDA passes those to
+cuBLAS as a leading dimension and transpose flag or a vector increment, and packs only what cuBLAS
+cannot address (stride-0 broadcasts, matrices strided in both dimensions) with device-to-device
+copies. Vulkan reads every non-negative stride directly. Nothing passes through the host:
+`Tensor::contiguous()` on a GPU still gathers through the host, so the ops no longer call it for
+CUDA and Vulkan inputs. Empty reductions (K = 0) give zeros or `beta * y` on the device. With
+`beta = 0`, `gemv` never reads y, so a NaN in it does not reach the result (as BLAS and
+`torch.addmv`). With `alpha = 0`, BLAS (so cuBLAS) need not read A or x, so NaN or Inf there
+may give `beta * y` on CUDA where the CPU and Vulkan give NaN; finite inputs agree.
+
+The Vulkan `gemv` keeps every thread of a 256-thread workgroup busy. The lanes of one output walk
+the operand's contiguous dimension: the reduction for a row-major A (about `k / 4` lanes, up to 256),
+or the outputs for its transpose (lanes chosen so that `m * lanes` approaches 32K threads, at most
+32). Each lane keeps four sums for four loads in flight, and the lanes combine in shared memory.
+When there are too few workgroups (a single row, short and wide matrices), the reduction is split
+into chunks on the grid's y axis: partial sums go to a `[chunks, m]` scratch tensor, and a second
+dispatch of the same shader sums its columns with alpha and beta. The Vulkan `ger` writes the
+output row by row. When `a`'s columns are contiguous (a transposed view), it reads `a` in tiles down
+the columns instead. The tiles go to workgroups along diagonals, so that power-of-two strides do
+not send all reads to one memory channel. The rules are measured on an RX 5700; see the
+[level-2 report](benchmarks/vgastan-rx5700-level2-2026-12-20.md), which also has the benchmarks. CUDA retains inputs, outputs and packing workspace until its completion event
+(`retaining_kernel` in `cuda/backend.cpp`, shared with the matrix family); Vulkan keeps the bindings
+alive until the batch finishes, as for every kernel.
+
+`gpu_level2_test` checks every available backend against a float64 reference and PyTorch's
+answers (`tests/reference/level2_torch.py`). It covers both transposes, alpha and beta, every view
+kind, empty and NaN/Inf cases and rejected arguments. It also checks inputs released before their
+result is read, and a 48-op GPU-resident chain: 0 submits, waits and transfers on Vulkan until the
+results are read. `--require-cuda`, `--require-vulkan` and `--require-validation` turn a missing
+device or missing synchronization validation into a failure.
+
+### GPU BLAS level 1: `dot`, `scal`, `asum`, `nrm2`, `copy`
+
+| Operation | CUDA | Vulkan |
+|---|---|---|
+| `dot` | `cublasSdot`, result in device memory | `level1_reduce.comp` |
+| `asum` | `cublasSasum`, result in device memory | `level1_reduce.comp` |
+| `nrm2` | `cublasSnrm2` (cuBLAS scales its sums), result in device memory | `level1_reduce.comp`: three scaled sums of squares (reference BLAS `snrm2`) |
+| `scal` | x packed into the output on the device, then `cublasSscal` in place | `scal.comp` |
+| `copy` | one device-to-device copy, or 2-D strided copies (`pack.cpp`) per outer index for a view that is not contiguous | a transfer command (`vkCmdCopyBuffer`) for a contiguous view; `strided_copy.comp` otherwise |
+
+F32 forward on both GPUs (not differentiable, as on the CPU). Inputs are read in place with their
+strides: offsets, every n-th element and, on Vulkan, broadcasts (stride 0). CUDA passes a positive
+stride to cuBLAS as the increment and packs a broadcast on the device first, as for level 2.
+`copy` takes any view of any rank: transposed, sliced, broadcast, overlapping, permuted. It copies
+32-bit words, so NaN payloads and `-0.0` arrive unchanged. Nothing passes through the host: the ops
+no longer call `Tensor::contiguous()` for CUDA and Vulkan inputs. The scalar results of `dot`,
+`asum` and `nrm2` stay on the device until they are read. Empty inputs give a zero (or an empty
+tensor) without a kernel, as on the CPU.
+
+The Vulkan reductions use 256-thread workgroups. Each thread keeps its own sums over a
+grid-stride loop, and the workgroup adds them in shared memory as a tree. A vector of up to 2048
+elements takes one workgroup and one dispatch. A longer one takes one workgroup per 2048 elements,
+at most 256, which write their partial sums to a scratch tensor; a second dispatch of the same
+shader adds them up. The scheduler sees the scratch written by the first dispatch and read by the
+second, so the barrier between them comes from the declared bindings. The reductions of
+different vectors are independent and share dependency levels.
+
+`nrm2` follows the reference BLAS `snrm2` (Anderson, ACM TOMS 2017), since GPUs have no cheap
+float64. Values above 2^52 are scaled by 2^-76 and values below 2^-63 by 2^75, each into its own
+sum of squares; the three sums combine at the end. The scaling is exact and nothing overflows or
+underflows on the way, so `nrm2` of `{3e30, 4e30}` is `5e30` and of `{3e-30, 4e-30}` is `5e-30`.
+PyTorch's float32 `vector_norm` gives `inf` and `0` for those. The scaling uses `ldexp`, not a
+multiplication by a constant. `glslc -O` rewrote `(v * 2^-76)^2` as `v^2 * 2^-152`, whose
+constant is 0 in float32, and so dropped the big values. NaN reaches the result. An infinity
+gives `+Inf` unless there is also a NaN.
+Denormal inputs may be flushed to zero by a GPU; the CPU (float64 sums) keeps them.
+
+NaN and Inf follow IEEE arithmetic on every device: `Inf * 0` and `Inf - Inf` in `dot` give NaN,
+`asum` and `nrm2` of `-Inf` give `+Inf`. With `alpha = 0`, `scal` gives NaN for NaN and Inf
+elements on the CPU and Vulkan. BLAS (so cuBLAS) may skip reading x then and give zeros. That
+case is left out of the CUDA test, as for `gemv`. CUDA keeps inputs, outputs and packing
+workspace alive until its completion event (`retaining_kernel`); Vulkan keeps the bindings alive
+until the batch finishes.
+
+`gpu_level1_test` checks every available backend against a float64 reference and PyTorch's
+answers (`tests/reference/level1_torch.py`). It covers:
+
+- lengths 1 to 3,000,001 around the workgroup and single-pass limits;
+- contiguous, offset, stepped and broadcast vectors, and 17 view kinds for `copy` up to 9-D,
+  checked bit for bit;
+- cancellation and magnitudes from 1e-15 to 1e15;
+- `nrm2` across the whole float range;
+- NaN/Inf, empty inputs and rejected arguments;
+- inputs released before their result is read;
+- a 60-op GPU-resident chain: 0 submits and 0 host waits on Vulkan until the results are read,
+  with 28 dependency levels instead of 96.
+
+`--require-cuda`, `--require-vulkan` and `--require-validation` turn a missing device or missing
+synchronization validation into a failure. See the
+[level-1 report](benchmarks/aldin-ryzen5-7430u-level1-2026-12-20.md) for the verification and
+the benchmarks.
+
+### The eleven BLAS operations on GPUs
+
+| Operation | CUDA | Vulkan | Owner |
+|---|---|---|---|
+| `dot`, `scal`, `asum`, `nrm2`, `copy` | cuBLAS, device-side copies | own shaders, transfer command | Aldin |
+| `matvec`, `gemv`, `ger` | cuBLAS | own shaders | Vedad |
+| `matmul`, `gemm`, `gemm_strided_batched` | cuBLAS | own shaders | Asja |
+
+"—" is a NotImplemented error on that device, never a silent CPU fallback. As of the level-2
+report, the Vulkan level-2 and matrix rows pass with synchronization validation and zero
+validation errors on an AMD RX 5700 as well as Asja's NVIDIA RTX 3060. The level-1 row has so far
+passed the same strict run on an AMD Radeon integrated GPU (Ryzen 5 7430U), with the level-2 test
+alongside. Its CUDA code compiles against the CUDA 12.9 headers but has not run on a GPU yet (see
+the level-1 report).
+
+### CPU, CUDA and Metal operation table
+
 What exists today. Operations take `Tensor`s (`mensurflow::` namespace; arithmetic uses float32) and an
-optional `Execution` (`CPU`, `GPU`, or `Auto`, which picks the CPU for now) that tells the
-dispatcher where to run. CPU kernels are in
+optional `Execution` (`CPU`, `GPU`, or `Auto`, which runs where the inputs live; see
+`include/mensurflow/transfer.hpp`) that tells the dispatcher where to run. CPU kernels are in
 `src/backends/cpu/ops/{blas,gemm,elementwise,reduction,movement,random,indexing,conv,softmax,loss}/` (the optimizers and normalization are `src/backends/cpu/ops/optimizer.cpp` and `normalization.cpp`); each is one loop that OpenMP
 parallelizes through `MENSURFLOW_PARALLEL_FOR`, except `matmul`, `max`, `min` and the batched GEMM,
 which have separate sequential and parallel versions. The functions added in the week of 2026-11-11
@@ -50,8 +187,8 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`sqrt`, `exp`, `sigmoid`|OpenMP, float32; tensor views supported|—|—|
 |`axpy`, `bias_add`|OpenMP, float32; tensor views supported|—|—|
 |`cast`|OpenMP, F32/I32/F16/BF16; tensor views supported, forward only|—|—|
-|`dot`|OpenMP, double accumulation|`cublasSdot`|MPSGraph, untested|
-|`matvec`|OpenMP, double accumulation per row|—|—|
+|`dot`|OpenMP, double accumulation|`cublasSdot` (strided views in place)|MPSGraph, untested|
+|`matvec`|OpenMP, double accumulation per row|`cublasSgemv`|—|
 |`sum`, `mean`, `max`|OpenMP, float32; full and arbitrary-axis reductions|—|—|
 |`argmax`|OpenMP, last-axis float32 input with int64 output|—|—|
 |`argmin`|`*_sequential` and `*_parallel` (rows across threads; rows longer than 16384 split into blocks merged in order), exactly the sequential result; last-axis float32 input with int64 output; argmax's rules (ties select the first index, the first NaN wins); forward only (not differentiable)|—|—|
@@ -59,8 +196,9 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`matmul`|packed AVX2/FMA GEMM on our own thread pool (without AVX2: a cache-blocked loop whose tile sizes are set with `cpu::set_matmul_blocking`); at or above OpenBLAS 0.3.34 on the measured shapes (Ryzen 9 5900X, see [MATMUL_OPTIMIZATION.md](MATMUL_OPTIMIZATION.md)); CPU autograd backward|—|own shaders: simdgroup_matrix tiles (default, 0.76-0.89x MPS from 1024^3, faster below), a plain tiled kernel, or MPS; tile sizes set with `metal::set_metal_gemm_config` (see `matmul_tile_benchmark`)|
 |`gemm`|alpha, beta and transposes|—|—|
 |`gemm_strided_batched`|packed GEMM per matrix; batch broadcasting, transposes, alpha/beta; threads split the batch or each matrix|—|—|
-|`scal`, `asum`, `nrm2`, `copy`, `gemv`|OpenMP, float32|—|—|
-|`ger`|OpenMP, rows split across threads|—|—|
+|`scal`, `asum`, `nrm2`, `copy`|OpenMP, float32 (double accumulation for `asum` and `nrm2`)|cuBLAS (`sscal`, `sasum`, `snrm2`), device-side copies; see [GPU BLAS level 1](#gpu-blas-level-1-dot-scal-asum-nrm2-copy)|—|
+|`gemv`|OpenMP, double accumulation per output; transposes, alpha and beta|`cublasSgemv`|—|
+|`ger`|OpenMP, rows split across threads|`cublasSger`|—|
 |`pow`, `minimum`, `maximum`|OpenMP, with broadcasting|—|—|
 |`erf`, `floor`, `ceil`, `round`, `trunc`, `sign`|OpenMP, F32 forward with ties to even for rounding|—|—|
 |`log1p`, `expm1`, `log2`, `log10`, `tan`, `sinh`, `cosh`, `asin`, `acos`, `atan`, `atan2`, `asinh`, `acosh`, `atanh`|OpenMP, F32 forward with broadcasting for atan2|—|—|
@@ -70,21 +208,24 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`add_n`|OpenMP, F32 forward in one pass over identically shaped inputs, summed in argument order|—|—|
 |`bucketize`, `searchsorted`|OpenMP, F32 to I64 binary search with left or right insertion and batched boundaries for searchsorted|—|—|
 |`log`, `rsqrt`, `tanh`, `sin`, `cos`, `reciprocal`, `clamp`|OpenMP, float32|—|—|
-|`leaky_relu`, `elu`, `softplus`|OpenMP, float32, forward only|—|—|
+|`leaky_relu`, `elu`, `softplus`|OpenMP, float32; CPU autograd through `leaky_relu_backward` / `elu_backward` / `softplus_backward` (since 2026-12-01; torch's derivatives at the kinks and for NaN)|—|—|
 |`gelu`, `silu`|OpenMP, float32; CPU autograd through `gelu_backward` / `silu_backward` (the `relu`, `sigmoid` and `tanh` nodes also run their backward kernels now instead of a host loop)|—|—|
 |`hardswish`, `hardsigmoid`, `relu6`, `hardtanh`, `prelu`, `squared_relu`|OpenMP, F32 forward with a shared or per-channel slope for PReLU|—|—|
-|`relu`, `sigmoid`, `tanh`, `gelu`, `silu` backward|OpenMP, float32|—|—|
+|`selu`, `celu`, `mish`, `softsign`, `hardshrink`, `softshrink`, `thresholded_relu`|OpenMP, F32 forward|—|—|
+|`bitwise_and`, `bitwise_or`, `bitwise_xor`, `bitwise_not`|OpenMP, I32, I64 and Bool, with same-dtype broadcasting for binary ops|—|—|
+|`shift_left`, `shift_right`|OpenMP, I32 and I64. Left shifts discard overflow bits and right shifts extend the sign bit. Negative or out-of-range counts give zero on the left and sign fill on the right|—|—|
+|`relu`, `sigmoid`, `tanh`, `gelu`, `silu`, `leaky_relu`, `elu`, `softplus` backward|OpenMP, float32; `elu` and `softplus` with the AVX2 exponential (scalar twin elsewhere, same bits)|—|—|
 |`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `where`|OpenMP, with broadcasting; Bool masks; `eq` also supports I64 inputs|—|—|
 |`min`, `prod`|OpenMP, float32; full and arbitrary-axis reductions|—|—|
 |`concat`, `pad`|OpenMP, memcpy pieces and vectorized fills; `pad` in constant mode, CPU autograd|—|—|
 |`gather`, `index_select`|CPU, integer indices; CPU autograd through `gather_backward` / `index_select_backward`|—|—|
 |`gather_backward`, `index_select_backward`|`*_sequential` and `*_parallel`: zeros of the input's shape plus the gradient added at the gathered positions, in index order (repeated indices add up); one task per (line, column chunk) or, for few lines with a long axis, per range of target rows after a stable counting sort; same bits at every thread count; see [CPU shape, indexing and scatter ops](#cpu-shape-indexing-and-scatter-ops)|—|—|
-|`sum_to_shape`|`*_sequential` and `*_parallel`: merged kept/summed dimensions, double sums over (output vector, column chunk, summed chunk) tasks fixed by the shape, chunk partials added in order; same bits at every thread count; CPU autograd (its backward is `expand`); autograd's internal `reduce_gradient` now calls it instead of a host loop|—|—|
+|`sum_to_shape`|`*_sequential` and `*_parallel`: merged kept/summed dimensions, double sums over (output vector, column chunk, summed chunk) tasks fixed by the shape, chunk partials added in order (a summed innermost dimension in eight double lanes, SSE2 where available, since 2026-12-01); same bits at every thread count; CPU autograd (its backward is `expand`); autograd's internal `reduce_gradient` now calls it instead of a host loop|—|—|
 |`flip`, `roll`, `repeat`, `pad` (reflect, replicate)|`*_sequential` and `*_parallel` of one remapping copy (`cpu::Remap`): per-dimension index maps, trailing identity dimensions copied as one block, the last mapped dimension cut into runs of step +1 (memcpy), -1 and 0, and output rows cut into 16K-float pieces so that even one long row is shared; CPU autograd (flip / roll by their inverse, repeat by `sum_to_shape`, padding by `index_select_backward` per padded dimension)|—|—|
 |`tril`, `triu`|`*_sequential` and `*_parallel`, one task per matrix row (copy the kept part, zero the rest); any `diagonal`; batches of matrices; CPU autograd|—|—|
 |`stack`, `unstack`|`stack`: `concat` of `unsqueeze` views, CPU autograd per input; `unstack`: `select` views (no kernel)|—|—|
 |`arange`|`*_sequential` and `*_parallel`, F32 (start + i * step in double, rounded once) and I64|—|—|
-|`select_scatter`, `slice_scatter`, `diagonal_scatter`|`*_sequential` and `*_parallel` of one strided-view write (copy x, then src into the view); the same kernel writes the gradients of `select`, `slice` and `diagonal` (the `slice` gradient was a host loop); CPU autograd for x and src|—|—|
+|`select_scatter`, `slice_scatter`, `diagonal_scatter`|`*_sequential` and `*_parallel` of one strided-view write (copy x, then src into the view, a row of the last dimension at a time with the row offsets from an odometer, so a slice with a step costs no division per element); the same kernel writes the gradients of `select`, `slice` and `diagonal` (the `slice` gradient was a host loop); CPU autograd for x and src|—|—|
 |`scatter`, `scatter_reduce`|`*_sequential` and `*_parallel`, one task per (line, column chunk) of the index (a fast path for scatters along the last indexed dimension); duplicates combined in row-major index order (`scatter`: the last write wins); `sum`, `prod`, `mean`, `amax`, `amin` with `include_self`; CPU autograd for x and src except `prod`|—|—|
 |`index_put`|`*_sequential` and `*_parallel`: target rows grouped by a stable counting sort (comparison sort for huge targets), one task per (target row, column chunk); `accumulate` adds in index order, otherwise the last write wins; broadcast indices and values; CPU autograd for x and values|—|—|
 |`masked_select`, `masked_scatter`, `nonzero`|`*_sequential` and `*_parallel` in two passes (count per fixed 64K-element block, then write from the prefix-sum offsets); the output size is known before it is allocated; Bool masks (`nonzero` also F32); CPU autograd for the two masked ops|—|—|
@@ -92,7 +233,7 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`randperm`|`*_sequential` and `*_parallel`: a 64-bit Philox key per index, sorted by a counting pass on the top 8 bits and a counting pass plus insertion sort per bucket; the same permutation at every thread count|—|—|
 |`xavier_uniform`, `xavier_normal`, `kaiming_uniform`, `kaiming_normal`|`uniform` / `normal` with torch's fan and gain formulas (`fans`, `calculate_gain`)|—|—|
 |`clip_grad_norm`|`*_sequential` and `*_parallel` norm (8 float lanes per 1024 elements, double across blocks fixed by the size) and scale; in place when no other tensor shares the gradient, a scaled copy otherwise; same total at every thread count|—|—|
-|`group_norm`, `instance_norm`|`*_sequential` and `*_parallel`, one task per (sample, group) line; weight/bias gradients summed per (sample, channel) and then over samples in order; forward, backward and CPU autograd; same bits at every thread count|—|—|
+|`group_norm`, `instance_norm`|`*_sequential` and `*_parallel`, one task per (sample, group) line, two passes over it (mean and variance in one pass from sums shifted by the line's first element, then the output); weight/bias gradients summed per (sample, channel) and then over samples in order; forward, backward and CPU autograd; same bits at every thread count|—|—|
 |`uniform`, `normal`, `bernoulli`|OpenMP over Philox4x32-10 blocks; seeded F32 output, sample offsets, same stream at every thread count; forward only|—|—|
 |`dropout`|OpenMP, F32 forward/backward and CPU autograd; saved Bool mask, inverted scaling and explicit train/eval|—|—|
 |`one_hot`|OpenMP, I64 indices and output; arbitrary-rank indices, explicit class count; forward only|—|—|
@@ -102,6 +243,10 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`avg_pool2d`|`*_sequential` and `*_parallel` (one task per output row; backward gathers per input row, adding in the sequential scatter's order), float32 NCHW; same bits at every thread count; kernel, stride (default = kernel) and zero padding per dimension; padding counts in the divisor (`count_include_pad = true`), `ceil_mode = false`; forward, backward and CPU autograd|—|—|
 |`conv2d` with dilation / groups, depthwise|`conv2d_grouped_*_sequential` and `*_parallel`, float32 NCHW: tasks of (image, group, tile of output pixels), each a dilated im2col of its tile and the single-threaded packed GEMM; stride-1 data gradient as the forward pass with the flipped weight; groups of at most 16 output channels a direct AVX2 kernel on padded phase planes (no im2col, no GEMM); `groups == C_in` (depthwise, any multiplier) AVX2 over padded planes split into stride phases (no im2col); forward, backward data and weight, CPU autograd; exactly the sequential bits at every thread count|—|—|
 |`conv1d`|`conv2d` on `[N, C, 1, L]` views (every `conv2d` path, autograd through the views); stride, padding, dilation, groups|—|—|
+|`conv_transpose1d`|`conv_transpose2d` on `[N,C,1,L]` views; stride, padding, output padding, dilation, groups, bias and CPU autograd; direct reference, finite differences and PyTorch forward/backward checks|—|—|
+|`rnn_cell`, `lstm_cell`, `gru_cell`|CPU F32 batched cells composed from matmul and differentiable elementwise operations; PyTorch weight and gate layouts, optional input/recurrent biases; tanh RNN, input/forget/candidate/output LSTM, reset-after GRU; scalar references and every-argument gradient checks|—|—|
+|`PrepackedMatrix`, `matmul(a, packed)`|CPU F32 inference API; immutable shared snapshot of a strided right-hand matrix, packing outside repeated calls; rejects gradient inputs; dense-layer weight reuse with allocated outputs|—|—|
+|`matmul`, 2-5 rows|Direct AVX2/FMA for K <= 1024, N >= 16 and contiguous B rows; C held in registers, shared B loads, strided A and padded C, scalar/vector column tails; bandwidth-based parallel column split; deeper products retain packing after measured boundary regressions; [December 13 results](benchmarks/asja-ryzen9-5900x-2026-12-13.md)|—|—|
 |`conv_transpose2d`|`conv2d_backward_data` of the matching convolution (plain or grouped kernels); stride, padding, output padding, dilation, groups, bias; CPU autograd for x, weight, bias|—|—|
 |`adaptive_avg_pool2d`, `global_avg_pool2d`, `global_max_pool2d`|`*_sequential` and `*_parallel` (output rows, input rows or planes per task), float32 NCHW; PyTorch's adaptive bins, sums in double; global max with `max_pool2d`'s tie and NaN rules and indices; forward, backward, CPU autograd; exactly the sequential bits|—|—|
 |`upsample_nearest2d`, `upsample_bilinear2d`|`*_sequential` and `*_parallel`, float32 NCHW, any output size or a scale factor; PyTorch's index rules (`align_corners` either way); nearest backward a gather in double, bilinear backward a scatter per plane; CPU autograd; exactly the sequential bits|—|—|
@@ -111,8 +256,8 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`einsum`|parsed equation lowered to `sum`, `permute` and `gemm_strided_batched` (pairwise, left to right; transposed operands read in place); implicit output; CPU autograd through einsums of the gradient|—|—|
 |`pairwise_squared_distances`|one GEMM writing -2 x y^T, then one pass adding the squared norms and clamping at 0 (`pairwise_distance_finish_*`); 2-D or batched; CPU autograd|—|—|
 |`softmax`, `log_softmax`|OpenMP over lines (one line per thread, so the same bits at every thread count), any axis; stable (max subtracted, double sums); fully masked lines give 0 / -inf; forward/backward and CPU autograd|—|—|
-|`cross_entropy`|OpenMP, fused log-softmax + NLL per row with I64 labels, optional uniform label smoothing; none/sum/mean; forward/backward and CPU autograd|—|—|
-|`nll_loss`, `huber_loss`, `smooth_l1_loss`, `kl_div`|CPU sequential/parallel forward, F32 with I64 labels for NLL and deterministic none/sum/mean reductions|—|—|
+|`cross_entropy`|OpenMP, fused log-softmax + NLL per row with I64 labels, optional uniform label smoothing; AVX2 exponential in the forward pass; none/sum/mean; forward/backward and CPU autograd|—|—|
+|`nll_loss`, `huber_loss`, `smooth_l1_loss`, `kl_div`|CPU sequential/parallel forward, F32 with I64 labels for NLL and deterministic none/sum/mean reductions. KL divergence uses an AVX2 logarithm for positive normal targets in probability mode|—|—|
 |`accuracy`|CPU sequential/parallel forward using argmax on F32 logits, I64 equality and mean over the Bool mask|—|—|
 |`mse_loss`, `binary_cross_entropy_with_logits`|OpenMP, none/sum/mean; BCE uses max(x,0) - xt + log1p(exp(-\|x\|)) and a cancellation-free gradient; forward/backward and CPU autograd for input and target|—|—|
 |`attention`|naive: `gemm_strided_batched`, `where` with -inf, `softmax`, `gemm_strided_batched`; Bool mask and causal flag; fully masked queries give zeros; forward only|—|—|
@@ -121,6 +266,13 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |`batch_norm`|OpenMP over planes (`[N,C,...]`, NCHW) or row blocks (`[N,C]`); training (batch statistics, running mean/unbiased variance updated in place) and evaluation (running statistics); forward/backward and CPU autograd; per-channel sums added in a fixed order, so the same bits at every thread count|—|—|
 |`split`|views (no kernel)|views|views|
 |`transpose`, `permute`, `slice`, `expand`, `unsqueeze`, `squeeze`, `select`, `diagonal`, `view`|views (no kernel); `contiguous()` packs them, with a tiled kernel for 2D transposes|—|—|
+|`as_strided`|a view (no kernel) with any shape, non-negative strides and storage offset, bounds-checked against the allocation; CPU autograd through `strided_add_*_sequential` / `_parallel` (each target written once, or for an overlapping view the rows of the last dimension listed per chunk of 16K targets with a stable counting sort and added in row-major order; same bits at every thread count); see [CPU shape and indexing ops of the 2026-12-01 plan](#cpu-shape-and-indexing-ops-of-the-2026-12-01-plan)|—|—|
+|`gather_nd`, `scatter_nd`|`*_sequential` and `*_parallel`: index tuples (with `batch_dims` for `gather_nd`) turned into row numbers on the host while they are validated; `gather_nd` copies rows (long rows cut into 16K-float pieces), `scatter_nd` runs `index_put`'s kernel (rows grouped by target, the last write wins or all add up in tuple order); TensorFlow's `scatter_nd` into zeros as an overload; CPU autograd|—|—|
+|`bitcast`|`*_sequential` and `*_parallel` byte copy between same-size dtypes (F32/I32, F16/BF16, I64, U8, Bool to U8); views packed first; not differentiable|—|—|
+|`depth_to_space`, `space_to_depth`|`*_sequential` and `*_parallel`, float32 NCHW, one task per output row; DCR (ONNX, TensorFlow) and CRD (`pixel_shuffle` / `pixel_unshuffle`) channel orders; CPU autograd (each is the other's gradient)|—|—|
+|`space_to_batch`, `batch_to_space`|`*_sequential` and `*_parallel`, TensorFlow's `space_to_batch_nd` / `batch_to_space_nd` on any number of blocked dimensions starting at `spatial_axis` (1: NHWC, 2: NCHW), with zero padding / crops; one task per output row, element blocks copied whole; CPU autograd|—|—|
+|`reverse_sequence`|`*_sequential` and `*_parallel` (ONNX `ReverseSequence`, `tf.reverse_sequence`), any two distinct sequence and batch axes, I64 lengths; one task per (outer, first axis, middle) group; CPU autograd (its own inverse)|—|—|
+|`unique`|`sort` (Asja's radix sort), then two `*_sequential` / `*_parallel` passes of the dynamic-size rule over the sorted values (run starts counted per fixed 64K block, then values, counts and the inverse indices written from the prefix-sum offsets); torch's rules (sorted, NaNs distinct and last, -0 == +0); not differentiable|—|—|
 
 CUDA was tested on an RTX 3060; Metal is built and tested on an M3 Pro (`dot`, the elementwise ops
 and `matmul` pass the device tests). The
@@ -140,8 +292,10 @@ A zero divisor gives NaN for the remainder operations and ordinary IEEE division
 Both return I64 insertion indices with the shape of `values`. `right=false` inserts before
 duplicates, `right=true` after them, and a NaN value inserts at the end.
 
-The additional F32 activations, comparisons, `where` and dtype casts provide forward execution
-only. Public calls pack strided/expanded inputs and return fresh contiguous outputs.
+Comparisons, `where` and dtype casts provide forward execution only; of the activations,
+`gelu`, `silu`, `leaky_relu`, `elu` and `softplus` record autograd through their `*_backward`
+kernels (the last three since 2026-12-01). Public calls pack strided/expanded inputs and return
+fresh contiguous outputs.
 
 ```cpp
 leaky_relu(x);                 // negative slope 0.01; optional slope argument
@@ -152,7 +306,10 @@ softplus(x, 2.0f, 15.0f);       // beta, linear threshold
 ```
 
 Softplus requires positive finite beta and a finite threshold; it returns x when beta*x exceeds
-the threshold. NaNs propagate. GELU and SiLU return -0 at negative infinity and positive infinity
+the threshold. NaNs propagate. The backward kernels follow torch's derivatives exactly where they
+are not smooth: `leaky_relu_backward` uses the slope at x = 0 and for NaN (`x > 0 ? 1 : slope`),
+`elu_backward` uses `alpha * exp(x)` for x <= 0 (alpha at 0) and 1 for NaN, and
+`softplus_backward` is `sigmoid(beta * x)`, or 1 above the threshold (NaN stays NaN). GELU and SiLU return -0 at negative infinity and positive infinity
 at positive infinity. Stable formulas retain double intermediates where needed for negative tails.
 
 Comparisons `eq`, `ne`, `lt`, `le`, `gt`, `ge` broadcast F32 inputs and produce Bool bytes 0/1.
@@ -275,6 +432,103 @@ float norm = clip_grad_norm(parameters, 1.0f);            // total before clippi
 * **Benchmark**: `shape_indexing_benchmark` (sequential and parallel through the public API) and
   `benchmarks/reference/shape_indexing.py` (torch, same shapes and inputs); results in
   [vgastan-ryzen5-5500-2026-11-29.md](benchmarks/vgastan-ryzen5-5500-2026-11-29.md).
+
+## CPU shape and indexing ops of the 2026-12-01 plan
+
+Vedad's functions of the 2026-12-01 plan. Declared in `include/mensurflow/ops/indexing.hpp`
+(`gather_nd`, `scatter_nd`, `unique`), `movement.hpp` (`depth_to_space`, `space_to_depth`,
+`space_to_batch`, `batch_to_space`, `reverse_sequence`, `bitcast`), `elementwise.hpp`
+(`leaky_relu_backward`, `elu_backward`, `softplus_backward`) and `tensor.hpp`
+(`Tensor::as_strided`). Kernels in `src/backends/cpu/ops/indexing/scatter.cpp` (`gather_rows`,
+`strided_add`, `count_unique`, `unique`), `movement/shape.cpp` (the block moves,
+`reverse_sequence`, `copy_bytes`) and `elementwise/elementwise.cpp` (the activation derivatives).
+Every new kernel except the activation derivatives (which use the elementwise template's OpenMP loop,
+like `gelu_backward`) has a `*_sequential` and a `*_parallel` version on `parallel_for`; each output
+element is written by one task, so both give the same bits at every thread count. New OpIds sit in
+one block at the end of `OpId`; the CPU adapters are a new block in `backend.cpp`. The segment
+reductions of the same plan were already on `main` from the 2026-11-20 work (Asja's
+`20b9c2e`).
+
+```cpp
+auto rows = gather_nd(table, ids);                          // ids [..., k]: table[ids[..., 0], ...]
+auto added = scatter_nd(x, ids, updates, /*accumulate=*/true);
+auto windows = x.as_strided({n - 2, 3}, {1, 1});            // overlapping sliding windows, a view
+auto bits = bitcast(x, DType::I32);                         // -0.0f -> 0x80000000
+auto big = depth_to_space(x, 2, DepthToSpaceMode::CRD);     // torch.pixel_shuffle
+auto atrous = space_to_batch(x, {2, 2}, {}, /*spatial_axis=*/2); // NCHW
+auto backwards = reverse_sequence(batch, lengths, /*seq_axis=*/0, /*batch_axis=*/1);
+auto [values, inverse, counts] = unique(labels);           // sorted, as torch.unique
+```
+
+* **Index tuples** (`gather_nd`, `scatter_nd`): the host turns each tuple into the number of the
+  row it addresses in x seen as `[indexed (and batch) dimensions, rest]` while it validates the
+  indices (I64, in range, no negatives, as everywhere in the library); the kernels then move whole
+  rows. `gather_nd` follows ONNX `GatherND` / `tf.gather_nd` with `batch_dims`; `scatter_nd`
+  follows ONNX `ScatterND` (reduction none or add) / `tf.tensor_scatter_nd_update` / `_add`, and
+  the overload without x is `tf.scatter_nd` (zeros, duplicates added). Repeated tuples use
+  `index_put`'s rule (it runs `index_put`'s kernel): the last write wins, or the updates add up in
+  row-major tuple order. Gradients: `gather_nd`'s is a scatter-add of the same rows; `scatter_nd`
+  gives x the gradient with the overwritten slices zeroed (unchanged with accumulation) and each
+  update the gradient gathered at its tuple.
+* **`as_strided`** is a view, like torch's: any shape, strides >= 0, and a storage offset in
+  elements of the allocation (default: where the tensor starts). The view must stay inside the
+  allocation; its elements may repeat. Its gradient goes back through `strided_add`: zeros, then the
+  view's gradient added at every position it reads, in row-major order of the view. A view that
+  does not overlap itself (each stride beyond the reach of the smaller ones) writes each target
+  once; for an overlapping one a stable counting sort lists, per chunk of 16K targets, the rows of
+  the last dimension that touch it, and each chunk adds those rows' elements in row order (a
+  contiguous loop for stride 1), so a target still adds in row-major order and the bits do not
+  depend on the thread count. The gradient
+  covers both layouts in the allocation and is read back through x's own strides, so x may itself
+  be a strided view: view positions that are not elements of x give it nothing. An x whose own
+  elements overlap (an expanded view) cannot take a gradient (`invalid_argument`).
+* **`bitcast`** copies bytes between dtypes of the same size: F32 and I32, F16 and BF16, I64, U8,
+  and Bool to U8 (not the other way: a byte other than 0 or 1 is not a Bool). The result is a new
+  tensor, as `tf.bitcast` (torch's `view(dtype)` shares memory); views are packed first. Not
+  differentiable.
+* **`depth_to_space` / `space_to_depth`** (NCHW): DCR order (ONNX's default, TensorFlow), where
+  input channel `(p * b + q) * C + k` holds block position (p, q) of output channel k, and CRD
+  (`torch.nn.functional.pixel_shuffle` / `pixel_unshuffle`), channel `k * b * b + p * b + q`. The
+  tests check both against ONNX's reshape-permute definitions and torch.
+* **`space_to_batch` / `batch_to_space`**: TensorFlow's `space_to_batch_nd` / `batch_to_space_nd`
+  on the m blocked dimensions that start at `spatial_axis` (1 is TensorFlow's NHWC layout; 2 is
+  NCHW, for the dilated-convolution trick with this library's `conv2d`). Batch entry `o * B + s`
+  holds block offset o (row-major over the m offsets) of sample s; paddings and crops are
+  (before, after) pairs in dimension order (`pad` lists them from the last dimension).
+  `batch_to_space(space_to_batch(x, b, p), b, p)` is x, and each op's gradient is the other one.
+* **`reverse_sequence`**: ONNX `ReverseSequence` / `tf.reverse_sequence` with any two distinct
+  axes (default `seq_axis = 0`, `batch_axis = 1`, ONNX's time-major layout). Lengths are I64, one
+  per batch entry, in `[0, sequence length]`; 0 copies the entry. It is its own gradient.
+* **`unique`**: torch's `unique(sorted=True, return_inverse=True, return_counts=True)` on float32
+  (flattened). It sorts with `sort` (stable LSD radix, NaN last, -0 == +0) and then follows the
+  dynamic-size rule of `masked_select`: a counting pass writes the number of run starts per fixed
+  block of 65536 sorted values and their prefix sums, the host allocates exactly that many outputs,
+  and the writing pass fills values, counts and the inverse indices from each block's offset (the
+  inverse is a scatter through the sort permutation, one write per element). -0 and +0 are one
+  value (the first in input order keeps its bits, as torch); every NaN is a value of its own.
+* **Activation derivatives**: torch's at the kinks and for NaN (see
+  [CPU elementwise behavior](#cpu-elementwise-behavior)); the autograd nodes call the same kernels
+  as the explicit `*_backward` functions, so both give the same bits. `elu_backward` and
+  `softplus_backward` use the AVX2 exponential of `simd_exp.hpp` when the CPU has it and its scalar
+  twin (the same operations) for the tail and elsewhere, over fixed blocks, so the bits do not depend
+  on the thread count; softplus compares x with a float limit found once per call that is exactly
+  the forward pass's double test `beta * x > threshold`.
+* **Performance follow-ups from the 2026-11-29 comparison**: `slice_scatter` with a step writes each
+  row of the last dimension with a strided loop from an odometer offset (it divided per element);
+  `sum_to_shape` sums a summed innermost dimension in eight independent double lanes (one double
+  accumulator was a chain of dependent adds); `group_norm` (and its backward) gets a line's mean and
+  variance in one pass from sums of `x - x[0]` and its square, so the forward pass reads each line
+  twice instead of three times. The caching allocator for `CpuBuffer` is written up as a proposal
+  in [Vedad's worklog of 2026-12-05](worklog/vedad-05-12-2026.md), not implemented (shared code).
+* **Tests**: `tests/ops/shape_nd_test.cpp` (naive references in `tests/reference/shape_nd.hpp`
+  written from the ONNX / TensorFlow definitions, bit for bit at 1, 2, 3 and all threads, the
+  sequential kernels directly, exact adjoints for the gradients, PyTorch 2.15 answers in
+  `tests/reference/shape_nd_torch.hpp` written by `shape_nd_torch.py`, and the documented examples
+  of TensorFlow and ONNX for the ops torch lacks); the activation derivatives in
+  `tests/core/autograd_test.cpp`.
+* **Benchmark**: `shape_nd_benchmark` (sequential and parallel through the public API) and
+  `benchmarks/reference/shape_nd.py` (torch, same shapes and inputs); results in
+  [vgastan-ryzen5-5500-2026-12-05.md](benchmarks/vgastan-ryzen5-5500-2026-12-05.md).
 
 ## Autograd graph execution
 
@@ -594,8 +848,8 @@ with a reference. This supports inference, not training by itself.
 **Current project status:** the CPU float32 path now includes reverse-mode
 autograd for the implemented elementwise, reduction, bias, and matrix multiply
 operations, and a runnable MLP example (`examples/mlp_xor.cpp`) that writes its
-loss and update step from those operations. Of the five additional activations below, `gelu` and
-`silu` record autograd through their backward kernels and the other three are forward only. Backward runs
+loss and update step from those operations. All five additional activations below (`gelu`,
+`silu`, `leaky_relu`, `elu`, `softplus`) record autograd through their backward kernels. Backward runs
 in topological order, so tensors used by several ops get all their gradients (see
 [Autograd graph execution](#autograd-graph-execution)). Softmax, log-softmax and the losses (cross-entropy, MSE, binary
 cross-entropy with logits) are back, with backward and autograd; SGD (with momentum and weight
@@ -630,10 +884,11 @@ negative inputs.
 * \[x] `isnan` and `isinf`.
 * \[x] `logical\_and`, `logical\_or`, `logical\_xor`, and `logical\_not` on boolean
 masks.
-* \[ ] `bitwise\_and`, `bitwise\_or`, `bitwise\_xor`, `bitwise\_not`, and shifts —
+* \[x] `bitwise\_and`, `bitwise\_or`, `bitwise\_xor`, `bitwise\_not`, and shifts —
 integer masks and unpacking int4 weights.
 * \[x] `cast` — CPU dtype conversion among F32, I32, F16 and BF16; see [CPU elementwise behavior](#cpu-elementwise-behavior).
-* \[ ] `bitcast` — reinterpret bits without converting values.
+* \[x] `bitcast` — reinterpret bits without converting values — between same-size dtypes, a new
+tensor (CPU, parallel byte copy).
 * \[x] `add\_n` — sum of many same-shaped tensors in one pass.
 * \[x] `bucketize` / `searchsorted` — map values to bins given sorted boundaries.
 * \[x] General broadcasting for elementwise operations — NumPy rules for binary arithmetic,
@@ -672,24 +927,28 @@ and GEMM; clamp small negative roundoff artifacts to zero — `pairwise_squared_
 * \[x] `slice` — `Tensor::slice(dim, start, end, step)`, a view; Python-style clamping, step ≥ 1.
 * \[x] `select` and `diagonal` — single-index and diagonal views. Also building a
 diagonal matrix from a vector and overwriting a diagonal.
-* \[ ] `as\_strided` — general strided view, once views are supported.
+* \[x] `as\_strided` — general strided view, once views are supported — `Tensor::as_strided`,
+bounds-checked, overlapping views allowed, autograd through a deterministic strided scatter-add.
 * \[x] `concat` and `split` along a selected axis (`split` returns views).
 * \[x] `stack` / `unstack` — join along, or split into, a new axis.
 * \[x] `gather` / row selection with integer indices and bounds validation (CPU).
-* \[ ] `gather\_nd` / `scatter\_nd` — multi-dimensional index tuples.
+* \[x] `gather\_nd` / `scatter\_nd` — multi-dimensional index tuples — ONNX / TensorFlow semantics
+(`batch_dims` for `gather_nd`; `scatter_nd` set or add, and into zeros); autograd.
 * \[x] Boolean-mask selection (`masked\_select`, ONNX `Compress`).
 * \[x] `one\_hot` — I64 indices/output, explicit positive class count, CPU.
 * \[x] `hardmax` (one-hot of the argmax).
-* \[ ] `unique` — output shape depends on data, like `nonzero`.
+* \[x] `unique` — output shape depends on data, like `nonzero` — sorted values, inverse indices and
+counts (torch's rules), from `sort` and the two-pass dynamic-size rule.
 * \[x] `broadcast\_to` / `expand` — `Tensor::expand`, a zero-stride view.
 * \[x] `unsqueeze` — metadata-only (`Tensor::unsqueeze`).
 * \[x] `squeeze` — metadata-only.
 * \[x] `repeat` / tile.
 * \[x] `pad` — constant, reflection and replication modes.
 * \[x] `flip` and `roll`.
-* \[ ] `reverse\_sequence` for variable-length sequences.
-* \[ ] `depth\_to\_space` / `space\_to\_depth` (pixel shuffle) — super-resolution.
-`batch\_to\_space` / `space\_to\_batch` are the batch-axis equivalents.
+* \[x] `reverse\_sequence` for variable-length sequences — any sequence and batch axes; autograd.
+* \[x] `depth\_to\_space` / `space\_to\_depth` (pixel shuffle) — super-resolution.
+`batch\_to\_space` / `space\_to\_batch` are the batch-axis equivalents — DCR and CRD orders;
+TensorFlow's N-d `space_to_batch_nd` / `batch_to_space_nd` with padding and crops; autograd.
 * \[x] `tril` / `triu` — build causal masks.
 * \[x] `arange` — index and position tensors.
 * \[x] `index\_select` (CPU).
@@ -807,7 +1066,8 @@ taken whenever `groups == C_in` (channel multiplier any).
 * \[x] Transposed convolution (`conv\_transpose2d`) — decoders and U-Net
 upsampling — the data gradient of the matching `conv2d`, with stride, padding, output padding,
 dilation and groups.
-* \[ ] `conv\_transpose1d` (backlog).
+* \[x] `conv\_transpose1d` — lowered to transposed 2D convolution with height 1;
+stride, padding, output padding (below stride), dilation, groups and autograd.
 * \[ ] 3D convolution, 3D transposed convolution, and 3D pooling — video and
 medical imaging.
 * \[ ] Deformable convolution — learned sampling offsets; detection models.
@@ -838,20 +1098,24 @@ evaluation), with CPU autograd.
 
 * \[x] `silu` (swish), `x \* sigmoid(x)` — CPU F32 forward.
 * \[x] `gelu` — Gaussian CDF and tanh approximation, CPU F32 forward.
-* \[x] `leaky\_relu`, `elu`, and `softplus` — CPU F32 forward; see
+* \[x] `leaky\_relu`, `elu`, and `softplus` — CPU F32 forward, backward and autograd; see
   [CPU elementwise behavior](#cpu-elementwise-behavior) for parameters and numeric conventions.
 
 * \[x] `hardswish`, `hardsigmoid`, and `relu6` / `hardtanh` — mobile CNNs.
 * \[x] `prelu` — leaky ReLU with a learned slope.
 * \[x] Squared ReLU, `relu(x)^2` — used in some recent LLMs.
-* \[ ] `selu`, `celu`, `mish`, `softsign`, `shrink`, and `thresholded\_relu`.
+* \[x] `selu`, `celu`, `mish`, `softsign`, `hardshrink`, `softshrink`, and `thresholded\_relu` (CPU F32 forward).
 
-`gelu` and `silu` record autograd through `gelu_backward` / `silu_backward`; `leaky_relu`, `elu` and `softplus` are forward only.
+`gelu`, `silu`, `leaky_relu`, `elu` and `softplus` record autograd through `gelu_backward`, `silu_backward`, `leaky_relu_backward`, `elu_backward` and `softplus_backward`.
 
 ### Recurrent networks
 
-* \[ ] Vanilla RNN, LSTM, and GRU cells — composed from GEMM, sigmoid, and tanh;
-a fused cell kernel is optional.
+* \[x] Vanilla RNN, LSTM, and GRU cells — `rnn_cell`, `lstm_cell`, `gru_cell`,
+composed from GEMM, sigmoid, and tanh, with autograd. Inputs `[N,I]`, states `[N,H]`,
+weights `[G*H,I]` and `[G*H,H]`, optional independent biases `[G*H]`; gate order
+matches PyTorch (LSTM i/f/g/o, GRU r/z/n). GRU applies reset after the recurrent
+candidate affine, including its bias. LSTM returns both hidden and cell states.
+A fused cell kernel is optional. See the [December 13 results](benchmarks/asja-ryzen9-5900x-2026-12-13.md).
 
 **Acceptance demo:** a small CNN inference graph. Training it requires the matching
 backward operations; forward-only support is not sufficient.
@@ -894,7 +1158,8 @@ Advanced performance work, only after a correct baseline:
 
 * Register tiling, vectorized loads, and double-buffered tiles for the 16×16 GEMM.
 * Subgroup-reduction GEMV and cooperative-matrix (tensor core) GEMM on Vulkan, as
-in the group's NT-2026 paper; neither is in the repository yet.
+in the group's NT-2026 paper; neither is in the repository yet (the Vulkan `gemv` reduces in
+shared memory).
 * Fused attention to reduce intermediate memory traffic: FlashAttention-style
 tiling with an online softmax, so the full score matrix is never stored.
 * Float16/BFloat16 storage and mixed-precision accumulation on supported hardware.

@@ -1,0 +1,4 @@
+# control: compute->compute barrier removed in Stream::barrier (temporary), layer defaults
+vulkan:0: AMD Radeon RX 5700 (validation + sync validation on), staging transfers
+vulkan_test FAILED: fork/join C 65x130x17: entry 0 got -31.656250, want -34.656250
+# exit 1

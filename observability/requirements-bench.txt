@@ -1,0 +1,4 @@
+# The Benchmarks page: PyTorch, timed by bench/torch_bench.py.
+-r requirements.txt
+torch>=2.2
+numpy  # torch warns without it

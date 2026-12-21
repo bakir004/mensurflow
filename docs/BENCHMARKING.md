@@ -1,5 +1,27 @@
 # How we write benchmarks
 
+`gpu_matrix_benchmark` compares the F32 matrix family across available CPU, CUDA
+and Vulkan backends. It uses three warm-ups and nine samples per round, three
+rounds, and prints CSV with every sample, median/minimum/maximum and GFLOP/s.
+CPU caps are 1/12/24 (for the original 5900X run); adjust them when porting to a
+different host. Inputs are already resident. Timings include public API output
+allocation, dispatch and synchronized one-element readback; output destruction
+is outside the timed interval. They are wall latency, not GPU timestamp duration.
+CUDA is the cuBLAS-backed reference path. Run benchmark processes sequentially,
+with validation disabled, after correctness checks. See
+[the matrix report](benchmarks/asja-rtx3060-matrix-2026-12-19.md).
+
+`gpu_level2_benchmark` does the same for `matvec`, `gemv` (both transposes) and
+`ger`, at 256/1024/4096 plus tall, wide, single-row and view shapes. It reports
+GB/s and four metrics. `wall` matches the matrix benchmark. `pipelined` is the
+average of 20 calls per readback. `transfer` uploads the inputs, calls once and
+reads the whole result. `gpu` is the Vulkan timestamp time of the shader
+dispatches; it needs a `MENSURFLOW_ENABLE_TRACING` build. CPU caps are 1, half
+and all hardware threads; `--quick` runs only the 1024 cases, one round.
+`benchmarks/blas/level2_torch_benchmark.py` measures `torch.mv`/`addmv`/`addr`
+with the same shapes, caps, sampling and CSV. See
+[the level-2 report](benchmarks/vgastan-rx5700-level2-2026-12-20.md).
+
 Every benchmark in this repository uses the same harness (`benchmarks/bench.hpp`), measures the same
 way, and prints the same table, so numbers written by different people on different machines can be
 put next to each other. This page is the rulebook. Results live in [BENCHMARKS.md](BENCHMARKS.md).
@@ -33,11 +55,14 @@ the threads made it faster.
 | `random_indexing_benchmark` | seeded RNG, dropout and indexing forward/backward public APIs; optional native ATen comparison | `benchmarks/random_indexing_benchmark.cpp` |
 | `optimizer_normalization_benchmark` | `sgd`, `adam`, `adamw`, `layer_norm`, `rms_norm`, `batch_norm` (forward and backward): sequential vs parallel kernels, bitwise-equal across thread counts; PyTorch side is `benchmarks/reference/optimizer_normalization.py`, joined by `compare_optimizer_normalization.py` | `benchmarks/optimizer_normalization_benchmark.cpp` |
 | `shape_indexing_benchmark` | the shape, indexing, scatter, mask, `group_norm` and training ops of the 2026-11-20 plan (`flip` ... `clip_grad_norm`) through the public API: sequential vs parallel, byte-equal across thread counts, plus an allocate-and-copy baseline; optional group argument (`copies`, `scatter`, `masks`, `norm`, `train`). PyTorch side: `benchmarks/reference/shape_indexing.py` (same shapes and inputs), joined by `compare_optimizer_normalization.py` | `benchmarks/shape_indexing_benchmark.cpp` |
+| `shape_nd_benchmark` | the shape, indexing and activation-backward ops of the 2026-12-01 plan (`gather_nd`, `scatter_nd`, `as_strided` and its gradient, `bitcast`, `depth_to_space` / `space_to_depth` in both orders, `space_to_batch` / `batch_to_space`, `reverse_sequence`, `unique`, `leaky_relu` / `elu` / `softplus` backward) through the public API: sequential vs parallel, byte-equal across thread counts, first call checked against `tests/reference/shape_nd.hpp`; optional group argument (`nd`, `strided`, `bitcast`, `space`, `sequence`, `unique`, `activation`). PyTorch side: `benchmarks/reference/shape_nd.py` (same shapes and inputs; torch's composition where it has no op), joined by `compare_optimizer_normalization.py` | `benchmarks/shape_nd_benchmark.cpp` |
 | `selection_benchmark` | F32 comparisons and `where`, one/many CPU threads; optional native ATen reference | `benchmarks/selection_benchmark.cpp` |
 | `cast_benchmark` | all 16 F32/I32/F16/BF16 pairs, one/many CPU threads; optional native ATen `copy_` reference | `benchmarks/cast_benchmark.cpp` |
 | `reduction_benchmark` | sequential vs parallel `sum`, `mean`, and `max`, across configured OpenMP thread counts | `benchmarks/blas/reduction_benchmark.cpp` |
 | `matmul_benchmark` | the same for matrix multiplication, in GFLOP/s | `benchmarks/blas/matmul_benchmark.cpp` |
 | `matvec_benchmark` | sequential vs parallel matrix-vector multiplication across thread counts | `benchmarks/blas/matvec_benchmark.cpp` |
+| `gpu_matrix_benchmark` | `matmul`, `gemm`, `gemm_strided_batched` on CPU, CUDA and Vulkan | `benchmarks/blas/gpu_matrix_benchmark.cpp` |
+| `gpu_level2_benchmark` | `matvec`, `gemv`, `ger` on CPU, CUDA and Vulkan: wall, pipelined, transfer-inclusive and GPU-timestamp time; PyTorch side `benchmarks/blas/level2_torch_benchmark.py` | `benchmarks/blas/gpu_level2_benchmark.cpp` |
 | `argmax_benchmark` | sequential vs parallel last-axis argmax across thread counts | `benchmarks/blas/argmax_benchmark.cpp` |
 | `dot_benchmark` | `dot` on every device, the cost of one API call, API vs direct kernel | `benchmarks/blas/dot_benchmark.cpp` |
 | `elementwise_benchmark` | `add` and `mul` on every device through the public API | `benchmarks/elementwise_benchmark.cpp` |

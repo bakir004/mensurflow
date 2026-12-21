@@ -126,8 +126,12 @@ bool has_tunable_matmul(Device device) {
 // Metal kernel yet), then x [80, 24].
 void test_tune(Device device) {
     const Execution on = test::execution_on(device);
-    const Algorithm mlp([on](const std::vector<Tensor>& in) {
-        const Tensor h = add(matmul(in[0], in[1], on), in[3], on);
+    // The bias is added only where add has a kernel (the Vulkan backend has matmul alone so far).
+    const bool bias = detail::Registry::instance().dispatcher().find(
+                          {detail::OpId::Add, device.type, DType::F32}) != nullptr;
+    const Algorithm mlp([on, bias](const std::vector<Tensor>& in) {
+        const Tensor product = matmul(in[0], in[1], on);
+        const Tensor h = bias ? add(product, in[3], on) : product;
         return std::vector<Tensor>{matmul(h, in[2], on)};
     });
     const std::vector<Tensor> inputs = {Tensor::from_vector(values(48 * 96, 1), {48, 96}, device),

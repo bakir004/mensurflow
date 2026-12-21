@@ -1,5 +1,6 @@
-// Validation and dispatch for BLAS operations. Kernels receive checked, contiguous inputs, except the
-// CPU matmul, which reads strided views in place.
+// Validation and dispatch for BLAS operations. Kernels receive checked, contiguous inputs, except
+// where a kernel reads strided views in place: matmul (CPU, CUDA, Vulkan), gemm_strided_batched,
+// and dot, scal, asum, nrm2, copy, matvec, gemv and ger on CUDA and Vulkan.
 #include "mensurflow/ops/blas.hpp"
 
 #include "core/autograd.hpp"
@@ -36,6 +37,18 @@ void require_matrix(const Tensor& t, const char* op, const char* name) {
     }
 }
 
+// The CUDA and Vulkan level-1 and level-2 kernels (dot, scal, asum, nrm2, copy, matvec, gemv, ger)
+// read any non-negative strides in place. Tensor::contiguous() on a GPU gathers through the host,
+// so their inputs are never packed here; the CPU (and Metal) kernels read packed memory, and
+// packing on the CPU is a cheap local copy.
+bool reads_strides(const Tensor& t) {
+    return t.device().type == DeviceType::CUDA || t.device().type == DeviceType::Vulkan;
+}
+
+Tensor packed_unless_strided(const Tensor& t) {
+    return reads_strides(t) || t.is_contiguous() ? t : t.contiguous();
+}
+
 } // namespace
 
 Tensor dot(const Tensor& a, const Tensor& b, Execution execution) {
@@ -59,9 +72,9 @@ Tensor dot(const Tensor& a, const Tensor& b, Execution execution) {
         return Tensor::from_host(zero.data(), {}, a.dtype(), a.device());
     }
 
-    // Kernels assume stride 1 so every backend, including MPSGraph, can take the buffer as is.
-    const Tensor x = a.strides()[0] == 1 ? a : a.contiguous();
-    const Tensor y = b.strides()[0] == 1 ? b : b.contiguous();
+    // The CPU and MPSGraph kernels take the buffer as is, so they get stride 1.
+    const Tensor x = packed_unless_strided(a);
+    const Tensor y = packed_unless_strided(b);
     Tensor out = Tensor::empty({}, a.dtype(), a.device());
     detail::dispatch(detail::OpId::Dot, {{x, y}, {out}}, execution);
     return out;
@@ -73,7 +86,7 @@ Tensor scal(float alpha, const Tensor& x, Execution execution) {
     if (x.size(0) == 0) {
         return out;
     }
-    const Tensor input = x.strides()[0] == 1 ? x : x.contiguous();
+    const Tensor input = packed_unless_strided(x);
     detail::dispatch(detail::OpId::Scal, {{input}, {out}, alpha}, execution);
     return out;
 }
@@ -85,7 +98,7 @@ Tensor asum(const Tensor& x, Execution execution) {
         return Tensor::from_host(zero.data(), {}, x.dtype(), x.device());
     }
     Tensor out = Tensor::empty({}, x.dtype(), x.device());
-    const Tensor input = x.strides()[0] == 1 ? x : x.contiguous();
+    const Tensor input = packed_unless_strided(x);
     detail::dispatch(detail::OpId::Asum, {{input}, {out}}, execution);
     return out;
 }
@@ -98,7 +111,7 @@ Tensor nrm2(const Tensor& x, Execution execution) {
     }
 
     Tensor out = Tensor::empty({}, x.dtype(), x.device());
-    const Tensor input = x.strides()[0] == 1 ? x : x.contiguous();
+    const Tensor input = packed_unless_strided(x);
     detail::dispatch(detail::OpId::Nrm2, {{input}, {out}}, execution);
     return out;
 }
@@ -111,7 +124,8 @@ Tensor copy(const Tensor& x, Execution execution) {
     if (x.numel() == 0) {
         return out;
     }
-    const Tensor input = x.contiguous();
+    // CUDA and Vulkan pack a strided view on the device; the CPU kernel copies packed memory.
+    const Tensor input = packed_unless_strided(x);
     detail::dispatch(detail::OpId::Copy, {{input}, {out}}, execution);
     return out;
 }
@@ -138,13 +152,13 @@ Tensor matvec(const Tensor& a, const Tensor& x, Execution execution) {
         return out;
     }
 
-    if (k == 0) {
+    if (k == 0 && !reads_strides(a)) {
         const std::vector<std::byte> zeros(out.nbytes());
         return Tensor::from_host(zeros.data(), {m}, a.dtype(), a.device());
     }
-    const Tensor matrix = a.is_contiguous() ? a : a.contiguous();
-    const Tensor vector = x.strides()[0] == 1 ? x : x.contiguous();
-    detail::dispatch(detail::OpId::Matvec, {{matrix, vector}, {out}}, execution);
+    // GPU kernels write the zeros of an empty product on the device, without an upload.
+    detail::dispatch(detail::OpId::Matvec,
+                     {{packed_unless_strided(a), packed_unless_strided(x)}, {out}}, execution);
     return out;
 }
 
@@ -152,6 +166,9 @@ Tensor gemv(const Tensor& a, const Tensor& x, float alpha, const Tensor* y, floa
             bool transpose_a, Execution execution) {
     require_matrix(a, "gemv", "a");
     require_vector(x, "gemv", "x");
+    if (y != nullptr) {
+        require_vector(*y, "gemv", "y");
+    }
     if (y == nullptr && beta != 0.0f) {
         throw std::invalid_argument("gemv: beta requires an output vector");
     }
@@ -172,9 +189,14 @@ Tensor gemv(const Tensor& a, const Tensor& x, float alpha, const Tensor* y, floa
         throw std::invalid_argument("gemv: output length does not match matrix dimensions");
     }
     Tensor out = Tensor::empty({output}, a.dtype(), a.device());
-    detail::OpArgs args{{a.contiguous(), x.contiguous()}, {out}};
-    if (y != nullptr) {
-        args.inputs.push_back(y->contiguous());
+    if (output == 0) {
+        return out;
+    }
+    detail::OpArgs args{{packed_unless_strided(a), packed_unless_strided(x)}, {out}};
+    // beta == 0 ignores y, so NaN or Inf in it never reaches the result (BLAS, torch.addmv). It is
+    // not passed at all, and kernels never read it.
+    if (y != nullptr && beta != 0.0f) {
+        args.inputs.push_back(packed_unless_strided(*y));
     }
     args.alpha = alpha;
     args.beta = beta;
@@ -203,7 +225,7 @@ Tensor matmul(const Tensor& a, const Tensor& b, Execution execution) {
     if (m == 0 || n == 0) {
         return out; // empty result, nothing to compute
     }
-    if (k == 0) {
+    if (k == 0 && a.device().type != DeviceType::CUDA && a.device().type != DeviceType::Vulkan) {
         // The sum over no products is zero everywhere.
         const std::vector<std::byte> zeros(out.nbytes());
         return Tensor::from_host(zeros.data(), {m, n}, a.dtype(), a.device());
@@ -211,9 +233,9 @@ Tensor matmul(const Tensor& a, const Tensor& b, Execution execution) {
 
     // The CPU kernel reads its inputs with any strides (its packing step walks every element once
     // anyway), so a transposed or sliced view goes through as it is; the backward pass below is made
-    // of such views, and copying them would cost as much as the multiplication. The kernels of other
-    // devices read flat row-major memory, so those inputs are made contiguous first.
-    const bool reads_strides = a.device().type == DeviceType::CPU;
+    // of such views, and copying them would cost as much as the multiplication.
+    // CUDA and Vulkan also consume strides; Metal still needs contiguous inputs.
+    const bool reads_strides = a.device().type != DeviceType::Metal;
     const Tensor x = reads_strides || a.is_contiguous() ? a : a.contiguous();
     const Tensor y = reads_strides || b.is_contiguous() ? b : b.contiguous();
     detail::dispatch(detail::OpId::Matmul, {{x, y}, {out}}, execution);
@@ -241,6 +263,15 @@ Tensor gemm(const Tensor& a, const Tensor& b, float alpha, const Tensor* c, floa
     if (a.device() != b.device() || (c != nullptr && c->device() != a.device())) {
         throw std::invalid_argument("gemm: tensors are on different devices");
     }
+    // GPU matrix backends own the epilogue; do not depend on unrelated elementwise kernels.
+    if ((a.device().type == DeviceType::CUDA || a.device().type == DeviceType::Vulkan) &&
+        !a.requires_grad() && !b.requires_grad() && (c == nullptr || !c->requires_grad())) {
+        const Shape expected{a.size(transpose_a ? 1 : 0), b.size(transpose_b ? 0 : 1)};
+        if (c != nullptr && c->shape() != expected) {
+            throw std::invalid_argument("gemm: c shape does not match result");
+        }
+        return gemm_strided_batched(a, b, alpha, c, beta, transpose_a, transpose_b, execution);
+    }
     const Tensor left = transpose_a ? a.transpose(0, 1) : a;
     const Tensor right = transpose_b ? b.transpose(0, 1) : b;
     Tensor result = matmul(left, right, execution);
@@ -252,7 +283,7 @@ Tensor gemm(const Tensor& a, const Tensor& b, float alpha, const Tensor* c, floa
             throw std::invalid_argument("gemm: c shape does not match result");
         }
         if (beta != 0.0f) {
-            result = add(result, scal(beta, c->view({c->numel()}), execution).view(c->shape()),
+            result = add(result, mul(*c, Tensor::full({}, beta, DType::F32, c->device()), execution),
                          execution);
         }
     } else if (beta != 0.0f) {
@@ -283,11 +314,9 @@ Tensor ger(float alpha, const Tensor& x, const Tensor& y, const Tensor* a, Execu
     if (m == 0 || n == 0) {
         return out;
     }
-    detail::OpArgs args{
-        {x.strides()[0] == 1 ? x : x.contiguous(), y.strides()[0] == 1 ? y : y.contiguous()},
-        {out}};
+    detail::OpArgs args{{packed_unless_strided(x), packed_unless_strided(y)}, {out}};
     if (a != nullptr) {
-        args.inputs.push_back(a->contiguous());
+        args.inputs.push_back(packed_unless_strided(*a));
     }
     args.alpha = alpha;
     detail::dispatch(detail::OpId::Ger, args, execution);
@@ -358,7 +387,10 @@ Tensor gemm_strided_batched(const Tensor& a, const Tensor& b, float alpha, const
                                         to_string(out_shape));
         }
         if (beta != 0.0f) {
-            initial = c->expand(out_shape).contiguous();
+            initial = c->expand(out_shape);
+            if (a.device().type != DeviceType::CUDA && a.device().type != DeviceType::Vulkan) {
+                initial = initial.contiguous();
+            }
         }
     }
 
@@ -366,7 +398,7 @@ Tensor gemm_strided_batched(const Tensor& a, const Tensor& b, float alpha, const
     if (out.numel() == 0) {
         return out;
     }
-    if (k == 0) {
+    if (k == 0 && a.device().type != DeviceType::CUDA && a.device().type != DeviceType::Vulkan) {
         // No products: the result is beta * c, or zeros.
         if (initial.defined()) {
             return scal(beta, initial.view({initial.numel()}), execution).view(out_shape);

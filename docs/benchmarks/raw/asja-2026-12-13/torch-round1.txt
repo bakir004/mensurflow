@@ -1,0 +1,90 @@
+Native/PyTorch forward and every parameter gradient: PASS (RNN, GRU, LSTM, conv_transpose1d)
+== Recurrent cells / transposed 1D convolution, allocation included ==
+machine: AMD64 AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD (24 threads)
+python 3.13.17, torch 2.15.0+cpu, numpy 2.5.5
+torch parallel info:
+  ATen/Parallel:
+  at::get_num_threads() : 2
+  at::get_num_interop_threads() : 12
+  OpenMP 2019
+  omp_get_max_threads() : 2
+  Intel(R) oneAPI Math Kernel Library Version 2026.2-Product Build 20260915 for Intel(R) 64 architecture applications
+  mkl_get_max_threads() : 2
+  Intel(R) MKL-DNN v3.13.3 (Git Hash b38f97eb6f2173513112f15a0481750b8a66e901)
+  std::thread::hardware_concurrency() : 24
+  Environment variables:
+  OMP_NUM_THREADS : [not set]
+  MKL_NUM_THREADS : [not set]
+  ATen parallel backend: OpenMP
+
+                     n | impl               | threads |  median ms |    min ms |    max ms |      rate
+PyTorch built with:
+  - C++ Version: 202002
+  - MSVC 194234444
+  - Intel(R) oneAPI Math Kernel Library Version 2026.2-Product Build 20260915 for Intel(R) 64 architecture applications
+  - Intel(R) MKL-DNN v3.13.3 (Git Hash b38f97eb6f2173513112f15a0481750b8a66e901)
+  - OpenMP 2019
+  - LAPACK is enabled (usually provided by MKL)
+  - CPU capability usage: AVX2
+  - Build settings: BLAS_INFO=mkl, BUILD_TYPE=Release, COMMIT_SHA=d0f2af8b66b20da4baa50644c0cd3f887a2eae2e, CUDA_FLAGS= -DLIBCUDACXX_ENABLE_SIMPLIFIED_COMPLEX_OPERATIONS -Xcompiler /Zc:__cplusplus -Xcompiler /Zc:preprocessor -D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR -Xcompiler /w -w -Xcompiler /FS -Xfatbin -compress-all  -Xcompiler=/wd4819,/wd4503,/wd4190,/wd4244,/wd4251,/wd4275,/wd4522 -Wno-deprecated-gpu-targets --expt-extended-lambda -DCUB_WRAPPED_NAMESPACE=at_cuda_detail -DDISABLE_CUSPARSE_DEPRECATED -DCUDA_HAS_FP16=1 -D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ -D__CUDA_NO_HALF2_OPERATORS__ -D__CUDA_NO_BFLOAT16_CONVERSIONS__, CXX_COMPILER=C:/actions-runner/_work/pytorch/pytorch/.ci/pytorch/windows/tmp_bin/sccache-cl.exe, CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /Zc:__cplusplus /D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR /bigobj /FS /utf-8 -DUSE_PTHREADPOOL -DNDEBUG -DUSE_KINETO -DSYMBOLICATE_MOBILE_DEBUG_HANDLE /wd4624 /wd4068 /wd4067 /wd4267 /wd4661 /wd4717 /wd4244 /wd4804 /wd4273, LAPACK_INFO=mkl, PERF_WITH_AVX=1, PERF_WITH_AVX2=1, TORCH_VERSION=2.15.0, USE_CUDA=0, USE_CUDNN=OFF, USE_CUSPARSELT=OFF, USE_GFLAGS=OFF, USE_GLOG=OFF, USE_GLOO=ON, USE_HIPSPARSELT=OFF, USE_MKL=ON, USE_MKLDNN=ON, USE_MPI=OFF, USE_NCCL=OFF, USE_NNPACK=OFF, USE_OPENMP=ON, USE_ROCM=OFF, USE_ROCM_KERNEL_ASSERT=OFF, USE_XCCL=OFF, USE_XPU=OFF,
+
+                rnn b1 | torch              |       1 |     0.0199 |    0.0198 |    0.0207 |      3.29
+                rnn b1 | torch              |       6 |     0.0667 |    0.0640 |    0.0685 |      0.98
+                rnn b1 | torch              |      12 |     0.0768 |    0.0761 |    0.0819 |      0.85
+                rnn b1 | torch              |      24 |     0.0990 |    0.0959 |    0.1023 |      0.66
+                gru b1 | torch              |       1 |     0.0487 |    0.0481 |    0.0494 |      4.04
+                gru b1 | torch              |       6 |     0.0999 |    0.0975 |    0.1141 |      1.97
+                gru b1 | torch              |      12 |     0.1095 |    0.1071 |    0.1125 |      1.80
+                gru b1 | torch              |      24 |     0.1325 |    0.1296 |    0.1378 |      1.48
+               lstm b1 | torch              |       1 |     0.0510 |    0.0508 |    0.0520 |      5.14
+               lstm b1 | torch              |       6 |     0.1302 |    0.1264 |    0.1368 |      2.01
+               lstm b1 | torch              |      12 |     0.1558 |    0.1542 |    0.1621 |      1.68
+               lstm b1 | torch              |      24 |     0.1992 |    0.1936 |    0.2070 |      1.32
+                rnn b4 | torch              |       1 |     0.0279 |    0.0277 |    0.0306 |      9.40
+                rnn b4 | torch              |       6 |     0.1325 |    0.1300 |    0.1372 |      1.98
+                rnn b4 | torch              |      12 |     0.1650 |    0.1612 |    0.1766 |      1.59
+                rnn b4 | torch              |      24 |     0.2316 |    0.2279 |    0.2396 |      1.13
+                gru b4 | torch              |       1 |     0.0673 |    0.0672 |    0.0751 |     11.68
+                gru b4 | torch              |       6 |     0.1705 |    0.1669 |    0.1785 |      4.61
+                gru b4 | torch              |      12 |     0.1971 |    0.1943 |    0.2021 |      3.99
+                gru b4 | torch              |      24 |     0.2708 |    0.2621 |    0.2879 |      2.90
+               lstm b4 | torch              |       1 |     0.0769 |    0.0765 |    0.0852 |     13.64
+               lstm b4 | torch              |       6 |     0.2820 |    0.2781 |    0.2875 |      3.72
+               lstm b4 | torch              |      12 |     0.3571 |    0.3528 |    0.3942 |      2.94
+               lstm b4 | torch              |      24 |     0.5106 |    0.4965 |    0.5314 |      2.05
+               rnn b32 | torch              |       1 |     0.0584 |    0.0581 |    0.0592 |     35.89
+               rnn b32 | torch              |       6 |     0.1475 |    0.1459 |    0.1539 |     14.22
+               rnn b32 | torch              |      12 |     0.1733 |    0.1697 |    0.1770 |     12.10
+               rnn b32 | torch              |      24 |     0.2466 |    0.2385 |    0.2485 |      8.50
+               gru b32 | torch              |       1 |     0.1443 |    0.1439 |    0.1605 |     43.59
+               gru b32 | torch              |       6 |     0.2160 |    0.2119 |    0.2255 |     29.13
+               gru b32 | torch              |      12 |     0.2323 |    0.2284 |    0.2342 |     27.08
+               gru b32 | torch              |      24 |     0.3195 |    0.3023 |    0.3359 |     19.69
+              lstm b32 | torch              |       1 |     0.1849 |    0.1835 |    0.2036 |     45.36
+              lstm b32 | torch              |       6 |     0.2744 |    0.2699 |    0.2895 |     30.57
+              lstm b32 | torch              |      12 |     0.2942 |    0.2851 |    0.3098 |     28.51
+              lstm b32 | torch              |      24 |     0.3971 |    0.3926 |    0.4127 |     21.12
+        transpose1d g1 | torch              |       1 |     0.1193 |    0.1187 |    0.1204 |      6.59
+        transpose1d g1 | torch              |       6 |     0.2352 |    0.2302 |    0.2408 |      3.34
+        transpose1d g1 | torch              |      12 |     0.2801 |    0.2778 |    0.2816 |      2.81
+        transpose1d g1 | torch              |      24 |     0.3507 |    0.3406 |    0.3698 |      2.24
+        transpose1d g4 | torch              |       1 |     0.2069 |    0.2062 |    0.2093 |      0.95
+        transpose1d g4 | torch              |       6 |     0.2263 |    0.2214 |    0.2298 |      0.87
+        transpose1d g4 | torch              |      12 |     0.2477 |    0.2458 |    0.2552 |      0.79
+        transpose1d g4 | torch              |      24 |     0.3143 |    0.3041 |    0.3313 |      0.63
+              dense b1 | torch              |       1 |     0.0302 |    0.0301 |    0.0313 |     26.55
+              dense b1 | torch              |       6 |     0.0301 |    0.0300 |    0.0307 |     26.63
+              dense b1 | torch              |      12 |     0.0301 |    0.0299 |    0.0331 |     26.66
+              dense b1 | torch              |      24 |     0.0301 |    0.0300 |    0.0317 |     26.69
+              dense b4 | torch              |       1 |     0.0849 |    0.0847 |    0.0873 |     37.81
+              dense b4 | torch              |       6 |     0.0972 |    0.0946 |    0.0992 |     33.03
+              dense b4 | torch              |      12 |     0.1060 |    0.1051 |    0.1083 |     30.30
+              dense b4 | torch              |      24 |     0.1378 |    0.1332 |    0.1433 |     23.30
+             dense b16 | torch              |       1 |     0.1793 |    0.1762 |    0.1939 |     71.65
+             dense b16 | torch              |       6 |     0.1361 |    0.1336 |    0.1395 |     94.39
+             dense b16 | torch              |      12 |     0.1391 |    0.1379 |    0.1452 |     92.35
+             dense b16 | torch              |      24 |     0.1703 |    0.1666 |    0.1744 |     75.44
+             dense b64 | torch              |       1 |     0.5423 |    0.5391 |    0.5513 |     94.74
+             dense b64 | torch              |       6 |     0.2605 |    0.2584 |    0.2803 |    197.27
+             dense b64 | torch              |      12 |     0.2384 |    0.2112 |    0.2443 |    215.55
+             dense b64 | torch              |      24 |     0.2146 |    0.2114 |    0.2216 |    239.47

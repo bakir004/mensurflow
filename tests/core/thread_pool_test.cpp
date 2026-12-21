@@ -76,12 +76,13 @@ int main() {
         }
 
         // Workers that went to sleep (no spinning at all) must still wake up.
+        const std::int64_t spin = cpu::pool_spin_us();
         cpu::set_pool_spin_us(0);
         for (int i = 0; i < 50; ++i) {
             std::this_thread::sleep_for(std::chrono::microseconds(200));
             check_team(i % 2 == 0 ? hardware : 3, 3);
         }
-        cpu::set_pool_spin_us(2000);
+        cpu::set_pool_spin_us(spin);
 
         // A call from inside a body is refused (one team at a time), and the outer team is unaffected.
         std::atomic<int> nested_accepted{0};

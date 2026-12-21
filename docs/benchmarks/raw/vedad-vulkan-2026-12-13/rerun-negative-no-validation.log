@@ -1,0 +1,10 @@
+﻿# 2026-12-13T18:26:33.2077823+01:00  commit 173ef31
+vulkan:0: AMD Radeon RX 5700, staging transfers
+vulkan_test.exe : vulkan_test FAILED: synchronization validation is required for this run
+At line:19 char:48
++ ... lidation" { & build-vulkan-asja/Release/vulkan_test.exe --fork-join-d ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (vulkan_test FAI...ed for this run:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+# exit 1

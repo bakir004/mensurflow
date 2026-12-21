@@ -1,0 +1,28 @@
+#version 450
+// out[i] = alpha * x[x_offset + i * x_stride]: BLAS scal, out of place, into a contiguous out.
+//
+// x may be a slice with a step, start at an offset, or be a broadcast (stride 0); it is read in
+// place. Workgroups walk the vector in a grid-stride loop, so n is not limited by the device's
+// maximum workgroup count. There is no barrier(), so invocations past n simply do nothing.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in; // the workgroup size, chosen by the host
+
+MF_INPUT(0, float, x)
+MF_OUTPUT(1, float, result)
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint x_offset;
+    uint x_stride;
+    uint out_offset;
+    float alpha;
+} p;
+
+void main() {
+    const uint threads = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += threads) {
+        result[p.out_offset + i] = p.alpha * x[p.x_offset + i * p.x_stride];
+    }
+}

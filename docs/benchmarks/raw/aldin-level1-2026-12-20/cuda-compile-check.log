@@ -1,0 +1,50 @@
+== src/backends/cuda/level1.cpp
+In file included from <wheels>/nvidia/cuda_runtime/include/driver_types.h:59,
+                 from <wheels>/nvidia/cublas/include/cublas_api.h:74,
+                 from <wheels>/nvidia/cublas/include/cublas_v2.h:69,
+                 from src/backends/cuda/level1.hpp:4,
+                 from src/backends/cuda/level1.cpp:11:
+<wheels>/nvidia/cuda_nvcc/include/crt/host_defines.h:109:9: warning: '__cdecl' redefined
+  109 | #define __cdecl
+      |         ^~~~~~~
+<built-in>: note: this is the location of the previous definition
+== src/backends/cuda/pack.cpp
+In file included from <wheels>/nvidia/cuda_runtime/include/device_types.h:59,
+                 from <wheels>/nvidia/cuda_runtime/include/builtin_types.h:56,
+                 from <wheels>/nvidia/cuda_runtime/include/cuda_runtime.h:90,
+                 from src/backends/cuda/pack.hpp:9,
+                 from src/backends/cuda/pack.cpp:3:
+<wheels>/nvidia/cuda_nvcc/include/crt/host_defines.h:109:9: warning: '__cdecl' redefined
+  109 | #define __cdecl
+      |         ^~~~~~~
+<built-in>: note: this is the location of the previous definition
+== src/backends/cuda/level2.cpp
+In file included from <wheels>/nvidia/cuda_runtime/include/driver_types.h:59,
+                 from <wheels>/nvidia/cublas/include/cublas_api.h:74,
+                 from <wheels>/nvidia/cublas/include/cublas_v2.h:69,
+                 from src/backends/cuda/level2.hpp:4,
+                 from src/backends/cuda/level2.cpp:9:
+<wheels>/nvidia/cuda_nvcc/include/crt/host_defines.h:109:9: warning: '__cdecl' redefined
+  109 | #define __cdecl
+      |         ^~~~~~~
+<built-in>: note: this is the location of the previous definition
+== src/backends/cuda/backend.cpp
+In file included from <wheels>/nvidia/cuda_runtime/include/driver_types.h:59,
+                 from <wheels>/nvidia/cublas/include/cublas_api.h:74,
+                 from <wheels>/nvidia/cublas/include/cublas_v2.h:69,
+                 from src/backends/cuda/level1.hpp:4,
+                 from src/backends/cuda/backend.cpp:6:
+<wheels>/nvidia/cuda_nvcc/include/crt/host_defines.h:109:9: warning: '__cdecl' redefined
+  109 | #define __cdecl
+      |         ^~~~~~~
+<built-in>: note: this is the location of the previous definition
+== src/backends/cuda/matrix.cpp
+In file included from <wheels>/nvidia/cuda_runtime/include/driver_types.h:59,
+                 from <wheels>/nvidia/cublas/include/cublas_api.h:74,
+                 from <wheels>/nvidia/cublas/include/cublas_v2.h:69,
+                 from src/backends/cuda/matrix.hpp:3,
+                 from src/backends/cuda/matrix.cpp:2:
+<wheels>/nvidia/cuda_nvcc/include/crt/host_defines.h:109:9: warning: '__cdecl' redefined
+  109 | #define __cdecl
+      |         ^~~~~~~
+<built-in>: note: this is the location of the previous definition

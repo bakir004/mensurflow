@@ -3,10 +3,13 @@
 #include "backends/cpu/ops/elementwise/elementwise.hpp"
 
 #include "backends/cpu/ops/elementwise/parallel_cutoffs.hpp"
+#include "backends/cpu/ops/simd_exp.hpp"
 #include "backends/cpu/threads.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <type_traits>
 
 namespace mensurflow::cpu {
 
@@ -33,6 +36,34 @@ void binary_elementwise(const Input* a, const Input* b, Output* out, std::int64_
     for (std::int64_t i = 0; i < n; ++i) {
         out[i] = static_cast<Output>(apply(a[i], b[i]));
     }
+}
+
+// Interpret an unsigned bit pattern without an out-of-range signed cast.
+template <typename T>
+T signed_bits(std::make_unsigned_t<T> bits) {
+    using U = std::make_unsigned_t<T>;
+    constexpr U maximum = static_cast<U>(std::numeric_limits<T>::max());
+    return bits <= maximum ? static_cast<T>(bits) : -1 - static_cast<T>(~bits);
+}
+
+template <typename T>
+T shift_left_value(T value, T count) {
+    using U = std::make_unsigned_t<T>;
+    if (count < 0 || count >= std::numeric_limits<U>::digits) {
+        return 0;
+    }
+    return signed_bits<T>(static_cast<U>(value) << count);
+}
+
+template <typename T>
+T shift_right_value(T value, T count) {
+    using U = std::make_unsigned_t<T>;
+    if (count < 0 || count >= std::numeric_limits<T>::digits) {
+        return value < 0 ? -1 : 0;
+    }
+    // Complement a negative value before and after shifting to extend its sign.
+    return value < 0 ? -1 - static_cast<T>(static_cast<U>(~value) >> count)
+                     : static_cast<T>(static_cast<U>(value) >> count);
 }
 
 float round_even(float value) {
@@ -307,6 +338,147 @@ void silu_backward_f32(const float* x, const float* gradient, float* out, std::i
     });
 }
 
+// ---- derivatives that need exp (elu, softplus) ----------------------------------------------------
+// An AVX2 loop over whole vectors (simd::exp_avx2) when the CPU has it, and the scalar twin
+// (simd::exp_scalar, the same operations) for the last n % 8 elements and on other machines. Threads
+// share fixed blocks of 4096 elements, so the vector / scalar split does not depend on the thread
+// count either.
+namespace {
+
+constexpr std::int64_t exp_block = 1 << 12;
+
+inline float elu_derivative(float v, float alpha) {
+    return v <= 0.0f ? alpha * simd::exp_scalar(v) : 1.0f;
+}
+
+// The largest float x with (double)beta * x <= threshold, so that x > limit exactly when the forward
+// pass (which tests beta * x > threshold in double) returns x itself.
+float softplus_limit(float beta, float threshold) {
+    const double t = threshold;
+    float x = static_cast<float>(t / beta);
+    while (static_cast<double>(beta) * x > t) {
+        x = std::nextafter(x, -std::numeric_limits<float>::infinity());
+    }
+    while (static_cast<double>(beta) * std::nextafter(x, std::numeric_limits<float>::infinity()) <=
+           t) {
+        x = std::nextafter(x, std::numeric_limits<float>::infinity());
+    }
+    return x;
+}
+
+// sigmoid(beta * v) from z = exp(-|beta * v|), which cannot overflow; 1 on the linear branch.
+inline float softplus_derivative(float v, float beta, float limit) {
+    if (v > limit) {
+        return 1.0f;
+    }
+    const float s = beta * v;
+    const float z = simd::exp_scalar(-std::fabs(s));
+    return s < 0.0f ? z / (1.0f + z) : 1.0f / (1.0f + z);
+}
+
+#ifdef MENSURFLOW_EXP_AVX2
+// n is a multiple of 8.
+MENSURFLOW_EXP_TARGET void elu_backward_avx2(const float* x, const float* g, float* out,
+                                             std::int64_t n, float alpha) {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 a = _mm256_set1_ps(alpha);
+    for (std::int64_t i = 0; i < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 negative = _mm256_cmp_ps(v, zero, _CMP_LE_OQ); // NaN: false
+        const __m256 d = _mm256_blendv_ps(one, _mm256_mul_ps(a, simd::exp_avx2(v)), negative);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(d, _mm256_loadu_ps(g + i)));
+    }
+}
+
+MENSURFLOW_EXP_TARGET void softplus_backward_avx2(const float* x, const float* g, float* out,
+                                                  std::int64_t n, float beta, float limit) {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 b = _mm256_set1_ps(beta);
+    const __m256 lim = _mm256_set1_ps(limit);
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    for (std::int64_t i = 0; i < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 s = _mm256_mul_ps(b, v);
+        const __m256 z = simd::exp_avx2(_mm256_or_ps(s, sign)); // exp(-|s|)
+        const __m256 denominator = _mm256_add_ps(one, z);
+        const __m256 sigmoid =
+            _mm256_blendv_ps(_mm256_div_ps(one, denominator), _mm256_div_ps(z, denominator),
+                             _mm256_cmp_ps(s, zero, _CMP_LT_OQ));
+        const __m256 d = _mm256_blendv_ps(sigmoid, one, _mm256_cmp_ps(v, lim, _CMP_GT_OQ));
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(d, _mm256_loadu_ps(g + i)));
+    }
+}
+#endif
+
+// out[i] = scalar(x[i]) * g[i]; vector(lo, length) does the same for a stretch of whole vectors.
+template <class Scalar, class Vector>
+void exp_derivative_loop(const float* x, const float* g, float* out, std::int64_t n, Scalar scalar,
+                         Vector vector) {
+    const bool avx2 = simd::exp_avx2_available();
+    const std::int64_t whole = n / 8 * 8;
+    const std::int64_t blocks = (whole + exp_block - 1) / exp_block;
+    MENSURFLOW_PARALLEL_FOR(if (n > parallel_work_threshold))
+    for (std::int64_t block = 0; block < blocks; ++block) {
+        const std::int64_t lo = block * exp_block;
+        const std::int64_t length = std::min(exp_block, whole - lo);
+        if (avx2) {
+            vector(lo, length);
+        } else {
+            for (std::int64_t i = lo; i < lo + length; ++i) {
+                out[i] = scalar(x[i]) * g[i];
+            }
+        }
+    }
+    for (std::int64_t i = whole; i < n; ++i) {
+        out[i] = scalar(x[i]) * g[i];
+    }
+}
+
+} // namespace
+
+void leaky_relu_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                             float negative_slope) {
+    // A select instead of a derivative times the gradient (the same bits: 1 * g is g), which the
+    // compiler turns into a vector blend; the multiply-by-derivative form stayed scalar.
+    MENSURFLOW_PARALLEL_FOR(if (n > parallel_work_threshold))
+    for (std::int64_t i = 0; i < n; ++i) {
+        const float g = gradient[i];
+        out[i] = x[i] > 0.0f ? g : g * negative_slope;
+    }
+}
+
+void elu_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                      float alpha) {
+    exp_derivative_loop(
+        x, gradient, out, n, [alpha](float value) { return elu_derivative(value, alpha); },
+        [&](std::int64_t lo, std::int64_t length) {
+#ifdef MENSURFLOW_EXP_AVX2
+            elu_backward_avx2(x + lo, gradient + lo, out + lo, length, alpha);
+#else
+            (void)lo;
+            (void)length;
+#endif
+        });
+}
+
+void softplus_backward_f32(const float* x, const float* gradient, float* out, std::int64_t n,
+                           float beta, float threshold) {
+    const float limit = softplus_limit(beta, threshold);
+    exp_derivative_loop(
+        x, gradient, out, n,
+        [beta, limit](float value) { return softplus_derivative(value, beta, limit); },
+        [&](std::int64_t lo, std::int64_t length) {
+#ifdef MENSURFLOW_EXP_AVX2
+            softplus_backward_avx2(x + lo, gradient + lo, out + lo, length, beta, limit);
+#else
+            (void)lo;
+            (void)length;
+#endif
+        });
+}
+
 void sqrt_f32(const float* x, float* out, std::int64_t n) {
     MENSURFLOW_PARALLEL_FOR(if (n > elementwise_parallel_cutoff(ElementwiseOp::sqrt)))
     for (std::int64_t i = 0; i < n; ++i) {
@@ -464,6 +636,145 @@ void hardsigmoid_f32(const float* x, float* out, std::int64_t n) {
 
 void relu6_f32(const float* x, float* out, std::int64_t n) {
     unary_elementwise<ElementwiseOp::relu6>(x, out, n, [](float v) { return std::clamp(v, 0.0f, 6.0f); });
+}
+
+void selu_f32(const float* x, float* out, std::int64_t n) {
+    // static: MSVC (C3493) does not let a capture-less lambda read a local constexpr.
+    static constexpr float scale = 1.0507009873554805f;
+    static constexpr float alpha = 1.6732632423543772f;
+    unary_elementwise<ElementwiseOp::selu>(x, out, n, [](float value) {
+        return value < 0.0f ? (scale * alpha) * std::expm1(value) : scale * value;
+    });
+}
+
+void celu_f32(const float* x, float* out, std::int64_t n, float alpha) {
+    unary_elementwise<ElementwiseOp::celu>(x, out, n, [alpha](float value) {
+        return value < 0.0f ? alpha * std::expm1(value / alpha) : value;
+    });
+}
+
+void mish_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::mish>(x, out, n, [](float value) {
+        const float softplus = value > 20.0f ? value : std::log1p(std::exp(value));
+        return value * std::tanh(softplus);
+    });
+}
+
+void softsign_f32(const float* x, float* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::softsign>(x, out, n, [](float value) {
+        return value / (1.0f + std::abs(value));
+    });
+}
+
+void hardshrink_f32(const float* x, float* out, std::int64_t n, float lambda) {
+    unary_elementwise<ElementwiseOp::hardshrink>(x, out, n, [lambda](float value) {
+        return std::abs(value) <= lambda ? 0.0f : value;
+    });
+}
+
+void softshrink_f32(const float* x, float* out, std::int64_t n, float lambda) {
+    unary_elementwise<ElementwiseOp::softshrink>(x, out, n, [lambda](float value) {
+        return std::abs(value) <= lambda ? 0.0f : value - std::copysign(lambda, value);
+    });
+}
+
+void thresholded_relu_f32(const float* x, float* out, std::int64_t n, float threshold) {
+    unary_elementwise<ElementwiseOp::thresholded_relu>(x, out, n, [threshold](float value) {
+        return value <= threshold ? 0.0f : value;
+    });
+}
+
+void bitwise_and_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_and>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return x & y; });
+}
+
+void bitwise_or_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                    std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_or>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return x | y; });
+}
+
+void bitwise_xor_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_xor>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return x ^ y; });
+}
+
+void bitwise_not_i32(const std::int32_t* x, std::int32_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::bitwise_not>(x, out, n,
+        [](std::int32_t value) { return ~value; });
+}
+
+void shift_left_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                    std::int64_t n) {
+    binary_elementwise<ElementwiseOp::shift_left>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return shift_left_value(x, y); });
+}
+
+void shift_right_i32(const std::int32_t* a, const std::int32_t* b, std::int32_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::shift_right>(a, b, out, n,
+        [](std::int32_t x, std::int32_t y) { return shift_right_value(x, y); });
+}
+
+void bitwise_and_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_and>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return x & y; });
+}
+
+void bitwise_or_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                    std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_or>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return x | y; });
+}
+
+void bitwise_xor_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_xor>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return x ^ y; });
+}
+
+void bitwise_not_i64(const std::int64_t* x, std::int64_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::bitwise_not>(x, out, n,
+        [](std::int64_t value) { return ~value; });
+}
+
+void shift_left_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                    std::int64_t n) {
+    binary_elementwise<ElementwiseOp::shift_left>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return shift_left_value(x, y); });
+}
+
+void shift_right_i64(const std::int64_t* a, const std::int64_t* b, std::int64_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::shift_right>(a, b, out, n,
+        [](std::int64_t x, std::int64_t y) { return shift_right_value(x, y); });
+}
+
+void bitwise_and_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                      std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_and>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return x != 0 && y != 0; });
+}
+
+void bitwise_or_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                     std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_or>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return x != 0 || y != 0; });
+}
+
+void bitwise_xor_bool(const std::uint8_t* a, const std::uint8_t* b, std::uint8_t* out,
+                      std::int64_t n) {
+    binary_elementwise<ElementwiseOp::bitwise_xor>(a, b, out, n,
+        [](std::uint8_t x, std::uint8_t y) { return (x != 0) != (y != 0); });
+}
+
+void bitwise_not_bool(const std::uint8_t* x, std::uint8_t* out, std::int64_t n) {
+    unary_elementwise<ElementwiseOp::bitwise_not>(x, out, n,
+        [](std::uint8_t value) { return !value; });
 }
 
 void squared_relu_f32(const float* x, float* out, std::int64_t n) {

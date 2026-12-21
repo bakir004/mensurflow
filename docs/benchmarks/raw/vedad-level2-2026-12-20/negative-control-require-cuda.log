@@ -1,0 +1,5 @@
+level 2 on cpu:0
+AMD Radeon RX 5700: Vulkan validation off, synchronization validation off
+level 2 on vulkan:0
+  chain of 48 ops: 48 dispatches, 0 submits, 0 waits, 0 transfers; reading the 3 results: 3 submits, 3 waits, 3 transfers
+gpu_level2_test FAILED: --require-cuda: no CUDA device

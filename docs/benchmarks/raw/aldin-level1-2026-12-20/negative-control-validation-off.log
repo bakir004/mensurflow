@@ -1,0 +1,3 @@
+level 1 on cpu:0
+AMD Radeon (TM) Graphics: Vulkan validation off, synchronization validation off
+gpu_level1_test FAILED: --require-validation: synchronization validation is off

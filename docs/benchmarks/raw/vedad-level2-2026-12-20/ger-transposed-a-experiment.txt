@@ -1,0 +1,36 @@
+Vulkan ger with a transposed a (a = B.transpose(0, 1), so a's columns are contiguous),
+AMD Radeon RX 5700, 2026-12-20, validation off. Median of 9 GPU timestamps of "gpu:ger" after 3
+warm-ups; GB/s counts a read once and out written once (8 n^2 bytes). Scratch program, not kept.
+
+1. First full benchmark run (level2-benchmark-before-ger-tiles.csv), one invocation per element:
+   ger transposed a 4096x4096: 35.24 ms GPU (3.8 GB/s); contiguous a: 0.524 ms (256 GB/s).
+
+2. 32 x 32 tiles through shared memory, tiles assigned row by row:
+n=1024 contiguous: 41.4 us, 203 GB/s
+n=1024 transposed: 110.3 us, 76 GB/s
+n=1056 contiguous: 43.6 us, 204 GB/s
+n=1056 transposed: 40.0 us, 223 GB/s
+n=2048 contiguous: 139.2 us, 241 GB/s
+n=2048 transposed: 616.8 us, 54 GB/s
+n=4096 contiguous: 524.6 us, 256 GB/s
+n=4096 transposed: 2752.9 us, 49 GB/s
+n=4100 contiguous: 533.2 us, 252 GB/s
+n=4100 transposed: 432.4 us, 311 GB/s
+n=4128 contiguous: 535.4 us, 255 GB/s
+n=4128 transposed: 500.6 us, 272 GB/s
+   Fast except at powers of two: the workgroups running together all read a at addresses a
+   multiple of 32 x 4 n bytes apart, the same memory channel (partition camping).
+
+3. The same tiles assigned along diagonals (kept):
+n=1024 contiguous: 41.4 us, 202 GB/s
+n=1024 transposed: 32.5 us, 258 GB/s
+n=1056 contiguous: 44.2 us, 202 GB/s
+n=1056 transposed: 41.1 us, 217 GB/s
+n=2048 contiguous: 139.3 us, 241 GB/s
+n=2048 transposed: 104.2 us, 322 GB/s
+n=4096 contiguous: 524.9 us, 256 GB/s
+n=4096 transposed: 421.2 us, 319 GB/s
+n=4100 contiguous: 533.1 us, 252 GB/s
+n=4100 transposed: 480.4 us, 280 GB/s
+n=4128 contiguous: 535.4 us, 255 GB/s
+n=4128 transposed: 461.4 us, 295 GB/s

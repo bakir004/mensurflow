@@ -1,6 +1,7 @@
 // Tests mensurflow::dot on every device this build can use: results against a float64
 // reference, views, empty input, and error handling. On a machine with a GPU build this checks
 // the vendor path; on others it checks the CPU path, with the same assertions.
+#include "core/registry.hpp"
 #include "mensurflow/mensurflow.hpp"
 #include "reference/blas.hpp"
 #include "test_util.hpp"
@@ -65,8 +66,8 @@ void test_empty(Device device) {
     test::require(nrm2(none, on).item<float>() == 0.0f, "empty nrm2 is 0");
 }
 
-// scal, asum and nrm2 only have CPU kernels. On a GPU device this runs them on the CPU anyway, which
-// checks that the inputs are copied over and the results come back to the GPU.
+// scal, asum and nrm2 on the CPU for data on any device: on a GPU device this checks that implicit
+// transfers copy the inputs over and bring the results back. gpu_level1_test covers the GPU kernels.
 void test_level_one(Device device) {
     const Execution on = Execution::CPU;
     const Tensor x = Tensor::from_vector(std::vector<float>{-3, 4, -12}, {3}, device);
@@ -128,25 +129,44 @@ void test_errors(Device device) {
 }
 
 void test_mixed_devices() {
-    const Execution on = test::execution_on(list_devices().back());
     const auto devices = list_devices();
     if (devices.size() < 2) {
         return; // Needs a GPU build.
     }
     const Tensor on_cpu = Tensor::from_vector(std::vector<float>{1, 2}, {2}, devices[0]);
     const Tensor elsewhere = on_cpu.to(devices[1]);
+    const Execution on = test::execution_on(devices[1]);
     test::require_throws<std::invalid_argument>([&] { dot(on_cpu, elsewhere, on); },
                                                 "mixed devices");
-    test::require(dot(elsewhere, elsewhere, on).item<float>() == 5.0f, "moved tensor works");
+    const auto native = detail::Registry::instance().dispatcher().find(
+        {detail::OpId::Dot, devices[1].type, DType::F32});
+    if (native != nullptr) {
+        test::require(dot(elsewhere, elsewhere, on).item<float>() == 5.0f, "moved tensor works");
+    } else {
+        // A device such as Vulkan can provide transfers/matmul without a dot kernel.
+        test::require_throws<detail::NotImplemented>([&] { dot(elsewhere, elsewhere, on); },
+                                                   "missing native dot is reported");
+    }
+    const auto cpu_result = dot(elsewhere, elsewhere, Execution::CPU);
+    test::require(cpu_result.device() == elsewhere.device(), "CPU dot returns to the data device");
+    test::require(cpu_result.item<float>() == 5.0f, "moved tensor works with explicit CPU execution");
 }
 
 } // namespace
 
 int main() {
     return test::run("dot_test", [] {
+        // Also covers ops on data that lives on another device than they run on, which copy
+        // only with implicit transfers (mensurflow/transfer.hpp).
+        ImplicitTransfers implicit;
         const auto devices = list_devices();
         test::require(!devices.empty(), "at least the CPU is available");
         for (Device device : devices) {
+            if (detail::Registry::instance().dispatcher().find(
+                    {detail::OpId::Dot, device.type, DType::F32}) == nullptr) {
+                std::cout << "  " << to_string(device) << ": no dot kernel, skipped\n";
+                continue;
+            }
             std::cout << "  dot on " << to_string(device) << '\n';
             test_matches_reference(device);
             test_known_values(device);

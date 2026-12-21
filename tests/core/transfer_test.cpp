@@ -72,6 +72,53 @@ void test_item() {
         [] { Tensor::from_vector(std::vector<float>{1}, {}).item<int>(); }, "wrong type");
 }
 
+// Transfers::Explicit (the default): ops never copy; Tensor::to is the only move, and a move to the
+// tensor's own device copies nothing.
+void test_explicit(Device device) {
+    test::require(transfers() == Transfers::Explicit, "explicit transfers by default");
+    const Device cpu{DeviceType::CPU, 0};
+    const Tensor a = Tensor::from_vector(iota(6), {2, 3});
+    const Tensor b = Tensor::from_vector(iota(6), {3, 2});
+
+    reset_transfer_stats();
+    const Tensor same = a.to(cpu);
+    test::require(same.shares_storage(a), "to() the same device shares memory");
+    test::require(transfer_stats().same_device == 1 && transfer_stats().explicit_moves == 0,
+                  "a same-device move is counted as free");
+
+    // Auto runs where the data is.
+    test::require(matmul(a, b).device() == cpu, "Auto on CPU data runs on the CPU");
+    if (device.type == DeviceType::CPU) {
+        return;
+    }
+    const Tensor g = a.to(device);
+    const Tensor gb = b.to(device);
+    test::require(transfer_stats().explicit_moves == 2 &&
+                      transfer_stats().explicit_bytes == 2 * a.nbytes(),
+                  "Tensor::to another device is counted as explicit");
+    test::require(g.to(device).shares_storage(g), "GPU -> same GPU shares memory");
+    const Tensor sum = matmul(g, gb); // Auto: on the GPU, no copy
+    test::require(sum.device() == device, "Auto on GPU data runs on that GPU");
+    test::require(transfer_stats().implicit_moves == 0, "no implicit move");
+
+    // Execution naming another device than the data: an error naming the .to() to write.
+    test::require_throws<TransferRequired>([&] { matmul(a, b, Execution::GPU); },
+                                           "Execution::GPU on CPU data");
+    test::require_throws<TransferRequired>([&] { matmul(g, gb, Execution::CPU); },
+                                           "Execution::CPU on GPU data");
+
+    // The older rule, on request: copies are made, counted and traced as implicit.
+    {
+        ImplicitTransfers implicit;
+        const Tensor host_sum = matmul(g, gb, Execution::CPU);
+        test::require(host_sum.device() == device, "implicit: the result is on the data's device");
+        test::require(host_sum.to_vector<float>() == matmul(a, b).to_vector<float>(),
+                      "implicit: same values");
+        test::require(transfer_stats().implicit_moves >= 3, "implicit: inputs and result counted");
+    }
+    test::require(transfers() == Transfers::Explicit, "the scope restores explicit transfers");
+}
+
 } // namespace
 
 int main() {
@@ -81,6 +128,7 @@ int main() {
             test_round_trip(device);
             test_to(device);
             test_contiguous(device);
+            test_explicit(device);
         }
         test_item();
     });
