@@ -1,6 +1,6 @@
 // Validation, broadcasting, and dispatch for elementwise ops. Kernels receive contiguous
-// inputs; binary arithmetic packs broadcast inputs to the output's shape, while bias_add
-// keeps its bias vector compact.
+// inputs, except CUDA's relu, which reads strides. Binary arithmetic packs broadcast inputs to the
+// output's shape, while bias_add keeps its bias vector compact.
 #include "mensurflow/ops/elementwise.hpp"
 
 #include "core/autograd.hpp"
@@ -22,7 +22,10 @@ Tensor unary_forward(detail::OpId op, const Tensor& x, DType dtype, Execution ex
     if (!x.defined()) {
         throw std::invalid_argument(std::string(detail::op_name(op)) + ": undefined tensor");
     }
-    const Tensor input = x.contiguous();
+    // The CUDA relu kernel reads any strides in place. Packing here would gather the view through
+    // the host (Tensor::contiguous() on a GPU).
+    const bool reads_strides = op == detail::OpId::Relu && x.device().type == DeviceType::CUDA;
+    const Tensor input = reads_strides ? x : x.contiguous();
     Tensor out = Tensor::empty(x.shape(), dtype, x.device());
     detail::OpArgs args{{input}, {out}};
     args.alpha = alpha;

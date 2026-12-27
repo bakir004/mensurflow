@@ -1,0 +1,6 @@
+level 2 on cpu:0
+AMD Radeon RX 5700: Vulkan validation on, synchronization validation on
+level 2 on vulkan:0
+  chain of 48 ops: 48 dispatches, 0 submits, 0 waits, 0 transfers; reading the 3 results: 3 submits, 3 waits, 3 transfers
+Vulkan validation errors: 0
+gpu_level2_test passed

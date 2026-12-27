@@ -1,9 +1,11 @@
 // The CUDA backend: device memory from the CUDA runtime, and add, sub, mul, BLAS level 1
-// (level1.cpp), the matrix family (matrix.cpp) and BLAS level 2 (level2.cpp) through cuBLAS. Plain
-// C++ that calls the runtime and cuBLAS APIs, so it builds without nvcc.
+// (level1.cpp), the matrix family (matrix.cpp) and BLAS level 2 (level2.cpp) through cuBLAS, and
+// relu (elementwise.cpp) through a kernel of our own that NVRTC compiles at run time (jit.cpp).
+// Plain C++ that calls the CUDA runtime, cuBLAS and NVRTC APIs, so it builds without nvcc.
 // Registered only when CMake found the CUDA Toolkit (MENSURFLOW_HAS_CUDA).
 #include "backends/backend.hpp"
 #include "backends/memory_counters.hpp"
+#include "backends/cuda/elementwise.hpp"
 #include "backends/cuda/level1.hpp"
 #include "backends/cuda/level2.hpp"
 #include "backends/cuda/matrix.hpp"
@@ -185,6 +187,18 @@ class CudaStream final : public Stream {
 
     cudaStream_t raw() const { return stream_; }
 
+    void count_dispatch() { ++dispatches_; }
+
+    // Kernels queued, host <-> device copies, and times the host blocked on the stream. The stream
+    // has no batches, levels or barriers; copies within the device are part of their kernel.
+    StreamStats counters() const override {
+        StreamStats stats;
+        stats.dispatches = dispatches_;
+        stats.transfers = transfers_;
+        stats.waits = waits_;
+        return stats;
+    }
+
     void retain(std::vector<Tensor> tensors) {
         while (!pending_.empty()) {
             const auto status = cudaEventQuery(pending_.front().event);
@@ -210,6 +224,7 @@ class CudaStream final : public Stream {
         check(cudaMemcpyAsync(static_cast<std::byte*>(dst.native()) + offset, src, bytes,
                               cudaMemcpyHostToDevice, stream_),
               "cudaMemcpyAsync (host to device)");
+        ++transfers_;
         synchronize(); // src is pageable host memory the caller may reuse as soon as we return
     }
 
@@ -218,11 +233,13 @@ class CudaStream final : public Stream {
         check(cudaMemcpyAsync(dst, static_cast<const std::byte*>(src.native()) + offset, bytes,
                               cudaMemcpyDeviceToHost, stream_),
               "cudaMemcpyAsync (device to host)");
+        ++transfers_;
         synchronize(); // also waits for the kernels queued before this copy
     }
 
     void synchronize() override {
         activate();
+        ++waits_;
         check(cudaStreamSynchronize(stream_), "cudaStreamSynchronize");
         for (auto& p : pending_) check(cudaEventDestroy(p.event), "cudaEventDestroy");
         pending_.clear();
@@ -234,6 +251,7 @@ class CudaStream final : public Stream {
     cublasHandle_t cublas_ = nullptr;
     struct Pending { cudaEvent_t event; std::vector<Tensor> tensors; };
     std::deque<Pending> pending_;
+    std::atomic<std::uint64_t> dispatches_{0}, transfers_{0}, waits_{0};
 };
 
 // Ops hand elementwise kernels contiguous tensors of equal shape, so n is the output's size.
@@ -277,6 +295,7 @@ void copy_then_axpy(Stream& stream, const Tensor& base, const Tensor& scaled, fl
     check(cublasSaxpy(s.cublas(), n, &alpha, TensorAccess::data<float>(scaled), 1,
                       TensorAccess::data<float>(out), 1),
           "cublasSaxpy");
+    s.count_dispatch();
 }
 
 void add_kernel(const OpArgs& args, Stream& stream) {
@@ -297,17 +316,19 @@ void mul_kernel(const OpArgs& args, Stream& stream) {
                       n, TensorAccess::data<float>(args.inputs[1]), 1,
                       TensorAccess::data<float>(out), n),
           "cublasSdgmm");
+    s.count_dispatch();
 }
 
-// Family kernels (level1.cpp, matrix.cpp, level2.cpp) queue their work and return the device workspace they
-// allocated. Their inputs, outputs and workspace stay alive until the stream passes this point, so
-// a caller may drop any of them as soon as the op returns.
+// Family kernels (level1.cpp, matrix.cpp, level2.cpp, elementwise.cpp) queue their work and return
+// the device workspace they allocated. Their inputs, outputs and workspace stay alive until the
+// stream passes this point, so a caller may drop any of them as soon as the op returns.
 using FamilyKernel = std::vector<Tensor> (*)(const OpArgs&, cublasHandle_t, cudaStream_t);
 
 template <FamilyKernel run> void retaining_kernel(const OpArgs& args, Stream& stream) {
     auto& s = static_cast<CudaStream&>(stream);
     s.activate();
     auto keep = run(args, s.cublas(), s.raw());
+    s.count_dispatch();
     try {
         keep.insert(keep.end(), args.inputs.begin(), args.inputs.end());
         keep.insert(keep.end(), args.outputs.begin(), args.outputs.end());
@@ -395,6 +416,8 @@ class CudaBackend final : public Backend {
                                    retaining_kernel<cuda_gemv>);
         dispatcher.register_kernel({OpId::Ger, DeviceType::CUDA, DType::F32},
                                    retaining_kernel<cuda_ger>);
+        dispatcher.register_kernel({OpId::Relu, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_relu>);
         // No Div: cuBLAS cannot divide elementwise. A call reports NotImplemented until a
         // dedicated CUDA kernel exists.
     }

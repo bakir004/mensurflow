@@ -1,0 +1,12 @@
+0 none                           exit 0: cuda_kernel_source_test passed
+1 fmaxf-like (NaN -> 0)          exit 1: cuda_kernel_source_test FAILED: relu_strided, contiguous 255: element 10
+2 -0 -> +0                       exit 1: cuda_kernel_source_test FAILED: relu_strided, contiguous 255: element 10
+3 bound i <= n                   exit 1: cuda_kernel_source_test FAILED: relu_strided, contiguous 1: element 1
+4 strides ignored                exit 1: cuda_kernel_source_test FAILED: relu_strided, step 3 with offset: element 1
+5 innermost stride taken as 1    exit 1: cuda_kernel_source_test FAILED: relu_strided, transposed: element 1
+6 outermost dimension dropped    exit 1: cuda_kernel_source_test FAILED: copy_strided, contiguous 2: element 1
+7 32-bit index                   exit 1: cuda_kernel_source_test FAILED: strided_offset of index 4294967297
+8 one dimension skipped          exit 1: cuda_kernel_source_test FAILED: relu_strided, transposed: element 1
+a copy ignores strides           exit 1: cuda_kernel_source_test FAILED: copy_strided, step 3 with offset: element 1
+b copy through relu              exit 1: cuda_kernel_source_test FAILED: copy_strided, contiguous 1: element 0
+9 block size off by one          exit 1: cuda_kernel_source_test FAILED: relu_strided, contiguous 512: element 511

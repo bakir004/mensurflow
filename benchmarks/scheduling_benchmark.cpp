@@ -158,6 +158,7 @@ struct Span {
 };
 std::map<long, Span> g_batches;
 
+#ifdef MENSURFLOW_ENABLE_TRACING
 void on_event(const trace::Event& e) {
     if (e.lane == nullptr || std::strncmp(e.name, "gpu:", 4) != 0) {
         return;
@@ -171,6 +172,7 @@ void on_event(const trace::Event& e) {
     s.end = std::max(s.end, e.end_ns);
     s.busy += e.end_ns - e.start_ns;
 }
+#endif
 
 double median(std::vector<double> v) {
     if (v.empty()) {
@@ -359,7 +361,9 @@ int main(int argc, char** argv) {
                     result[m].barriers = double(after.barriers - before.barriers) / iters;
                     result[m].levels = double(after.levels - before.levels) / iters;
                     // GPU time: the same iterations with the trace hook on, for timestamps.
+                    // Without tracing there are none, and the GPU columns stay empty.
                     g_batches.clear();
+#ifdef MENSURFLOW_ENABLE_TRACING
                     trace::hook.store(&on_event);
                     for (int i = 0; i < iters; ++i) {
                         run();
@@ -367,6 +371,7 @@ int main(int argc, char** argv) {
                     }
                     synchronize(device);
                     trace::hook.store(nullptr);
+#endif
                     for (const auto& [batch, span] : g_batches) {
                         if (span.end > span.start) {
                             result[m].gpu_us.push_back((span.end - span.start) / 1000.0);

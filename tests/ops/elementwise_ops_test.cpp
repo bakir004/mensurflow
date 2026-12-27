@@ -486,8 +486,11 @@ void test_mixed_devices() {
     const Tensor bias = Tensor::from_vector(std::vector<float>{1}, {1}, devices[1]);
     test::require_throws<std::invalid_argument>([&] { bias_add(column, bias); },
                                                 "bias_add mixed devices");
-    test::require(add(elsewhere, elsewhere).to_vector<float>() == (std::vector<float>{2, 4}),
-                  "moved tensor works");
+    test::require(elsewhere.to_vector<float>() == (std::vector<float>{1, 2}), "moved tensor");
+    if (supported(ops[0], devices[1])) { // add: not every GPU backend has it
+        test::require(add(elsewhere, elsewhere).to_vector<float>() == (std::vector<float>{2, 4}),
+                      "moved tensor works");
+    }
 }
 
 void test_added_cpu_ops() {

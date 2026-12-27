@@ -279,7 +279,7 @@ not silently redirect an operation to another device.
 | Operation family | CPU | CUDA | Metal | Vulkan |
 |---|---:|---:|---:|---:|
 | Basic elementwise arithmetic | Yes | Partial | Partial | No |
-| Unary elementwise operations | Yes | No | No | No |
+| Unary elementwise operations | Yes | `relu` only (GPU run pending) | No | No |
 | `dot` | Yes | Yes | Implemented, hardware validation pending | No |
 | `matvec` | Yes | No | No | No |
 | `matmul` | Yes | No | Yes | Yes (tunable) |

@@ -43,8 +43,9 @@ bool device_available(Device device);
 // CUDA, Metal, Vulkan, then CPU that is available. Explicit choices never fall back.
 Device default_device();
 
-// Counters of a device's command stream since the program started. The GPU backends that batch
-// commands fill them (Vulkan so far); elsewhere they stay zero.
+// Counters of a device's command stream since the program started. Vulkan fills all of them. CUDA
+// has no batches or barriers and fills dispatches, transfers (copies between host and device) and
+// waits. Elsewhere they stay zero.
 struct StreamStats {
     std::uint64_t dispatches = 0; // kernels recorded
     std::uint64_t transfers = 0;  // copies, fills, uploads and readbacks recorded

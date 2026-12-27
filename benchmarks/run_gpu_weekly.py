@@ -13,7 +13,7 @@ def main():
     parser.add_argument('--out', required=True)
     parser.add_argument('--bin', default='build-gpu-matrix/Release')
     parser.add_argument('--phase', choices=['tests', 'benchmarks', 'repeat', 'regression', 'tiles',
-                                            'dashboard', 'batch'],
+                                            'dashboard', 'batch', 'relu'],
                         required=True)
     parser.add_argument('--sdk', default='build-vulkan-asja/deps/sdk')
     args = parser.parse_args()
@@ -77,6 +77,17 @@ def main():
                     [observe, 'run', '--op', op, '--device', device + ':0', '--execution', 'gpu',
                      '--sizes', '64,256', '--repeat', '9', '--kernel-calls', '10', '--check', '1'],
                     MENSURFLOW_VULKAN_VALIDATION='0')
+    elif args.phase == 'relu':
+        # CUDA relu: the kernel compile check, the strict test, then the benchmarks one at a time.
+        run('cuda-jit-test.log', [binaries / 'cuda_jit_test.exe'])
+        run('relu-strict.log', [binaries / 'gpu_relu_test.exe', '--require-cuda'])
+        run('relu-benchmark.csv', [binaries / 'gpu_relu_benchmark.exe', '--rounds', '10'])
+        run('relu-torch-benchmark.csv',
+            [sys.executable, 'benchmarks/relu_torch_benchmark.py', '--rounds', '10'])
+        observe = binaries.parent / 'observability' / binaries.name / 'observe.exe'
+        run('observe-relu-cuda.json',
+            [observe, 'run', '--op', 'relu', '--device', 'cuda:0', '--execution', 'gpu',
+             '--sizes', '64,256,1024', '--repeat', '9', '--kernel-calls', '10', '--check', '1'])
     elif args.phase == 'batch':
         matrix_test = binaries / 'gpu_matrix_test.exe'
         for staging in ['0', '1']:

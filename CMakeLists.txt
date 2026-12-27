@@ -119,20 +119,34 @@ else()
     message(STATUS "OpenMP not used: CPU kernels will run single-threaded")
 endif()
 
-# CUDA: cuBLAS and the runtime are called from plain C++, so nvcc is not needed.
+# CUDA: cuBLAS and the runtime are called from plain C++, and our own kernels
+# (src/backends/cuda/kernels) are embedded as text and compiled at run time by NVRTC, so nvcc is not
+# needed. Loading them uses the runtime's library API, which CUDA 12.9 has.
 if(NOT MENSURFLOW_CUDA STREQUAL "OFF")
-    find_package(CUDAToolkit QUIET)
+    find_package(CUDAToolkit 12.9 QUIET)
     if(CUDAToolkit_FOUND)
         target_sources(mensurflow PRIVATE src/backends/cuda/backend.cpp src/backends/cuda/matrix.cpp
                                           src/backends/cuda/pack.cpp src/backends/cuda/level1.cpp
-                                          src/backends/cuda/level2.cpp)
-        target_link_libraries(mensurflow PRIVATE CUDA::cudart CUDA::cublas)
+                                          src/backends/cuda/level2.cpp src/backends/cuda/jit.cpp
+                                          src/backends/cuda/elementwise.cpp)
+        set(cuda_kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/cuda/kernels)
+        set(cuda_generated ${CMAKE_CURRENT_BINARY_DIR}/cuda)
+        file(READ ${cuda_kernels}/strided.h MENSURFLOW_CUDA_STRIDED_H)
+        file(READ ${cuda_kernels}/elementwise.cu MENSURFLOW_CUDA_ELEMENTWISE_CU)
+        configure_file(${cuda_kernels}/kernel_sources.hpp.in
+                       ${cuda_generated}/cuda_kernel_sources.hpp @ONLY)
+        # Editing a kernel reruns CMake, which embeds it again.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                     ${cuda_kernels}/strided.h ${cuda_kernels}/elementwise.cu)
+        target_include_directories(mensurflow PRIVATE ${cuda_generated})
+        target_link_libraries(mensurflow PRIVATE CUDA::cudart CUDA::cublas CUDA::nvrtc)
+        set(MENSURFLOW_HAS_CUDA ON)
         target_compile_definitions(mensurflow PRIVATE MENSURFLOW_HAS_CUDA=1)
         message(STATUS "CUDA backend: enabled (CUDA ${CUDAToolkit_VERSION})")
     elseif(MENSURFLOW_CUDA STREQUAL "ON")
-        message(FATAL_ERROR "MENSURFLOW_CUDA=ON but the CUDA Toolkit was not found")
+        message(FATAL_ERROR "MENSURFLOW_CUDA=ON but no CUDA Toolkit 12.9 or newer was found")
     else()
-        message(STATUS "CUDA backend: disabled (CUDA Toolkit not found)")
+        message(STATUS "CUDA backend: disabled (no CUDA Toolkit 12.9 or newer)")
     endif()
 endif()
 
@@ -278,6 +292,14 @@ mensurflow_add_test(gemm_batched_test tests/ops/gemm_batched_test.cpp)
 mensurflow_add_test(gpu_matrix_test tests/ops/gpu_matrix_test.cpp)
 mensurflow_add_test(gpu_level1_test tests/ops/gpu_level1_test.cpp)
 mensurflow_add_test(gpu_level2_test tests/ops/gpu_level2_test.cpp)
+mensurflow_add_test(gpu_relu_test tests/ops/gpu_relu_test.cpp)
+# The CUDA kernels' own source, run on the CPU one thread at a time: needs no CUDA, so CI covers it.
+mensurflow_add_test(cuda_kernel_source_test tests/ops/cuda_kernel_source_test.cpp)
+if(MENSURFLOW_HAS_CUDA)
+    # Compiles them with NVRTC for several architectures: needs the toolkit but no GPU.
+    mensurflow_add_test(cuda_jit_test tests/ops/cuda_jit_test.cpp)
+    target_link_libraries(cuda_jit_test PRIVATE CUDA::cudart)
+endif()
 mensurflow_add_test(ger_test tests/ops/ger_test.cpp)
 mensurflow_add_test(movement_test tests/ops/movement_test.cpp)
 mensurflow_add_test(activation_movement_test tests/ops/activation_movement_test.cpp)
@@ -482,6 +504,7 @@ if(MENSURFLOW_HAS_VULKAN)
 endif()
 mensurflow_add_benchmark(gpu_level1_benchmark benchmarks/blas/gpu_level1_benchmark.cpp)
 mensurflow_add_benchmark(gpu_level2_benchmark benchmarks/blas/gpu_level2_benchmark.cpp)
+mensurflow_add_benchmark(gpu_relu_benchmark benchmarks/gpu_relu_benchmark.cpp)
 mensurflow_add_benchmark(scheduling_benchmark benchmarks/scheduling_benchmark.cpp)
 mensurflow_add_benchmark(ger_benchmark benchmarks/blas/ger_benchmark.cpp)
 mensurflow_add_benchmark(movement_benchmark benchmarks/movement_benchmark.cpp)

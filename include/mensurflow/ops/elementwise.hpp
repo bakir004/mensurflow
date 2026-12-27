@@ -45,7 +45,8 @@ Tensor axpy(float alpha, const Tensor& x, const Tensor& y, Execution execution =
 Tensor bias_add(const Tensor& x, const Tensor& bias, Execution execution = Execution::Auto);
 
 // Unary operations return a new contiguous tensor with the same shape, dtype, and device;
-// strided and broadcast views are supported. Currently CPU float32 only. Undefined input throws
+// strided and broadcast views are supported. CPU float32 only, except relu, which also runs on CUDA
+// (forward; views are read in place on the GPU). Undefined input throws
 // invalid_argument; unsupported devices or dtypes throw NotImplemented, including empty inputs.
 
 // -x

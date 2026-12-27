@@ -123,10 +123,12 @@ shape.
     15–20 µs, even without overlap, because a barrier drains the GPU.
   - **n = 256–512:** about 1.00×.
   - **The `chain` control:** 1.00× throughout.
-- Native drivers (NVIDIA, AMD) run independent dispatches concurrently. **To do (Asja, RTX 3060;
-  Vedad, RX 5700):** run `scheduling_benchmark` on `vulkan:0` (also once with synchronization
-  validation on) and add a report. The columns to compare are overlap and GPU speedup at
-  n = 64 and 128.
+- Native drivers, measured 2026-12-27 (GPU time, serial / levels, `wide` at n = 64):
+  - **AMD, [RX 5700](../benchmarks/vgastan-rx5700-relu-scheduling-2026-12-27.md):** independent
+    dispatches do run together. 7.3× on the GPU and 2.3× on the wall clock, overlap 7.0; at n = 512
+    the GPU is already full and 1.2× is left.
+  - **NVIDIA, [RTX 3060](../benchmarks/asja-rtx3060-2026-12-27.md):** no overlap above 1.0 and
+    1.14× on the GPU. The wall clock still gains, up to 2.27×.
 
 ## 7. Not done yet
 

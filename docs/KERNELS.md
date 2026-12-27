@@ -96,7 +96,7 @@ device or missing synchronization validation into a failure.
 | `asum` | `cublasSasum`, result in device memory | `level1_reduce.comp` |
 | `nrm2` | `cublasSnrm2` (cuBLAS scales its sums), result in device memory | `level1_reduce.comp`: three scaled sums of squares (reference BLAS `snrm2`) |
 | `scal` | x packed into the output on the device, then `cublasSscal` in place | `scal.comp` |
-| `copy` | one device-to-device copy, or 2-D strided copies (`pack.cpp`) per outer index for a view that is not contiguous | a transfer command (`vkCmdCopyBuffer`) for a contiguous view; `strided_copy.comp` otherwise |
+| `copy` | one device-to-device copy, one 2-D copy where the rows are contiguous, or one launch of the `copy_strided` kernel (`pack.cpp`) | a transfer command (`vkCmdCopyBuffer`) for a contiguous view; `strided_copy.comp` otherwise |
 
 F32 forward on both GPUs (not differentiable, as on the CPU). Inputs are read in place with their
 strides: offsets, every n-th element and, on Vulkan, broadcasts (stride 0). CUDA passes a positive
@@ -162,8 +162,39 @@ the benchmarks.
 report, the Vulkan level-2 and matrix rows pass with synchronization validation and zero
 validation errors on an AMD RX 5700 as well as Asja's NVIDIA RTX 3060. The level-1 row has so far
 passed the same strict run on an AMD Radeon integrated GPU (Ryzen 5 7430U), with the level-2 test
-alongside. Its CUDA code compiles against the CUDA 12.9 headers but has not run on a GPU yet (see
-the level-1 report).
+alongside, and since 2026-12-27 on the RX 5700 and the RTX 3060. On the RTX 3060 the CUDA rows of all
+three families passed their strict tests that day ([report](benchmarks/asja-rtx3060-2026-12-27.md)).
+
+### GPU elementwise: `relu` on CUDA
+
+`relu` is the first CUDA kernel of our own; cuBLAS has nothing that expresses it.
+
+- **Source:** `src/backends/cuda/kernels/elementwise.cu`, embedded in the library as text. NVRTC
+  compiles it for the device's architecture on the first call in a process (`cuda/jit.cpp`), and the
+  CUDA runtime loads and launches it. The build needs no nvcc, but does need CUDA 12.9 or newer. At run
+  time the NVRTC DLL must be on the path, next to cuBLAS's in the toolkit's `bin`.
+- **Values:** the CPU's rule, `x < 0 ? 0 : x`, bit for bit: negatives become +0; NaN payloads, `-0`,
+  infinities and denormals pass through (denormals are not flushed).
+- **Views:** read in place with their strides (offset, stepped, transposed, broadcast, overlapping),
+  one thread per output element. A contiguous view uses a kernel without the index arithmetic. The op
+  layer does not call `Tensor::contiguous()` for CUDA's `relu`, which would go through the host.
+- **Residency:** `relu(matmul(a, b))` queues two kernels with no host copy or wait until the result is
+  read. `stream_stats` now counts kernels, host copies and waits on CUDA.
+- **Scope:** F32 forward only. `relu_backward` has no CUDA kernel, and Vulkan and Metal have no `relu`:
+  those calls are `NotImplemented`.
+
+The same file has `copy_strided`, which packs strided views for level 1 and level 2 (`cuda/pack.cpp`)
+in one launch. It replaced one `cudaMemcpy2DAsync` per row or column.
+
+Tests:
+
+- `gpu_relu_test [--require-cuda]`: the public API on every device, bit for bit.
+- `cuda_kernel_source_test`: runs the kernel source on the CPU, thread by thread, in any build.
+- `cuda_jit_test`: compiles it with NVRTC; needs the toolkit but no GPU.
+
+As of 2026-12-27 both kernels have been compiled and linked against CUDA 13.4 but **have not run on a
+GPU**. The RTX 3060 run is pending; see the
+[report](benchmarks/vgastan-rx5700-relu-scheduling-2026-12-27.md).
 
 ### CPU, CUDA and Metal operation table
 
@@ -183,7 +214,8 @@ Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and the per-person files 
 |-|-|-|-|
 |`add`, `sub`, `mul`|OpenMP, with broadcasting|cuBLAS (copy + axpy, `sdgmm`)|MPSGraph, untested|
 |`div`|OpenMP, with broadcasting|—|MPSGraph, untested|
-|`neg`, `abs`, `square`, `relu`|OpenMP, float32; tensor views supported|—|—|
+|`neg`, `abs`, `square`|OpenMP, float32; tensor views supported|—|—|
+|`relu`|OpenMP, float32; tensor views supported|own kernel, strided views in place (GPU run pending)|—|
 |`sqrt`, `exp`, `sigmoid`|OpenMP, float32; tensor views supported|—|—|
 |`axpy`, `bias_add`|OpenMP, float32; tensor views supported|—|—|
 |`cast`|OpenMP, F32/I32/F16/BF16; tensor views supported, forward only|—|—|
@@ -820,7 +852,7 @@ rectangular matrices and dimensions not divisible by tile sizes.
 * \[x] `mean(x)` — full-tensor average; empty tensors are invalid (CPU, float32).
 * \[x] `max(x)` — full-tensor maximum; empty tensors are invalid and NaNs propagate (CPU, float32).
 * \[x] `min(x)` and `prod(x)` — full-tensor minimum/product reductions.
-* \[x] `relu(x)` — negative values become +0; NaNs and signed zeros are preserved (CPU, float32).
+* \[x] `relu(x)` — negative values become +0; NaNs and signed zeros are preserved (CPU and CUDA, float32).
 * \[x] `sigmoid(x)` — stable logistic function (CPU, float32).
 * \[x] `softmax(x, axis)` — normalized exponentials along any axis, stable; forward and backward
 (CPU, float32).

@@ -10,6 +10,7 @@
 // that the squares neither overflow nor underflow.
 #include "backends/cuda/level1.hpp"
 #include "backends/cuda/pack.hpp"
+#include "backends/merged_dims.hpp"
 
 #include "core/tensor_access.hpp"
 
@@ -101,34 +102,6 @@ std::vector<Tensor> reduce(const OpArgs& args, cudaStream_t stream, cublasHandle
     return keep;
 }
 
-// A view's dimensions with the size-1 ones dropped and neighbours merged where the outer one steps
-// exactly over the inner one, outermost first. A contiguous view becomes one dimension of stride 1.
-struct Dims {
-    std::vector<std::int64_t> sizes, strides;
-};
-
-Dims merged_dims(const Tensor& t) {
-    Dims out;
-    for (int d = 0; d < t.dim(); ++d) {
-        const std::int64_t size = t.size(d), stride = t.strides()[d];
-        if (size == 1) {
-            continue;
-        }
-        if (!out.sizes.empty() && out.strides.back() == stride * size) {
-            out.sizes.back() *= size;
-            out.strides.back() = stride;
-        } else {
-            out.sizes.push_back(size);
-            out.strides.push_back(stride);
-        }
-    }
-    if (out.sizes.empty()) { // a single element
-        out.sizes.push_back(1);
-        out.strides.push_back(1);
-    }
-    return out;
-}
-
 } // namespace
 
 std::vector<Tensor> cuda_dot(const OpArgs& args, cublasHandle_t handle, cudaStream_t stream) {
@@ -182,8 +155,8 @@ std::vector<Tensor> cuda_scal(const OpArgs& args, cublasHandle_t handle, cudaStr
     return {};
 }
 
-// A contiguous view is one copy. Otherwise the innermost two merged dimensions are one
-// pack_block, once per index of the outer ones (a transposed or sliced matrix is a single block).
+// One merged dimension is a pack_vector and two are a pack_block (a transposed or sliced matrix);
+// more take one launch of the strided copy kernel.
 std::vector<Tensor> cuda_copy(const OpArgs& args, cublasHandle_t, cudaStream_t stream) {
     try {
         const Tensor& x = args.inputs[0];
@@ -197,24 +170,11 @@ std::vector<Tensor> cuda_copy(const OpArgs& args, cublasHandle_t, cudaStream_t s
         const std::size_t count = dims.sizes.size();
         if (count == 1) {
             cuda::pack_vector(dst, src, dims.sizes[0], dims.strides[0], stream);
-            return {};
-        }
-        const std::int64_t rows = dims.sizes[count - 2], cols = dims.sizes[count - 1];
-        const std::size_t outer = count - 2;
-        std::vector<std::int64_t> index(outer, 0);
-        for (std::int64_t done = 0; done < out.numel(); done += rows * cols) {
-            std::int64_t at = 0;
-            for (std::size_t d = 0; d < outer; ++d) {
-                at += index[d] * dims.strides[d];
-            }
-            cuda::pack_block(dst + done, src + at, rows, cols, dims.strides[count - 2],
-                             dims.strides[count - 1], stream);
-            for (std::size_t d = outer; d-- > 0;) { // next index, innermost of the outer dims first
-                if (++index[d] < dims.sizes[d]) {
-                    break;
-                }
-                index[d] = 0;
-            }
+        } else if (count == 2) {
+            cuda::pack_block(dst, src, dims.sizes[0], dims.sizes[1], dims.strides[0],
+                             dims.strides[1], stream);
+        } else {
+            cuda::copy_strided(dst, src, dims, stream);
         }
     } catch (...) {
         cudaStreamSynchronize(stream);

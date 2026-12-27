@@ -71,6 +71,7 @@ the threads made it faster.
 | `matmul_benchmark` | the same for matrix multiplication, in GFLOP/s | `benchmarks/blas/matmul_benchmark.cpp` |
 | `matvec_benchmark` | sequential vs parallel matrix-vector multiplication across thread counts | `benchmarks/blas/matvec_benchmark.cpp` |
 | `gpu_matrix_benchmark` | `matmul`, `gemm`, `gemm_strided_batched` on CPU, CUDA and Vulkan | `benchmarks/blas/gpu_matrix_benchmark.cpp` |
+| `gpu_relu_benchmark` | `relu` and `relu(matmul(a, b))` on CPU and CUDA: wall time, and on CUDA also pipelined and transfer-inclusive time; PyTorch side `benchmarks/relu_torch_benchmark.py` | `benchmarks/gpu_relu_benchmark.cpp` |
 | `gpu_level2_benchmark` | `matvec`, `gemv`, `ger` on CPU, CUDA and Vulkan: wall, pipelined, transfer-inclusive and GPU-timestamp time; PyTorch side `benchmarks/blas/level2_torch_benchmark.py` | `benchmarks/blas/gpu_level2_benchmark.cpp` |
 | `argmax_benchmark` | sequential vs parallel last-axis argmax across thread counts | `benchmarks/blas/argmax_benchmark.cpp` |
 | `dot_benchmark` | `dot` on every device, the cost of one API call, API vs direct kernel | `benchmarks/blas/dot_benchmark.cpp` |

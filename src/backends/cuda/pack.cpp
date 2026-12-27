@@ -1,6 +1,8 @@
 // Device-side packing for the CUDA BLAS kernels; see pack.hpp. Moved here from level2.cpp so that
 // the level-1 kernels (level1.cpp) share it.
 #include "backends/cuda/pack.hpp"
+#include "backends/cuda/jit.hpp"
+#include "backends/cuda/strided_dims.hpp"
 
 #include "core/tensor_access.hpp"
 
@@ -41,6 +43,19 @@ void copy_runs(float* dst, std::int64_t dst_pitch, const float* src, std::int64_
 
 } // namespace
 
+void copy_strided(float* dst, const float* src, const Dims& dims, cudaStream_t stream) {
+    long long n = 1;
+    for (const std::int64_t size : dims.sizes) {
+        n *= size;
+    }
+    if (n == 0) {
+        return;
+    }
+    StridedDims layout = strided_dims(dims);
+    void* args[] = {&src, &dst, &n, &layout};
+    launch_elementwise("copy_strided", n, args, stream);
+}
+
 void pack_vector(float* dst, const float* src, std::int64_t n, std::int64_t stride,
                  cudaStream_t stream) {
     if (n == 0) {
@@ -80,14 +95,9 @@ void pack_block(float* dst, const float* src, std::int64_t rows, std::int64_t co
         for (std::int64_t filled = 1; filled < cols; filled *= 2) {
             copy_runs(dst + filled, cols, dst, cols, std::min(filled, cols - filled), rows, stream);
         }
-    } else if (rows <= cols) {
-        for (std::int64_t r = 0; r < rows; ++r) { // one strided gather per row
-            copy_runs(dst + r * cols, 1, src + r * rs, cs, 1, cols, stream);
-        }
     } else {
-        for (std::int64_t c = 0; c < cols; ++c) { // one strided gather per column
-            copy_runs(dst + c, cols, src + c * cs, rs, 1, rows, stream);
-        }
+        // One launch. A cudaMemcpy2DAsync per row or column would queue thousands of tiny copies.
+        copy_strided(dst, src, {{rows, cols}, {rs, cs}}, stream);
     }
 }
 
