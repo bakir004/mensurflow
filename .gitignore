@@ -25,3 +25,7 @@ mensurflow_online_tuning.txt
 compile_commands.json
 .neon
 .env
+
+# Local matmul agent skill and benchmark helper.
+/.agents/skills/matmul-maintainer/
+/benchmarks/run_matmul.py

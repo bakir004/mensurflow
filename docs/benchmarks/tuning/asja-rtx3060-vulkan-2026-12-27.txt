@@ -1,0 +1,6 @@
+# RTX 3060, driver 617.42, revision 0b9e9e6.
+# Exact-shape settings. Times are medians of ten synchronized wall round medians.
+machine AMD Ryzen 9 5900X 12-Core Processor | NVIDIA GeForce RTX 3060
+matmul vulkan v1 m=64 n=64 k=64 -> bm=32 bn=32 bk=16 tm=2 tn=2 | 0.09155 ms (default 0.09680 ms) tested
+matmul vulkan v1 m=127 n=193 k=65 -> bm=32 bn=32 bk=16 tm=2 tn=2 | 0.09270 ms (default 0.09915 ms) tested
+matmul vulkan v1 m=1024 n=1024 k=1024 -> bm=64 bn=128 bk=16 tm=4 tn=8 | 0.93015 ms (default 1.00385 ms) tested

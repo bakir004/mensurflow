@@ -36,7 +36,7 @@ bit-identical CPU/GPU reductions.
 |---|---|---|
 | `matmul` | cuBLAS SGEMM; row/column-major views read directly, other strides packed on device | Existing tunable tiled shader for contiguous inputs; tiled strided path for views |
 | `gemm` | Matrix family owns alpha/beta and optional C; no separate scaling kernel required | Tiled shader with alpha/beta epilogue and strided C |
-| `gemm_strided_batched` | One cuBLAS strided-batched call for regular batches; per-matrix device fallback for irregular layouts | One tiled dispatch per matrix; arbitrary batch broadcasting and input strides |
+| `gemm_strided_batched` | One cuBLAS strided-batched call for regular batches; per-matrix device fallback for irregular layouts | One tiled dispatch for a single batch dimension within the device's grid limit; per-matrix dispatch for other batch shapes |
 
 F32 forward execution only on GPUs; the existing autograd engine remains CPU-only.
 The matrix family accepts empty products, offsets, transposes, sliced/expanded

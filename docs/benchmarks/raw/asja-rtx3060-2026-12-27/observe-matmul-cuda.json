@@ -1,0 +1,11 @@
+{"tracing":true,"threads":24,"hardware_threads":24,"build":"simd","devices":["cpu:0","cuda:0","vulkan:0"],"op":"matmul","unit":"matrix side N","device":"cuda:0","execution":"gpu","results":[
+{"size":64,"inputs":[[64,64],[64,64]],"bytes":49152,"flops":524288,"calls":9,"measured_s":0.0010653,"mean_ms":0.118022222,"median_ms":0.1151,"min_ms":0.0926,"max_ms":0.2153,"p10_ms":0.09284,"p90_ms":0.14226,"rate":4.44228206,"rate_unit":"GFLOP/s","samples_ms":[0.0926,0.0929,0.0931,0.0954,0.1151,0.1167,0.1171,0.124,0.2153],"kernel_ms":0.0291,"gpu_ms":null,"op_ms":0.08225,"check":{"max_abs_error":0,"max_abs_value":30.5877476,"ok":true},"trace":[
+{"name":"Tensor::empty","ph":"X","pid":0,"tid":0,"ts":0,"dur":4,"args":{"device":"cuda:0","dtype":"f32","inputs":[],"outputs":[[64,64]]}},
+{"name":"kernel","ph":"X","pid":0,"tid":0,"ts":6.3,"dur":28.8,"args":{"device":"cuda:0","dtype":"f32","inputs":[[64,64],[64,64]],"outputs":[[64,64]]}},
+{"name":"matmul","ph":"X","pid":0,"tid":0,"ts":5.9,"dur":30,"args":{"device":"cuda:0","dtype":"f32","inputs":[[64,64],[64,64]],"outputs":[[64,64]]}},
+{"name":"Tensor::copy_to_host","ph":"X","pid":0,"tid":0,"ts":39.7,"dur":48.2,"args":{"device":"cuda:0","dtype":"f32","inputs":[],"outputs":[[1]]}}]},
+{"size":256,"inputs":[[256,256],[256,256]],"bytes":786432,"flops":33554432,"calls":9,"measured_s":0.0010978,"mean_ms":0.121688889,"median_ms":0.1198,"min_ms":0.1129,"max_ms":0.1404,"p10_ms":0.11418,"p90_ms":0.12824,"rate":275.739489,"rate_unit":"GFLOP/s","samples_ms":[0.1129,0.1145,0.1175,0.1198,0.1198,0.1215,0.1236,0.1252,0.1404],"kernel_ms":0.02925,"gpu_ms":null,"op_ms":0.10895,"check":{"max_abs_error":0.000114440918,"max_abs_value":108.520721,"ok":true},"trace":[
+{"name":"Tensor::empty","ph":"X","pid":0,"tid":0,"ts":0,"dur":4.2,"args":{"device":"cuda:0","dtype":"f32","inputs":[],"outputs":[[256,256]]}},
+{"name":"kernel","ph":"X","pid":0,"tid":0,"ts":6.6,"dur":29.2,"args":{"device":"cuda:0","dtype":"f32","inputs":[[256,256],[256,256]],"outputs":[[256,256]]}},
+{"name":"matmul","ph":"X","pid":0,"tid":0,"ts":6.1,"dur":30.5,"args":{"device":"cuda:0","dtype":"f32","inputs":[[256,256],[256,256]],"outputs":[[256,256]]}},
+{"name":"Tensor::copy_to_host","ph":"X","pid":0,"tid":0,"ts":40.4,"dur":72.7,"args":{"device":"cuda:0","dtype":"f32","inputs":[],"outputs":[[1]]}}]}]}

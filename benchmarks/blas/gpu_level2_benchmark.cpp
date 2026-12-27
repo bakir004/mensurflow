@@ -189,6 +189,15 @@ int main(int argc, char** argv) {
     Settings s;
     if (quick) {
         s.rounds = 1;
+    } else if (argc == 3 && std::string(argv[1]) == "--rounds") {
+        s.rounds = std::stoi(argv[2]);
+    } else if (argc != 1) {
+        std::cerr << "usage: gpu_level2_benchmark [--quick | --rounds N]\n";
+        return 1;
+    }
+    if (s.rounds < 1) {
+        std::cerr << "rounds must be positive\n";
+        return 1;
     }
     // Small, medium and large squares of every op, then the family's edge shapes: tall and wide
     // matrices (short reductions, and few outputs that take the split reduction), a single row,

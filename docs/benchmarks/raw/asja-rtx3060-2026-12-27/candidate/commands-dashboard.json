@@ -1,0 +1,164 @@
+[
+  {
+    "log": "observe-matmul-cuda.json",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\observability\\Release\\observe.exe",
+      "run",
+      "--op",
+      "matmul",
+      "--device",
+      "cuda:0",
+      "--execution",
+      "gpu",
+      "--sizes",
+      "64,256",
+      "--repeat",
+      "9",
+      "--kernel-calls",
+      "10",
+      "--check",
+      "1"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.5556740999995782
+  },
+  {
+    "log": "observe-gemm-cuda.json",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\observability\\Release\\observe.exe",
+      "run",
+      "--op",
+      "gemm",
+      "--device",
+      "cuda:0",
+      "--execution",
+      "gpu",
+      "--sizes",
+      "64,256",
+      "--repeat",
+      "9",
+      "--kernel-calls",
+      "10",
+      "--check",
+      "1"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.5510141999998268
+  },
+  {
+    "log": "observe-gemm_strided_batched-cuda.json",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\observability\\Release\\observe.exe",
+      "run",
+      "--op",
+      "gemm_strided_batched",
+      "--device",
+      "cuda:0",
+      "--execution",
+      "gpu",
+      "--sizes",
+      "64,256",
+      "--repeat",
+      "9",
+      "--kernel-calls",
+      "10",
+      "--check",
+      "1"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.5730427000003147
+  },
+  {
+    "log": "observe-matmul-vulkan.json",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\observability\\Release\\observe.exe",
+      "run",
+      "--op",
+      "matmul",
+      "--device",
+      "vulkan:0",
+      "--execution",
+      "gpu",
+      "--sizes",
+      "64,256",
+      "--repeat",
+      "9",
+      "--kernel-calls",
+      "10",
+      "--check",
+      "1"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.3788086999998086
+  },
+  {
+    "log": "observe-gemm-vulkan.json",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\observability\\Release\\observe.exe",
+      "run",
+      "--op",
+      "gemm",
+      "--device",
+      "vulkan:0",
+      "--execution",
+      "gpu",
+      "--sizes",
+      "64,256",
+      "--repeat",
+      "9",
+      "--kernel-calls",
+      "10",
+      "--check",
+      "1"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.4494555000001128
+  },
+  {
+    "log": "observe-gemm_strided_batched-vulkan.json",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\observability\\Release\\observe.exe",
+      "run",
+      "--op",
+      "gemm_strided_batched",
+      "--device",
+      "vulkan:0",
+      "--execution",
+      "gpu",
+      "--sizes",
+      "64,256",
+      "--repeat",
+      "9",
+      "--kernel-calls",
+      "10",
+      "--check",
+      "1"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.46371670000007725
+  }
+]

@@ -1,0 +1,1 @@
+spirv-val --target-env vulkan1.2 build-gpu-matrix/vulkan/gemm.spv exit 0

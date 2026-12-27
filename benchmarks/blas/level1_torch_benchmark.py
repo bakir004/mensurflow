@@ -53,8 +53,17 @@ def nbytes(op, n):
 
 
 def main():
-    quick = "--quick" in sys.argv
-    rounds = 1 if quick else 3
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--quick", action="store_true")
+    group.add_argument("--rounds", type=int, default=3)
+    args = parser.parse_args()
+    quick = args.quick
+    rounds = 1 if quick else args.rounds
+    if rounds < 1:
+        parser.error("--rounds must be positive")
     cases = []
     for op in ("dot", "scal", "asum", "nrm2", "copy"):
         for n, label in ((4096, "small"), (1 << 20, "medium"), (1 << 24, "large")):

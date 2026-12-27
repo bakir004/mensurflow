@@ -1,0 +1,82 @@
+[
+  {
+    "log": "level1-benchmark-extra7.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_level1_benchmark.exe",
+      "--rounds",
+      "7"
+    ],
+    "environment": {},
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 479.3456641999999
+  },
+  {
+    "log": "level2-benchmark-extra7.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_level2_benchmark.exe",
+      "--rounds",
+      "7"
+    ],
+    "environment": {},
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 619.3777731999999
+  },
+  {
+    "log": "matrix-benchmark-extra7.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_matrix_benchmark.exe",
+      "--rounds",
+      "7"
+    ],
+    "environment": {},
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 8.99459779999961
+  },
+  {
+    "log": "level1-torch-benchmark-extra7.csv",
+    "command": [
+      "C:\\Users\\PC\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+      "benchmarks/blas/level1_torch_benchmark.py",
+      "--rounds",
+      "7"
+    ],
+    "environment": {},
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 22.08556819999967
+  },
+  {
+    "log": "level2-torch-benchmark-extra7.csv",
+    "command": [
+      "C:\\Users\\PC\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+      "benchmarks/blas/level2_torch_benchmark.py",
+      "--rounds",
+      "7"
+    ],
+    "environment": {},
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 13.933689699999832
+  },
+  {
+    "log": "scheduling-10-rounds.log",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\scheduling_benchmark.exe",
+      "--device",
+      "vulkan:0",
+      "--rounds",
+      "10",
+      "--csv",
+      "E:\\asja\\mensurflow\\mensurflow\\docs\\benchmarks\\raw\\asja-rtx3060-2026-12-27\\scheduling-10-rounds.csv",
+      "--markdown",
+      "E:\\asja\\mensurflow\\mensurflow\\docs\\benchmarks\\raw\\asja-rtx3060-2026-12-27\\scheduling-10-rounds.md"
+    ],
+    "environment": {},
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 17.17514149999988
+  }
+]

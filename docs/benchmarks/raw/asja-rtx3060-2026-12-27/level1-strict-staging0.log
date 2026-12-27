@@ -1,0 +1,7 @@
+level 1 on cpu:0
+level 1 on cuda:0
+NVIDIA GeForce RTX 3060: Vulkan validation on, synchronization validation on
+level 1 on vulkan:0
+  chain of 60 ops: 85 dispatches, 0 submits, 0 waits, 11 transfers; reading the 37 results: 37 submits, 37 waits, 37 transfers; the batch had 64 dependency levels and 64 barriers (69 saved)
+Vulkan validation errors: 0
+gpu_level1_test passed

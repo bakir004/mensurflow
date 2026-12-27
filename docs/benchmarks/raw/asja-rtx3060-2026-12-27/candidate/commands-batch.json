@@ -1,0 +1,104 @@
+[
+  {
+    "log": "batch-matrix-strict-staging0.log",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_matrix_test.exe",
+      "--require-gpus",
+      "--require-validation"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "1",
+      "MENSURFLOW_VULKAN_STAGING": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.7764032999998562
+  },
+  {
+    "log": "batch-matrix-strict-staging1.log",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_matrix_test.exe",
+      "--require-gpus",
+      "--require-validation"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "1",
+      "MENSURFLOW_VULKAN_STAGING": "1"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.6484140999996271
+  },
+  {
+    "log": "matmul-profile-validated.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\vulkan_matmul_tune_benchmark.exe",
+      "1",
+      "--require-validation",
+      "docs\\benchmarks\\tuning\\asja-rtx3060-vulkan-2026-12-27.txt"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "1",
+      "MENSURFLOW_VULKAN_STAGING": "1"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 7.337522399999671
+  },
+  {
+    "log": "batch-baseline-pass1.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_matrix_benchmark_baseline.exe",
+      "--batch-comparison",
+      "5"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 1.1948965000001408
+  },
+  {
+    "log": "batch-candidate-pass1.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_matrix_benchmark.exe",
+      "--batch-comparison",
+      "5"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.4863384000000224
+  },
+  {
+    "log": "batch-candidate-pass2.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_matrix_benchmark.exe",
+      "--batch-comparison",
+      "5"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 0.41997280000032333
+  },
+  {
+    "log": "batch-baseline-pass2.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\gpu_matrix_benchmark_baseline.exe",
+      "--batch-comparison",
+      "5"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 1.1129879000000074
+  }
+]

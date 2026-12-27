@@ -1,0 +1,30 @@
+[
+  {
+    "log": "matmul-tiles-10-rounds.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\vulkan_matmul_tune_benchmark.exe",
+      "10"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "0"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 9.75853200000006
+  },
+  {
+    "log": "matmul-tiles-validated.csv",
+    "command": [
+      "E:\\asja\\mensurflow\\mensurflow\\build-gpu-matrix\\Release\\vulkan_matmul_tune_benchmark.exe",
+      "1",
+      "--require-validation"
+    ],
+    "environment": {
+      "MENSURFLOW_VULKAN_VALIDATION": "1",
+      "MENSURFLOW_VULKAN_STAGING": "1"
+    },
+    "revision": "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
+    "exit_code": 0,
+    "seconds": 6.9501026999998885
+  }
+]

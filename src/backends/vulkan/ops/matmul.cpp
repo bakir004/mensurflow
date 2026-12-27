@@ -58,6 +58,7 @@ struct GemmParams {
     std::uint32_t a_row, a_col, b_row, b_col;
     std::uint32_t initial_offset, initial_row, initial_col;
     float alpha, beta;
+    std::uint32_t a_batch, b_batch, c_batch, initial_batch;
 };
 
 void check_address(const Tensor& t) {
@@ -70,35 +71,61 @@ void check_address(const Tensor& t) {
     if (t.numel() != 0) { u32(lo); u32(hi); }
 }
 
+void launch_gemm(const Tensor& a, const Tensor& b, const Tensor& initial, const Tensor& c,
+                 const detail::OpArgs& args, detail::Stream& stream, const MatmulConfig& config,
+                 std::uint32_t batches) {
+    for (const Tensor* t : {&a, &b, &c}) {
+        check_address(*t);
+    }
+    if (initial.defined()) {
+        check_address(initial);
+    }
+    // check_address proves every final address fits the shader's 32-bit indexing.
+    // A broadcast batch has stride zero and reuses the same device data.
+    const auto stride = [](const Tensor& t, int d) {
+        return static_cast<std::uint32_t>(t.strides()[d < 0 ? t.dim() + d : d]);
+    };
+    const auto batch_stride = [&](const Tensor& t) {
+        return batches > 1 && t.defined() ? stride(t, 0) : 0u;
+    };
+    const auto m = a.size(-2), n = b.size(-1), k = a.size(-1);
+    const GemmParams p{u32(m), u32(n), u32(k), offset(a), offset(b), offset(c),
+        stride(a, -2), stride(a, -1), stride(b, -2), stride(b, -1),
+        initial.defined() ? offset(initial) : 0, initial.defined() ? stride(initial, -2) : 0,
+        initial.defined() ? stride(initial, -1) : 0, args.alpha,
+        initial.defined() ? args.beta : 0.0f, batch_stride(a), batch_stride(b),
+        batch_stride(c), batch_stride(initial)};
+    Grid grid = groups_2d(m, n, config.bm, config.bn);
+    grid.z = batches;
+    // Empty K and beta=0 still need valid descriptors, though those bindings are unread.
+    launch(stream, shaders::gemm, grid, {in(a.numel() ? a : c), in(b.numel() ? b : c), out(c),
+        in(initial.defined() ? initial : c)}, p,
+        {u32(threads(config)), u32(config.bm), u32(config.bn), u32(config.bk),
+         u32(config.tm), u32(config.tn), batches > 1 ? 1u : 0u});
+}
+
 void gemm_kernel(const detail::OpArgs& args, detail::Stream& stream) {
     MatmulConfig config;
     if (args.tuning.size == 5) {
         const auto& v = args.tuning.values;
         config = {v[0], v[1], v[2], v[3], v[4]};
     }
-    if (const auto why = problem(config, device_of(stream).caps()); !why.empty()) {
+    const auto& caps = device_of(stream).caps();
+    if (const auto why = problem(config, caps); !why.empty()) {
         throw std::invalid_argument("Vulkan gemm: " + why);
+    }
+    const Tensor& result = args.outputs[0];
+    if (result.dim() == 3 && result.size(0) > 1 && result.size(0) <= caps.max_group_count[2]) {
+        // The API expands all input batch dimensions, so rank-three tensors share one
+        // linear batch index even when a matrix or the initial value is broadcast.
+        launch_gemm(args.inputs[0], args.inputs[1],
+                    args.inputs.size() > 2 ? args.inputs[2] : Tensor{}, result,
+                    args, stream, config, u32(result.size(0)));
+        return;
     }
     detail::matrix_batches(args, [&](const Tensor& a, const Tensor& b,
                                      const Tensor& initial, const Tensor& c) {
-        for (const Tensor* t : {&a, &b, &c}) check_address(*t);
-        if (initial.defined()) check_address(initial);
-        // check_address proves every final address fits the shader's 32-bit indexing.
-        const auto stride = [](const Tensor& t, int d) {
-            return static_cast<std::uint32_t>(t.strides()[d]);
-        };
-        const GemmParams p{u32(a.size(0)), u32(b.size(1)), u32(a.size(1)),
-            offset(a), offset(b), offset(c), stride(a, 0), stride(a, 1),
-            stride(b, 0), stride(b, 1), initial.defined() ? offset(initial) : 0,
-            initial.defined() ? stride(initial, 0) : 0,
-            initial.defined() ? stride(initial, 1) : 0, args.alpha,
-            initial.defined() ? args.beta : 0.0f};
-        // Empty K and beta=0 still need valid descriptors, though those bindings are unread.
-        launch(stream, shaders::gemm, groups_2d(a.size(0), b.size(1), config.bm, config.bn),
-            {in(a.numel() ? a : c), in(b.numel() ? b : c), out(c),
-             in(initial.defined() ? initial : c)}, p,
-            {u32(threads(config)), u32(config.bm), u32(config.bn), u32(config.bk),
-             u32(config.tm), u32(config.tn)});
+        launch_gemm(a, b, initial, c, args, stream, config, 1);
     });
 }
 

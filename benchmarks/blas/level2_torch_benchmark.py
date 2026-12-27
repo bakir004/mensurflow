@@ -53,8 +53,17 @@ def nbytes(op, rows, cols):
 
 
 def main():
-    quick = "--quick" in sys.argv
-    rounds = 1 if quick else 3
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--quick", action="store_true")
+    group.add_argument("--rounds", type=int, default=3)
+    args = parser.parse_args()
+    quick = args.quick
+    rounds = 1 if quick else args.rounds
+    if rounds < 1:
+        parser.error("--rounds must be positive")
     cases = []
     for op in ("matvec", "gemv_n", "gemv_t", "ger"):
         for n, label in ((256, "small"), (1024, "medium"), (4096, "large")):

@@ -3,13 +3,20 @@
 `gpu_matrix_benchmark` compares the F32 matrix family across available CPU, CUDA
 and Vulkan backends. It uses three warm-ups and nine samples per round, three
 rounds, and prints CSV with every sample, median/minimum/maximum and GFLOP/s.
-CPU caps are 1/12/24 (for the original 5900X run); adjust them when porting to a
+Use `--rounds N` to change the number of rounds. CPU caps are 1/12/24
+(for the original 5900X run); adjust them when porting to a
 different host. Inputs are already resident. Timings include public API output
 allocation, dispatch and synchronized one-element readback; output destruction
 is outside the timed interval. They are wall latency, not GPU timestamp duration.
 CUDA is the cuBLAS-backed reference path. Run benchmark processes sequentially,
 with validation disabled, after correctness checks. See
 [the matrix report](benchmarks/asja-rtx3060-matrix-2026-12-19.md).
+
+`vulkan_matmul_tune_benchmark [rounds]` compares Vulkan tile configurations
+against the existing tile and CUDA/cuBLAS. It checks the full output against
+an independent double-accumulation CPU reference. Each round retains nine
+synchronized wall samples and nine separate Vulkan shader timestamp samples.
+The benchmark requires a tracing build and CUDA and Vulkan devices.
 
 `gpu_level2_benchmark` does the same for `matvec`, `gemv` (both transposes) and
 `ger`, at 256/1024/4096 plus tall, wide, single-row and view shapes. It reports
@@ -18,6 +25,8 @@ average of 20 calls per readback. `transfer` uploads the inputs, calls once and
 reads the whole result. `gpu` is the Vulkan timestamp time of the shader
 dispatches; it needs a `MENSURFLOW_ENABLE_TRACING` build. CPU caps are 1, half
 and all hardware threads; `--quick` runs only the 1024 cases, one round.
+`--rounds N` sets the full suite's round count for the native level-1 and
+level-2 benchmarks and for their PyTorch references.
 `benchmarks/blas/level2_torch_benchmark.py` measures `torch.mv`/`addmv`/`addr`
 with the same shapes, caps, sampling and CSV. See
 [the level-2 report](benchmarks/vgastan-rx5700-level2-2026-12-20.md).

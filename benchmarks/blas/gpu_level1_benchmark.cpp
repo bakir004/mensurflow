@@ -196,6 +196,15 @@ int main(int argc, char** argv) {
     Settings s;
     if (quick) {
         s.rounds = 1;
+    } else if (argc == 3 && std::string(argv[1]) == "--rounds") {
+        s.rounds = std::stoi(argv[2]);
+    } else if (argc != 1) {
+        std::cerr << "usage: gpu_level1_benchmark [--quick | --rounds N]\n";
+        return 1;
+    }
+    if (s.rounds < 1) {
+        std::cerr << "rounds must be positive\n";
+        return 1;
     }
     // Small (16 KB, one Vulkan workgroup), medium (4 MB) and large (64 MB) vectors of every op,
     // then the family's edge shapes: every second element read in place, and copy of a transposed

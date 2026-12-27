@@ -18,12 +18,20 @@ Tensor values(Shape shape, Device d, int seed = 1) {
     return Tensor::from_vector(data, shape, d);
 }
 void check(const Tensor& a, const Tensor& b, const Tensor* c, float alpha, float beta,
-           bool ta = false, bool tb = false, bool plain = false) {
+           bool ta = false, bool tb = false, bool plain = false, bool check_batch_dispatch = false) {
     const auto on = test::execution_on(a.device());
     const Tensor left = ta ? a.transpose(-2, -1) : a;
     const Tensor right = tb ? b.transpose(-2, -1) : b;
+    const auto before = stream_stats(a.device());
     const Tensor actual = plain ? matmul(a, b, on) :
         gemm_strided_batched(a, b, alpha, c, beta, ta, tb, on);
+    if (check_batch_dispatch && a.device().type == DeviceType::Vulkan) {
+        const auto after = stream_stats(a.device());
+        test::require(after.dispatches == before.dispatches + 1 &&
+                          after.transfers == before.transfers && after.waits == before.waits &&
+                          after.submits == before.submits,
+                      "single Vulkan batch dispatch with resident inputs");
+    }
     Shape ashape = actual.shape(), bshape = actual.shape();
     ashape.back() = left.size(-1);
     bshape[bshape.size() - 2] = right.size(-2);
@@ -66,7 +74,8 @@ void exercise(Device d) {
     check(a, b, &bias, 0.5f, -2.0f, false, true);
     check(values({4,7,9}, d), values({4,9,11}, d, 2), nullptr, 1, 0);
     auto full_c = values({4,7,11}, d, 3);
-    check(values({4,7,9}, d), values({9,11}, d, 2), &full_c, 0.75f, -0.5f);
+    check(values({4,7,9}, d), values({9,11}, d, 2), &full_c, 0.75f, -0.5f,
+          false, false, false, true);
     auto offset_a = values({9,20}, d).slice(0, 1, 8).slice(1, 1, 19, 2);
     auto offset_b = values({18,13}, d, 2).slice(0, 0, 18, 2).slice(1, 1, 12);
     auto offset_c = values({7,22}, d, 3).slice(1, 0, 22, 2);
