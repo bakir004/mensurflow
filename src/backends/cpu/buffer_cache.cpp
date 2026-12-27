@@ -113,7 +113,10 @@ Cache& cache() {
 
 } // namespace
 
-void* allocate_buffer(std::size_t bytes) {
+void* allocate_buffer(std::size_t bytes, bool* reused) {
+    if (reused != nullptr) {
+        *reused = false;
+    }
     if (bytes == 0) {
         return nullptr;
     }
@@ -136,6 +139,9 @@ void* allocate_buffer(std::size_t bytes) {
             c.by_age.erase(it);
             c.cached -= rounded;
             ++c.hits;
+            if (reused != nullptr) {
+                *reused = true;
+            }
             return data;
         }
         ++c.misses;

@@ -129,7 +129,10 @@ Colours and marks:
   - stats: wall time, time per iteration, kernel calls, bytes moved each way, dispatches per submit, host waiting
     on the GPU, GPU busy, **GPU overlap** (the commands' GPU time over each batch's span: above 1.0× they ran
     together), the result against the CPU, the program's data moves (explicit `Tensor::to` moves, implicit
-    moves, bytes) and any `ctx.metric(...)` the program reports;
+    moves, bytes), its tensor memory (allocations, reused from the pool, new driver allocations, peak MiB;
+    `memory_stats`) and any `ctx.metric(...)` the program reports;
+  - **Memory**: every tensor as a live interval, the fewest buffers per size group (interval colouring), one
+    arena layout and the peak alive (`plan_memory`, docs/plan/MEMORY_REUSE.md);
   - time by span;
   - every event;
   - the program's source. Hover a line to light up its spans, or a span to light up its line.

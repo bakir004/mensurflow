@@ -23,5 +23,6 @@
 #include "mensurflow/ops/sort.hpp"
 #include "mensurflow/shape.hpp"
 #include "mensurflow/tensor.hpp"
+#include "mensurflow/memory_plan.hpp"
 #include "mensurflow/transfer.hpp"
 #include "mensurflow/tuning.hpp"

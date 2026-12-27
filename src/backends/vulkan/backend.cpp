@@ -65,6 +65,15 @@ class VulkanBackend final : public Backend {
         return devices_.at(static_cast<std::size_t>(index))->stream();
     }
 
+    MemoryStats memory_stats(int index) const override {
+        const vk::MemoryPool& pool = devices_.at(static_cast<std::size_t>(index))->memory();
+        return pool.tensors().snapshot(pool.stats().cached_bytes);
+    }
+
+    void reset_memory_stats(int index) override {
+        devices_.at(static_cast<std::size_t>(index))->memory().tensors().reset();
+    }
+
     void register_kernels(Dispatcher& dispatcher) override {
         vk::register_matmul(dispatcher, smallest_limits());
         vk::register_level1(dispatcher);

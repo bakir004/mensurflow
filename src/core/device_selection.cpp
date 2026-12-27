@@ -17,6 +17,14 @@ StreamStats stream_stats(Device device) {
     return detail::Registry::instance().get(device).stream(device.index).counters();
 }
 
+MemoryStats memory_stats(Device device) {
+    return detail::Registry::instance().get(device).memory_stats(device.index);
+}
+
+void reset_memory_stats(Device device) {
+    detail::Registry::instance().get(device).reset_memory_stats(device.index);
+}
+
 namespace {
 std::atomic<GpuSchedule>& schedule_storage() {
     static std::atomic<GpuSchedule> schedule{[] {

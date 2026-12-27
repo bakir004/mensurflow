@@ -57,6 +57,20 @@ struct StreamStats {
 
 StreamStats stream_stats(Device device);
 
+// Tensor memory of a device (docs/plan/MEMORY_REUSE.md). Counts start at program start or the last
+// reset_memory_stats; bytes are what tensors asked for (pools may round them up).
+struct MemoryStats {
+    std::uint64_t allocations = 0; // tensor buffers handed out
+    std::uint64_t reused = 0;      // of those, served from the backend's pool instead of the driver
+    std::uint64_t live_bytes = 0;  // held by tensors now
+    std::uint64_t peak_bytes = 0;  // the most live_bytes reached
+    std::uint64_t cached_bytes = 0; // freed and kept by the pool for reuse (rounded sizes)
+};
+
+MemoryStats memory_stats(Device device);
+// Zeroes allocations and reused, and sets peak_bytes to live_bytes.
+void reset_memory_stats(Device device);
+
 // Blocks until everything queued on the device has finished.
 void synchronize(Device device);
 

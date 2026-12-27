@@ -1,6 +1,7 @@
 // Storage forwards allocation and host transfers to the device's backend.
 #include "core/storage.hpp"
 
+#include "core/memory_recorder.hpp"
 #include "core/registry.hpp"
 
 #include <cstring>
@@ -11,7 +12,10 @@ namespace mensurflow::detail {
 Storage::Storage(Device device, std::size_t nbytes)
     : device(device), nbytes(nbytes), backend_(&Registry::instance().get(device)) {
     buffer = backend_->allocate(device.index, nbytes);
+    recorded_ = record_allocation(device, nbytes);
 }
+
+Storage::~Storage() { record_free(recorded_, nbytes); }
 
 std::byte* Storage::host_data() const { return static_cast<std::byte*>(buffer->host_ptr()); }
 

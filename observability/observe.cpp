@@ -948,6 +948,10 @@ int cmd_program(const std::map<std::string, std::string>& flags) {
     };
     // Every program reports how much data it moved, and whether any move was implicit.
     const TransferStats moved_before = transfer_stats();
+    // And how its tensors were allocated (docs/plan/MEMORY_REUSE.md).
+    synchronize(device);
+    reset_memory_stats(device);
+    begin_memory_recording(device); // tensor lifetimes, for the buffer plan
     std::string error;
     try {
         program.run(ctx);
@@ -963,13 +967,45 @@ int cmd_program(const std::map<std::string, std::string>& flags) {
     ctx.metric("implicit moves", double(moved.implicit_moves - moved_before.implicit_moves));
     ctx.metric("bytes moved", double(moved.explicit_bytes + moved.implicit_bytes -
                                      moved_before.explicit_bytes - moved_before.implicit_bytes));
+    const std::vector<MemoryEvent> memory_events = end_memory_recording();
+    const MemoryPlan plan = plan_memory(memory_events);
+    std::string plan_json = "{\"events\":" + std::to_string(memory_events.size()) +
+                            ",\"tensors\":" + std::to_string(plan.tensors) +
+                            ",\"buffers\":" + std::to_string(plan.buffers) +
+                            ",\"allocated_bytes\":" + num(double(plan.allocated_bytes)) +
+                            ",\"grouped_bytes\":" + num(double(plan.grouped_bytes)) +
+                            ",\"peak_bytes\":" + num(double(plan.peak_bytes)) +
+                            ",\"arena_bytes\":" + num(double(plan.arena_bytes)) + ",\"groups\":[";
+    for (std::size_t i = 0; i < plan.groups.size(); ++i) {
+        const MemoryGroup& g = plan.groups[i];
+        plan_json += (i ? "," : "") + std::string("[") + num(double(g.bytes)) + "," +
+                     std::to_string(g.tensors) + "," + std::to_string(g.buffers) + "]";
+    }
+    // Intervals as [start, end, group, buffer, offset, freed]; capped so the output stays small.
+    plan_json += "],\"intervals\":[";
+    const std::size_t shown = std::min<std::size_t>(plan.intervals.size(), 3000);
+    for (std::size_t i = 0; i < shown; ++i) {
+        const MemoryInterval& t = plan.intervals[i];
+        plan_json += (i ? "," : "") + std::string("[") + std::to_string(t.start) + "," +
+                     std::to_string(t.end) + "," + std::to_string(t.group) + "," +
+                     std::to_string(t.buffer) + "," + num(double(t.offset)) + "," +
+                     (t.freed ? "1" : "0") + "]";
+    }
+    plan_json += "]}";
+    const MemoryStats memory = memory_stats(device);
+    if (memory.allocations > 0) {
+        ctx.metric("tensor allocations", double(memory.allocations));
+        ctx.metric("reused from the pool", double(memory.reused));
+        ctx.metric("new driver allocations", double(memory.allocations - memory.reused));
+        ctx.metric("peak tensor MiB", double(memory.peak_bytes) / (1024.0 * 1024.0));
+    }
     const double total_ms = std::chrono::duration<double, std::milli>(finished - begin).count();
     std::cout << "{" << header_json() << ",\"program\":\"" << json_escape(program.name)
               << "\",\"file\":\"" << json_escape(program.file) << "\",\"device\":\""
               << to_string(device) << "\",\"execution\":\"" << execution_label(ctx.execution)
               << "\",\"iterations\":" << ctx.iterations << ",\"check\":" << check
               << ",\"transfers\":\"" << transfers_name(transfers()) << "\",\"metrics\":["
-              << metrics << "]"
+              << metrics << "],\"memory_plan\":" << plan_json
               << ",\"total_ms\":" << num(total_ms)
               << ",\"iteration_ms\":" << num(total_ms / ctx.iterations) << ",\"error\":\""
               << json_escape(error) << "\",\"traceEvents\":"

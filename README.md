@@ -416,6 +416,7 @@ The detailed plans are:
 - [`docs/plan/VULKAN_DESIGN.md`](docs/plan/VULKAN_DESIGN.md)
 - [`docs/plan/ONLINE_AUTOTUNING.md`](docs/plan/ONLINE_AUTOTUNING.md): tuning while the program runs (`--mf-autotune`), with no wrappers; the framework is in place, the search and GPU timing are next
 - [`docs/plan/SCHEDULING.md`](docs/plan/SCHEDULING.md): the GPU scheduling contract: dependency levels instead of a barrier per command, buffer renaming, and how to measure overlap
+- [`docs/plan/MEMORY_REUSE.md`](docs/plan/MEMORY_REUSE.md): buffers as registers: pools on every backend (CUDA to be measured), `memory_stats`, and a liveness analyser (`plan_memory`) with a Memory panel on the Programs page
 - [`docs/plan/GPU_MEMORY.md`](docs/plan/GPU_MEMORY.md): plan for GPU out-of-memory handling and memory statistics
 - [`docs/plan/ADVANTAGES.md`](docs/plan/ADVANTAGES.md): where this library can do better than PyTorch and TensorFlow
 - [`docs/plan/OBSERVABILITY_REWRITE.md`](docs/plan/OBSERVABILITY_REWRITE.md): the new dashboard: shared Neon results per person, Kernels / Programs / Benchmarks (vs PyTorch) views, grid autotune UI

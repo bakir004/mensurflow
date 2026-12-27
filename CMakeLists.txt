@@ -43,6 +43,7 @@ add_library(mensurflow
     src/core/tensor.cpp
     src/core/tuning.cpp
     src/core/transfer.cpp
+    src/core/memory_plan.cpp
     src/core/online_tuning.cpp
     src/ops/blas.cpp
     src/ops/conv.cpp
@@ -249,6 +250,8 @@ mensurflow_add_test(dispatcher_test tests/core/dispatcher_test.cpp)
 mensurflow_add_test(tuning_test tests/core/tuning_test.cpp)
 mensurflow_add_test(online_tuning_test tests/core/online_tuning_test.cpp)
 mensurflow_add_test(transfer_test tests/core/transfer_test.cpp)
+mensurflow_add_test(memory_stats_test tests/core/memory_stats_test.cpp)
+mensurflow_add_test(memory_plan_test tests/core/memory_plan_test.cpp)
 mensurflow_add_test(elementwise_test tests/ops/elementwise_test.cpp)
 mensurflow_add_test(dot_test tests/ops/dot_test.cpp)
 mensurflow_add_test(elementwise_ops_test tests/ops/elementwise_ops_test.cpp)

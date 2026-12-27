@@ -7,6 +7,7 @@
 #include "mensurflow/device.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 namespace mensurflow::detail {
@@ -14,6 +15,7 @@ namespace mensurflow::detail {
 struct Storage {
     // Allocates through the device's backend; throws runtime_error if the device is unavailable.
     Storage(Device device, std::size_t nbytes);
+    ~Storage();
     Storage(const Storage&) = delete;
     Storage& operator=(const Storage&) = delete;
 
@@ -32,6 +34,7 @@ struct Storage {
 
   private:
     Backend* backend_;
+    std::uint64_t recorded_ = 0; // its number in a memory recording (memory_plan.hpp), or 0
 };
 
 } // namespace mensurflow::detail

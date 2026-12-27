@@ -1,6 +1,7 @@
 // The Programs page: pick a demo program (observability/programs/*.cpp), run it on a device, and see
 // its trace next to its source. Every run is stored, so anyone's earlier run can be reopened.
 
+import { renderMemoryPlan } from "./memory.js";
 import { renderTrace } from "./trace.js";
 import { $, PLAY, ago, api, esc, fmtMs, runJob, stopJobs } from "./util.js";
 import { currentPerson, state } from "./state.js";
@@ -33,6 +34,8 @@ export function renderPrograms(el) {
       <div class="panel"><header><h3>Runs</h3><span class="note">everyone's, newest first; click to open</span></header>
         <div class="body flush table-wrap" style="max-height:560px"><table id="p-runs"></table></div></div>
     </div>
+    <div class="panel"><header><h3>Memory</h3><span class="note">tensor lifetimes, the fewest buffers they need, and one arena layout</span></header>
+      <div class="body flush" id="p-memory"></div></div>
     <div class="panel"><header><h3>Time by span</h3></header><div class="body flush table-wrap"><table id="p-agg"></table></div></div>
     <div class="panel"><details><summary>All events</summary><div class="table-wrap" style="max-height:520px"><table id="p-events"></table></div></details></div>
     <p class="note">Add a program: drop a file in <code>observability/programs/</code> using <code>MF_PROGRAM(name, "description") { … }</code>
@@ -70,6 +73,7 @@ function draw() {
   $("p-label").textContent = d.device ? `${d.program} on ${d.device} (${d.execution || ""}) · ${d.person || ""} ${d.created_at ? "· " + ago(d.created_at) : ""}` : "";
   renderTrace(IDS, d.traceEvents, { total_ms: d.total_ms, iteration_ms: d.iteration_ms, check: d.check, metrics: d.metrics, error: d.error, source: d.source,
     empty: d.empty || (state.listing.tracing ? "No events." : "Tracing is off in this build: configure with -DMENSURFLOW_ENABLE_TRACING=ON.") });
+  renderMemoryPlan($("p-memory"), d.memory_plan);
 }
 
 async function loadRuns() {

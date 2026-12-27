@@ -27,7 +27,8 @@ namespace mensurflow::cpu {
 constexpr std::size_t cache_min_bytes = 256 * 1024;
 
 // A block of at least `bytes` bytes, 64-byte aligned; nullptr for 0 bytes. Throws std::bad_alloc.
-void* allocate_buffer(std::size_t bytes);
+// *reused (when given) tells whether the block came from the cache.
+void* allocate_buffer(std::size_t bytes, bool* reused = nullptr);
 // Frees a block from allocate_buffer, given the same `bytes`.
 void free_buffer(void* data, std::size_t bytes);
 

@@ -2,6 +2,7 @@
 // through MPSGraph, and matmul through our own shaders (gemm.mm). Objective-C++ compiled with ARC. Registered only on macOS
 // (MENSURFLOW_HAS_METAL).
 #include "backends/backend.hpp"
+#include "backends/memory_counters.hpp"
 #include "backends/metal/gemm.hpp"
 
 #include "core/dispatcher.hpp"
@@ -12,29 +13,133 @@
 #import <Metal/Metal.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <new>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace mensurflow::detail {
 
 namespace {
 
-// Shared storage mode: the CPU and GPU see the same bytes (Apple silicon is unified memory),
-// so host copies are plain memcpy and Tensor can read the buffer directly.
-class MetalBuffer final : public Buffer {
+// Freed MTLBuffers, kept per size class and handed out again (docs/plan/MEMORY_REUSE.md). A new
+// MTLBuffer costs 5-10 us, and its pages are faulted in and zeroed on first use (about 25 us per
+// MiB); a reused one costs neither.
+//
+// Safe without tracking GPU completion because every Metal kernel commits its command buffer and
+// waits (gemm.mm run(), MPSGraph runWithMTLCommandQueue): when a tensor dies, no GPU work still
+// uses its buffer. If Metal kernels become asynchronous, buffers need a last_use like the Vulkan
+// pool's (src/backends/vulkan/core/memory.hpp).
+//
+// Size classes as in the CPU cache: rounded up to 1/8 of the highest power of two, at least 4 KiB,
+// so a class wastes at most 12.5%. The cache keeps at most MENSURFLOW_METAL_CACHE_MB (0 turns reuse
+// off: every tensor gets a new MTLBuffer, the older behaviour), by default the smaller of 1 GiB and
+// a quarter of the device's recommended working set; a buffer freed past that goes back to Metal.
+class MetalPool {
   public:
-    MetalBuffer(id<MTLDevice> device, std::size_t bytes) : size_(bytes) {
-        if (bytes > 0) {
-            buffer_ = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-            if (buffer_ == nil) {
+    explicit MetalPool(id<MTLDevice> device) : device_(device) {
+        const std::size_t working_set = static_cast<std::size_t>([device recommendedMaxWorkingSetSize]);
+        limit_ = std::min<std::size_t>(std::size_t{1} << 30, working_set / 4);
+        if (const char* mb = std::getenv("MENSURFLOW_METAL_CACHE_MB")) {
+            limit_ = static_cast<std::size_t>(std::strtoull(mb, nullptr, 10)) << 20;
+        }
+    }
+
+    static std::size_t size_class(std::size_t bytes) {
+        std::size_t top = 1;
+        while (top <= bytes / 2) {
+            top *= 2;
+        }
+        const std::size_t step = std::max<std::size_t>(4096, top / 8);
+        return (bytes + step - 1) / step * step;
+    }
+
+    id<MTLBuffer> acquire(std::size_t bytes, bool& reused) {
+        const std::size_t size = limit_ > 0 ? size_class(bytes) : bytes;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto found = free_.find(size);
+            if (found != free_.end() && !found->second.empty()) {
+                id<MTLBuffer> buffer = found->second.back(); // most recently freed: warmest pages
+                found->second.pop_back();
+                cached_ -= size;
+                reused = true;
+                return buffer;
+            }
+        }
+        reused = false;
+        id<MTLBuffer> buffer = [device_ newBufferWithLength:size
+                                                    options:MTLResourceStorageModeShared];
+        if (buffer == nil) {
+            trim(); // give the cache back to Metal and try once more
+            buffer = [device_ newBufferWithLength:size options:MTLResourceStorageModeShared];
+            if (buffer == nil) {
                 throw std::bad_alloc();
             }
         }
+        return buffer;
     }
+
+    void release(id<MTLBuffer> buffer) {
+        const std::size_t size = static_cast<std::size_t>([buffer length]);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cached_ + size <= limit_) {
+            free_[size].push_back(buffer);
+            cached_ += size;
+        } // else ARC frees it when `buffer` goes out of scope
+    }
+
+    void trim() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        free_.clear();
+        cached_ = 0;
+    }
+
+    std::size_t cached_bytes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return cached_;
+    }
+
+    MemoryCounters& counters() { return counters_; }
+
+  private:
+    id<MTLDevice> device_;
+    std::size_t limit_ = 0;
+    mutable std::mutex mutex_;
+    std::map<std::size_t, std::vector<id<MTLBuffer>>> free_;
+    std::size_t cached_ = 0;
+    MemoryCounters counters_;
+};
+
+// Shared storage mode: the CPU and GPU see the same bytes (Apple silicon is unified memory),
+// so host copies are plain memcpy and Tensor can read the buffer directly. The MTLBuffer may be
+// larger than size() (a pool size class).
+class MetalBuffer final : public Buffer {
+  public:
+    MetalBuffer(std::shared_ptr<MetalPool> pool, std::size_t bytes)
+        : pool_(std::move(pool)), size_(bytes) {
+        if (bytes > 0) {
+            bool reused = false;
+            buffer_ = pool_->acquire(bytes, reused);
+            pool_->counters().acquired(bytes, reused);
+        }
+    }
+
+    ~MetalBuffer() override {
+        if (buffer_ != nil) {
+            pool_->counters().released(size_);
+            pool_->release(buffer_);
+        }
+    }
+
+    MetalBuffer(const MetalBuffer&) = delete;
+    MetalBuffer& operator=(const MetalBuffer&) = delete;
 
     std::size_t size() const override { return size_; }
 
@@ -44,6 +149,7 @@ class MetalBuffer final : public Buffer {
     void* host_ptr() const override { return buffer_ == nil ? nullptr : [buffer_ contents]; }
 
   private:
+    std::shared_ptr<MetalPool> pool_;
     std::size_t size_;
     id<MTLBuffer> buffer_ = nil; // nil when size_ == 0
 };
@@ -296,6 +402,7 @@ class MetalBackend final : public Backend {
         device_ = MTLCreateSystemDefaultDevice();
         if (device_ != nil) {
             stream_ = std::make_unique<MetalStream>(device_);
+            pool_ = std::make_shared<MetalPool>(device_);
         }
     }
 
@@ -309,8 +416,14 @@ class MetalBackend final : public Backend {
     }
 
     std::shared_ptr<Buffer> allocate(int, std::size_t bytes) override {
-        return std::make_shared<MetalBuffer>(device_, bytes);
+        return std::make_shared<MetalBuffer>(pool_, bytes);
     }
+
+    MemoryStats memory_stats(int) const override {
+        return pool_->counters().snapshot(pool_->cached_bytes());
+    }
+
+    void reset_memory_stats(int) override { pool_->counters().reset(); }
 
     Stream& stream(int) override { return *stream_; }
 
@@ -328,6 +441,7 @@ class MetalBackend final : public Backend {
   private:
     id<MTLDevice> device_ = nil;
     std::unique_ptr<MetalStream> stream_;
+    std::shared_ptr<MetalPool> pool_;
 };
 
 } // namespace

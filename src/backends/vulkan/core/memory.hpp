@@ -24,6 +24,7 @@
 #pragma once
 
 #include "backends/backend.hpp"
+#include "backends/memory_counters.hpp"
 #include "backends/vulkan/core/handle.hpp"
 
 #include <atomic>
@@ -108,6 +109,10 @@ class MemoryPool {
 
     Stats stats() const;
 
+    // Tensor buffers (MemoryKind::Device through VulkanBuffer) for mensurflow::memory_stats.
+    detail::MemoryCounters& tensors() { return tensors_; }
+    const detail::MemoryCounters& tensors() const { return tensors_; }
+
   private:
     std::unique_ptr<Allocation> create(MemoryKind kind, VkDeviceSize size);
     std::uint32_t memory_type(MemoryKind kind, std::uint32_t allowed_types) const;
@@ -118,6 +123,7 @@ class MemoryPool {
     bool unified_;
     bool device_mapped_ = false;
     bool readback_cached_ = false;
+    detail::MemoryCounters tensors_;
 
     mutable std::mutex mutex_;
     std::multimap<std::pair<MemoryKind, VkDeviceSize>, std::unique_ptr<Allocation>> cache_;

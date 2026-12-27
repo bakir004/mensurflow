@@ -3,6 +3,7 @@
 // C++ that calls the runtime and cuBLAS APIs, so it builds without nvcc.
 // Registered only when CMake found the CUDA Toolkit (MENSURFLOW_HAS_CUDA).
 #include "backends/backend.hpp"
+#include "backends/memory_counters.hpp"
 #include "backends/cuda/level1.hpp"
 #include "backends/cuda/level2.hpp"
 #include "backends/cuda/matrix.hpp"
@@ -11,10 +12,14 @@
 #include "core/registry.hpp"
 #include "core/tensor_access.hpp"
 
+#include <atomic>
 #include <climits>
+#include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -38,19 +43,101 @@ void check(cublasStatus_t status, const char* what) {
     }
 }
 
+// Device memory of one GPU (docs/plan/MEMORY_REUSE.md). cudaMalloc costs microseconds and cudaFree
+// synchronizes the whole device, stalling every queued kernel each time a tensor dies. So memory
+// comes from CUDA's stream-ordered allocator instead: cudaMallocAsync / cudaFreeAsync on the
+// device's stream, from the default memory pool with its release threshold raised to "never", so
+// freed memory stays in the pool and serves the next allocation, ordered after the old owner's
+// kernels by the stream. Needs CUDA 11.2 and a device with memory pools; otherwise, or with
+// MENSURFLOW_CUDA_POOL=0, cudaMalloc / cudaFree as before.
+class CudaMemory {
+  public:
+    explicit CudaMemory(int device) : device_(device) {
+        int supported = 0;
+        const char* setting = std::getenv("MENSURFLOW_CUDA_POOL");
+        const bool wanted = setting == nullptr || std::string(setting) != "0";
+        if (wanted &&
+            cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, device) ==
+                cudaSuccess &&
+            supported != 0 && cudaDeviceGetDefaultMemPool(&pool_, device) == cudaSuccess) {
+            std::uint64_t keep_everything = UINT64_MAX;
+            pooled_ = cudaMemPoolSetAttribute(pool_, cudaMemPoolAttrReleaseThreshold,
+                                              &keep_everything) == cudaSuccess;
+        }
+    }
+
+    // `stream` orders the allocation; `reused` tells whether the pool had the memory already.
+    void* allocate(std::size_t bytes, bool& reused) {
+        check(cudaSetDevice(device_), "cudaSetDevice");
+        void* data = nullptr;
+        const cudaStream_t stream = stream_.load();
+        if (pooled_ && stream != nullptr) {
+            const std::uint64_t before = reserved();
+            check(cudaMallocAsync(&data, bytes, stream), "cudaMallocAsync");
+            reused = reserved() == before;
+        } else {
+            check(cudaMalloc(&data, bytes), "cudaMalloc");
+            reused = false;
+        }
+        return data;
+    }
+
+    // Errors in a destructor cannot be reported; ignore them.
+    void free(void* data) {
+        cudaSetDevice(device_);
+        const cudaStream_t stream = stream_.load();
+        if (pooled_ && stream != nullptr) {
+            cudaFreeAsync(data, stream); // after every kernel queued so far: no device-wide stall
+        } else {
+            cudaFree(data); // also frees cudaMallocAsync memory once the stream is gone
+        }
+    }
+
+    // Bytes the pool holds that no tensor uses.
+    std::uint64_t cached_bytes() const {
+        if (!pooled_) {
+            return 0;
+        }
+        std::uint64_t used = 0;
+        cudaMemPoolGetAttribute(pool_, cudaMemPoolAttrUsedMemCurrent, &used);
+        const std::uint64_t held = reserved();
+        return held > used ? held - used : 0;
+    }
+
+    // The device's stream, once it exists; null again when it is destroyed.
+    void set_stream(cudaStream_t stream) { stream_.store(stream); }
+
+    MemoryCounters& counters() { return counters_; }
+
+  private:
+    std::uint64_t reserved() const {
+        std::uint64_t bytes = 0;
+        cudaMemPoolGetAttribute(pool_, cudaMemPoolAttrReservedMemCurrent, &bytes);
+        return bytes;
+    }
+
+    int device_;
+    bool pooled_ = false;
+    cudaMemPool_t pool_ = nullptr;
+    std::atomic<cudaStream_t> stream_{nullptr};
+    MemoryCounters counters_;
+};
+
 class CudaBuffer final : public Buffer {
   public:
-    CudaBuffer(int device, std::size_t bytes) : device_(device), size_(bytes) {
+    CudaBuffer(std::shared_ptr<CudaMemory> memory, std::size_t bytes)
+        : memory_(std::move(memory)), size_(bytes) {
         if (bytes > 0) {
-            check(cudaSetDevice(device), "cudaSetDevice");
-            check(cudaMalloc(&data_, bytes), "cudaMalloc");
+            bool reused = false;
+            data_ = memory_->allocate(bytes, reused);
+            memory_->counters().acquired(bytes, reused);
         }
     }
 
     ~CudaBuffer() override {
         if (data_ != nullptr) {
-            cudaSetDevice(device_);
-            cudaFree(data_); // Errors in a destructor cannot be reported; ignore them.
+            memory_->counters().released(size_);
+            memory_->free(data_);
         }
     }
 
@@ -62,7 +149,7 @@ class CudaBuffer final : public Buffer {
     void* native() const override { return data_; }
 
   private:
-    int device_;
+    std::shared_ptr<CudaMemory> memory_;
     std::size_t size_;
     void* data_ = nullptr; // nullptr when size_ == 0
 };
@@ -238,6 +325,16 @@ class CudaBackend final : public Backend {
         // No driver or no GPU makes this fail; that just means zero devices.
         count_ = cudaGetDeviceCount(&count) == cudaSuccess ? count : 0;
         streams_.resize(static_cast<std::size_t>(count_));
+        for (int i = 0; i < count_; ++i) {
+            memory_.push_back(std::make_shared<CudaMemory>(i));
+        }
+    }
+
+    ~CudaBackend() override {
+        // Tensors that outlive the backend (statics) free with cudaFree, not on a dead stream.
+        for (auto& memory : memory_) {
+            memory->set_stream(nullptr);
+        }
     }
 
     DeviceType type() const override { return DeviceType::CUDA; }
@@ -251,7 +348,8 @@ class CudaBackend final : public Backend {
     }
 
     std::shared_ptr<Buffer> allocate(int index, std::size_t bytes) override {
-        return std::make_shared<CudaBuffer>(index, bytes);
+        stream(index); // the pool allocates on the device's stream, so make sure it exists
+        return std::make_shared<CudaBuffer>(memory_.at(static_cast<std::size_t>(index)), bytes);
     }
 
     Stream& stream(int index) override {
@@ -259,8 +357,18 @@ class CudaBackend final : public Backend {
         auto& slot = streams_[static_cast<std::size_t>(index)];
         if (!slot) {
             slot = std::make_unique<CudaStream>(index);
+            memory_.at(static_cast<std::size_t>(index))->set_stream(slot->raw());
         }
         return *slot;
+    }
+
+    MemoryStats memory_stats(int index) const override {
+        const auto& memory = memory_.at(static_cast<std::size_t>(index));
+        return memory->counters().snapshot(memory->cached_bytes());
+    }
+
+    void reset_memory_stats(int index) override {
+        memory_.at(static_cast<std::size_t>(index))->counters().reset();
     }
 
     void register_kernels(Dispatcher& dispatcher) override {
@@ -294,6 +402,7 @@ class CudaBackend final : public Backend {
   private:
     int count_ = 0;
     std::mutex mutex_;
+    std::vector<std::shared_ptr<CudaMemory>> memory_; // one per device; buffers share it
     std::vector<std::unique_ptr<CudaStream>> streams_; // created on first use
 };
 

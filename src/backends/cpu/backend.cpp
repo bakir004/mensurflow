@@ -6,6 +6,7 @@
 
 #include "backends/cpu/affinity.hpp"
 #include "backends/cpu/buffer_cache.hpp"
+#include "backends/memory_counters.hpp"
 #include "backends/cpu/ops/blas/blas.hpp"
 #include "backends/cpu/ops/conv/conv2d.hpp"
 #include "backends/cpu/ops/conv/pooling.hpp"
@@ -44,17 +45,25 @@ namespace {
 // build has OpenMP (matmul prefers the packed AVX2 kernel when the CPU has it). Every other kernel is a single function that parallelizes itself.
 constexpr bool use_parallel = cpu::has_openmp();
 
+MemoryCounters& cpu_memory() {
+    static MemoryCounters counters;
+    return counters;
+}
+
 class CpuBuffer final : public Buffer {
   public:
     explicit CpuBuffer(std::size_t bytes) : size_(bytes) {
         if (bytes > 0) {
-            data_ = cpu::allocate_buffer(bytes); // large blocks are reused (buffer_cache.hpp)
+            bool reused = false;
+            data_ = cpu::allocate_buffer(bytes, &reused); // large blocks are reused (buffer_cache.hpp)
+            cpu_memory().acquired(bytes, reused);
         }
     }
 
     ~CpuBuffer() override {
         if (data_ != nullptr) {
             cpu::free_buffer(data_, size_);
+            cpu_memory().released(size_);
         }
     }
 
@@ -1355,6 +1364,12 @@ class CpuBackend final : public Backend {
     std::shared_ptr<Buffer> allocate(int, std::size_t bytes) override {
         return std::make_shared<CpuBuffer>(bytes);
     }
+
+    MemoryStats memory_stats(int) const override {
+        return cpu_memory().snapshot(cpu::buffer_cache_stats().cached_bytes);
+    }
+
+    void reset_memory_stats(int) override { cpu_memory().reset(); }
 
     Stream& stream(int) override { return stream_; }
 

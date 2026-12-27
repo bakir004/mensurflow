@@ -67,6 +67,10 @@ class Backend {
     // The stream kernels for this device run on. One per device for now.
     virtual Stream& stream(int index) = 0;
 
+    // Tensor-memory counters (see mensurflow::MemoryStats); zero for backends that do not count.
+    virtual MemoryStats memory_stats(int) const { return {}; }
+    virtual void reset_memory_stats(int) {}
+
     // Adds this backend's kernels to the op table.
     virtual void register_kernels(Dispatcher& dispatcher) = 0;
 };

@@ -293,6 +293,7 @@ VulkanBuffer::VulkanBuffer(Device& device, std::size_t bytes) : device_(&device)
     allocation_ =
         device.memory().acquire(MemoryKind::Device, bytes, completed, device.stream().recording());
     last_use_ = allocation_->last_use; // GPU work of a previous owner may still be queued
+    device.memory().tensors().acquired(bytes, allocation_->from_cache);
     MENSURFLOW_TRACE_DETAIL(
         (allocation_->from_cache ? "reused from the pool" : "new VkDeviceMemory") +
         std::string(", bucket ") + format_bytes(allocation_->size) +
@@ -320,6 +321,7 @@ VulkanBuffer::~VulkanBuffer() {
                                 ? "back to the pool; the GPU still uses it until batch " +
                                       std::to_string(last_use())
                                 : std::string("back to the pool; the GPU is done with it"));
+    device_->memory().tensors().released(size_);
     device_->memory().release(std::move(allocation_), last_use(), completed);
 }
 
