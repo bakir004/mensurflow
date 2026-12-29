@@ -1,6 +1,6 @@
 // The CUDA backend: device memory from the CUDA runtime, and add, sub, mul, BLAS level 1
 // (level1.cpp), the matrix family (matrix.cpp) and BLAS level 2 (level2.cpp) through cuBLAS, and
-// relu (elementwise.cpp) through a kernel of our own that NVRTC compiles at run time (jit.cpp).
+// relu and reductions through kernels of our own that NVRTC compiles at run time (jit.cpp).
 // Plain C++ that calls the CUDA runtime, cuBLAS and NVRTC APIs, so it builds without nvcc.
 // Registered only when CMake found the CUDA Toolkit (MENSURFLOW_HAS_CUDA).
 #include "backends/backend.hpp"
@@ -9,6 +9,7 @@
 #include "backends/cuda/level1.hpp"
 #include "backends/cuda/level2.hpp"
 #include "backends/cuda/matrix.hpp"
+#include "backends/cuda/reduction.hpp"
 
 #include "core/dispatcher.hpp"
 #include "core/registry.hpp"
@@ -319,7 +320,7 @@ void mul_kernel(const OpArgs& args, Stream& stream) {
     s.count_dispatch();
 }
 
-// Family kernels (level1.cpp, matrix.cpp, level2.cpp, elementwise.cpp) queue their work and return
+// Family kernels queue their work and return
 // the device workspace they allocated. Their inputs, outputs and workspace stay alive until the
 // stream passes this point, so a caller may drop any of them as soon as the op returns.
 using FamilyKernel = std::vector<Tensor> (*)(const OpArgs&, cublasHandle_t, cudaStream_t);
@@ -418,6 +419,10 @@ class CudaBackend final : public Backend {
                                    retaining_kernel<cuda_ger>);
         dispatcher.register_kernel({OpId::Relu, DeviceType::CUDA, DType::F32},
                                    retaining_kernel<cuda_relu>);
+        dispatcher.register_kernel({OpId::Sum, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_sum>);
+        dispatcher.register_kernel({OpId::Mean, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_mean>);
         // No Div: cuBLAS cannot divide elementwise. A call reports NotImplemented until a
         // dedicated CUDA kernel exists.
     }

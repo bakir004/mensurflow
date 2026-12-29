@@ -13,7 +13,8 @@ int main() {
     return test::run("cuda_jit_test", [] {
         for (const char* architecture : {"compute_75", "compute_86", "compute_89"}) {
             const std::string ptx = compile_elementwise(architecture);
-            for (const char* kernel : {"relu_contiguous", "relu_strided", "copy_strided"}) {
+            for (const char* kernel : {"relu_contiguous", "relu_strided", "copy_strided",
+                                       "reduce_f32", "finish_reduce_f32"}) {
                 test::require(ptx.find(std::string(".entry ") + kernel + "(") != std::string::npos,
                               std::string(architecture) + ": entry " + kernel);
             }

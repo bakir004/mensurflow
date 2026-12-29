@@ -190,8 +190,14 @@ What the numbers say:
 `observe run` already lists `dot`, `scal`, `asum`, `nrm2` and `copy` (Bakir's rows) and finds
 device support by trying each op, so the Vulkan column appears without changes. Each op ran on
 `vulkan:0` with `--check 1` at 16K, 1M and 16M elements: every run matched the CPU (`ok`, largest
-absolute error 0; `observe-*.json`). These ran against the local store. The shared database upload
-is not done yet; it waits for your go-ahead.
+absolute error 0; `observe-*.json`). These originally ran against the local store.
+
+On December 29, Aldin’s 30 archived measurements (15 threaded CPU and 15 Vulkan) were
+[verified in Neon](raw/aldin-level1-2026-12-20/database/readback.txt) on a separate connection.
+All 30 appeared in `latest_measurements` under machine 12, `Ryzen 5 7430U (archive)`.
+The archive lacks the original hostname. The measurements retain base revision `4084c26`,
+the dirty flag and the December 20 run date in settings. The database timestamp reflects import.
+Recheck with `observability/.venv/bin/python observability/import_aldin_level1.py --verify`.
 
 ## Limitations and what is still open
 
@@ -203,7 +209,6 @@ is not done yet; it waits for your go-ahead.
   elements) and the cap of 256 workgroups were chosen for desktop GPUs but measured only here.
 - **The transposed `copy`** needs a tiled path (above).
 - **Denormal inputs** may be flushed to zero by a GPU; the tests use none.
-- **The shared database upload** is pending.
 
 ## Reproduce
 

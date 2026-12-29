@@ -1,7 +1,7 @@
-// Runs the source of the CUDA kernels (src/backends/cuda/kernels/elementwise.cu) on the CPU: the
+// Runs the source of the CUDA kernels (src/backends/cuda/kernels/*.cu) on the CPU: the
 // CUDA keywords are defined away, and a loop plays the grid, one thread at a time. That checks the
 // kernels' indexing and arithmetic on machines without an NVIDIA GPU, CI included. It says nothing
-// about the launch, the stream or real hardware: gpu_relu_test --require-cuda does.
+// about the launch, the stream or real hardware: run gpu_relu_test and gpu_reduction_test with --require-cuda for those.
 #include "backends/cuda/strided_dims.hpp"
 #include "mensurflow/mensurflow.hpp"
 #include "reference/relu_cases.hpp"
@@ -28,6 +28,28 @@ static Index blockIdx, threadIdx;
 #define __device__
 #include "backends/cuda/kernels/elementwise.cu"
 
+// The reduction reads only higher-numbered lanes at each shuffle. Execute threads in
+// descending order so those lanes have already supplied their values, and so warp zero
+// sees the other warps' partials. This models arithmetic only, not barrier correctness.
+static Index gridDim;
+static unsigned shuffle_step;
+static double lanes[10][32]; // five shuffles per warp sum, up to two sums per thread
+
+static double __shfl_down_sync(unsigned, double value, int offset) {
+    const unsigned lane = threadIdx.x % 32;
+    auto& stage = lanes[shuffle_step++];
+    stage[lane] = value;
+    return lane + offset < 32 ? stage[lane + offset] : value;
+}
+
+#define __shared__ static
+#define __syncthreads() ((void)0)
+#include "backends/cuda/kernels/reduction.cu"
+#undef __syncthreads
+#undef __shared__
+#undef __global__
+#undef __device__
+
 using namespace mensurflow;
 
 namespace {
@@ -38,6 +60,53 @@ template <typename Kernel> void run_grid(std::int64_t n, Kernel&& kernel) {
         blockIdx.x = static_cast<unsigned int>(block);
         for (threadIdx.x = 0; threadIdx.x < MF_BLOCK_THREADS; ++threadIdx.x) {
             kernel();
+        }
+    }
+}
+
+template <typename Kernel> void run_reduction(unsigned blocks, Kernel kernel) {
+    gridDim.x = blocks;
+    for (blockIdx.x = 0; blockIdx.x < blocks; ++blockIdx.x) {
+        for (int t = MF_BLOCK_THREADS - 1; t >= 0; --t) {
+            threadIdx.x = static_cast<unsigned>(t);
+            shuffle_step = 0;
+            kernel();
+        }
+    }
+}
+
+void test_reduction() {
+    for (int n : {0, 1, 255, 256, 257, 1000003}) {
+        for (int stride : {0, 1, 2}) {
+            std::vector<float> x(2 * n);
+            for (int i = 0; i < 2 * n; ++i)
+                x[i] = static_cast<float>(i % 19 - 8);
+            double total = 0;
+            for (int i = 0; i < n; ++i)
+                total += x[i * stride];
+            StridedDims dims{};
+            if (stride != 1) {
+                dims.rank = 1;
+                dims.size[0] = n;
+                dims.stride[0] = stride;
+            }
+            for (int divisor : {1, n}) {
+                if (!divisor)
+                    continue;
+                float result = -1;
+                const int blocks = n <= MF_BLOCK_THREADS ? 1 : 513;
+                std::vector<double> partials(blocks);
+                run_reduction(blocks, [&] {
+                    reduce_f32(x.data(), n, dims, blocks > 1 ? partials.data() : nullptr, &result,
+                               divisor);
+                });
+                if (blocks > 1) {
+                    run_reduction(
+                        1, [&] { finish_reduce_f32(partials.data(), blocks, &result, divisor); });
+                }
+                test::require(result == static_cast<float>(total / divisor),
+                              "CUDA reduction arithmetic");
+            }
         }
     }
 }
@@ -121,5 +190,6 @@ int main() {
     return test::run("cuda_kernel_source_test", [] {
         test_views();
         test_offsets();
+        test_reduction();
     });
 }

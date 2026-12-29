@@ -1,5 +1,5 @@
 // Reductions. The last argument says where the op runs (see execution.hpp); the result is on the
-// inputs' device. Only float32, and only CPU kernels so far.
+// inputs' device. F32 on CPU, plus full-tensor sum and mean on CUDA.
 #pragma once
 
 #include "mensurflow/execution.hpp"

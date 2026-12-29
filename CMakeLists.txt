@@ -128,16 +128,18 @@ if(NOT MENSURFLOW_CUDA STREQUAL "OFF")
         target_sources(mensurflow PRIVATE src/backends/cuda/backend.cpp src/backends/cuda/matrix.cpp
                                           src/backends/cuda/pack.cpp src/backends/cuda/level1.cpp
                                           src/backends/cuda/level2.cpp src/backends/cuda/jit.cpp
-                                          src/backends/cuda/elementwise.cpp)
+                                          src/backends/cuda/elementwise.cpp src/backends/cuda/reduction.cpp)
         set(cuda_kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/cuda/kernels)
         set(cuda_generated ${CMAKE_CURRENT_BINARY_DIR}/cuda)
         file(READ ${cuda_kernels}/strided.h MENSURFLOW_CUDA_STRIDED_H)
         file(READ ${cuda_kernels}/elementwise.cu MENSURFLOW_CUDA_ELEMENTWISE_CU)
+        file(READ ${cuda_kernels}/reduction.cu reduction_source)
+        string(APPEND MENSURFLOW_CUDA_ELEMENTWISE_CU "\n${reduction_source}")
         configure_file(${cuda_kernels}/kernel_sources.hpp.in
                        ${cuda_generated}/cuda_kernel_sources.hpp @ONLY)
         # Editing a kernel reruns CMake, which embeds it again.
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                     ${cuda_kernels}/strided.h ${cuda_kernels}/elementwise.cu)
+                     ${cuda_kernels}/strided.h ${cuda_kernels}/elementwise.cu ${cuda_kernels}/reduction.cu)
         target_include_directories(mensurflow PRIVATE ${cuda_generated})
         target_link_libraries(mensurflow PRIVATE CUDA::cudart CUDA::cublas CUDA::nvrtc)
         set(MENSURFLOW_HAS_CUDA ON)
@@ -293,6 +295,7 @@ mensurflow_add_test(gpu_matrix_test tests/ops/gpu_matrix_test.cpp)
 mensurflow_add_test(gpu_level1_test tests/ops/gpu_level1_test.cpp)
 mensurflow_add_test(gpu_level2_test tests/ops/gpu_level2_test.cpp)
 mensurflow_add_test(gpu_relu_test tests/ops/gpu_relu_test.cpp)
+mensurflow_add_test(gpu_reduction_test tests/ops/gpu_reduction_test.cpp)
 # The CUDA kernels' own source, run on the CPU one thread at a time: needs no CUDA, so CI covers it.
 mensurflow_add_test(cuda_kernel_source_test tests/ops/cuda_kernel_source_test.cpp)
 if(MENSURFLOW_HAS_CUDA)
@@ -505,6 +508,7 @@ endif()
 mensurflow_add_benchmark(gpu_level1_benchmark benchmarks/blas/gpu_level1_benchmark.cpp)
 mensurflow_add_benchmark(gpu_level2_benchmark benchmarks/blas/gpu_level2_benchmark.cpp)
 mensurflow_add_benchmark(gpu_relu_benchmark benchmarks/gpu_relu_benchmark.cpp)
+mensurflow_add_benchmark(gpu_reduction_benchmark benchmarks/gpu_reduction_benchmark.cpp)
 mensurflow_add_benchmark(scheduling_benchmark benchmarks/scheduling_benchmark.cpp)
 mensurflow_add_benchmark(ger_benchmark benchmarks/blas/ger_benchmark.cpp)
 mensurflow_add_benchmark(movement_benchmark benchmarks/movement_benchmark.cpp)

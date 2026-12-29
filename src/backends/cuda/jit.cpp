@@ -135,6 +135,10 @@ void launch_elementwise(const char* name, std::int64_t n, void** args, cudaStrea
     if (blocks > INT_MAX) { // the grid's limit; 2 TiB of 4-byte elements
         throw std::invalid_argument(std::string("CUDA ") + name + ": too many elements");
     }
+    launch_blocks(name, static_cast<int>(blocks), args, stream);
+}
+
+void launch_blocks(const char* name, int blocks, void** args, cudaStream_t stream) {
     check(cudaLaunchKernel(elementwise_kernel(name), dim3(static_cast<unsigned int>(blocks)),
                            dim3(MF_BLOCK_THREADS), args, 0, stream),
           name);

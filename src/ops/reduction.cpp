@@ -21,7 +21,11 @@ Tensor reduce(detail::OpId op, const Tensor& x, bool allow_empty, Execution exec
     if (!allow_empty && x.numel() == 0) {
         throw std::invalid_argument(name + ": cannot reduce an empty tensor");
     }
-    const Tensor input = x.contiguous();
+    // CUDA sum and mean read views directly. Packing with contiguous() would stage via host.
+    const bool cuda_view = x.device().type == DeviceType::CUDA &&
+                           (op == detail::OpId::Sum || op == detail::OpId::Mean) &&
+                           execution != Execution::CPU;
+    const Tensor input = cuda_view ? x : x.contiguous();
     Tensor out = Tensor::empty({}, x.dtype(), x.device());
     detail::dispatch(op, {{input}, {out}}, execution);
     if ((op == detail::OpId::Sum || op == detail::OpId::Mean) && x.requires_grad()) {
