@@ -1,0 +1,135 @@
+Test project build-reductions
+      Start  1: dtype_test
+ 1/65 Test  #1: dtype_test .......................   Passed    0.46 sec
+      Start  2: device_test
+ 2/65 Test  #2: device_test ......................   Passed    0.19 sec
+      Start  3: shape_test
+ 3/65 Test  #3: shape_test .......................   Passed    0.30 sec
+      Start  4: buffer_cache_test
+ 4/65 Test  #4: buffer_cache_test ................   Passed    0.22 sec
+      Start  5: tensor_test
+ 5/65 Test  #5: tensor_test ......................   Passed    0.27 sec
+      Start  6: view_test
+ 6/65 Test  #6: view_test ........................   Passed    0.19 sec
+      Start  7: autograd_test
+ 7/65 Test  #7: autograd_test ....................   Passed    0.27 sec
+      Start  8: device_selection_test
+ 8/65 Test  #8: device_selection_test ............   Passed    0.20 sec
+      Start  9: dispatcher_test
+ 9/65 Test  #9: dispatcher_test ..................   Passed    0.22 sec
+      Start 10: tuning_test
+10/65 Test #10: tuning_test ......................   Passed    1.06 sec
+      Start 11: online_tuning_test
+11/65 Test #11: online_tuning_test ...............   Passed    0.21 sec
+      Start 12: transfer_test
+12/65 Test #12: transfer_test ....................   Passed    0.25 sec
+      Start 13: memory_stats_test
+13/65 Test #13: memory_stats_test ................   Passed    0.20 sec
+      Start 14: memory_plan_test
+14/65 Test #14: memory_plan_test .................   Passed    0.21 sec
+      Start 15: elementwise_test
+15/65 Test #15: elementwise_test .................   Passed    0.43 sec
+      Start 16: dot_test
+16/65 Test #16: dot_test .........................   Passed    0.22 sec
+      Start 17: elementwise_ops_test
+17/65 Test #17: elementwise_ops_test .............   Passed    0.69 sec
+      Start 18: activation_test
+18/65 Test #18: activation_test ..................   Passed    0.55 sec
+      Start 19: elementwise_extended_test
+19/65 Test #19: elementwise_extended_test ........   Passed    0.33 sec
+      Start 20: selection_test
+20/65 Test #20: selection_test ...................   Passed    0.21 sec
+      Start 21: parallel_cutoff_test
+21/65 Test #21: parallel_cutoff_test .............   Passed    0.19 sec
+      Start 22: cast_test
+22/65 Test #22: cast_test ........................   Passed    0.25 sec
+      Start 23: thread_count_test
+23/65 Test #23: thread_count_test ................   Passed    0.54 sec
+      Start 24: matmul_test
+24/65 Test #24: matmul_test ......................   Passed    1.58 sec
+      Start 25: matmul_tile_test
+25/65 Test #25: matmul_tile_test .................   Passed    0.40 sec
+      Start 26: affinity_test
+26/65 Test #26: affinity_test ....................   Passed    0.20 sec
+      Start 27: thread_pool_test
+27/65 Test #27: thread_pool_test .................   Passed    0.21 sec
+      Start 28: gemm_packed_test
+28/65 Test #28: gemm_packed_test .................   Passed   47.75 sec
+      Start 29: gemm_pack_test
+29/65 Test #29: gemm_pack_test ...................   Passed    2.41 sec
+      Start 30: matvec_test
+30/65 Test #30: matvec_test ......................   Passed    0.19 sec
+      Start 31: argmax_test
+31/65 Test #31: argmax_test ......................   Passed    0.19 sec
+      Start 32: reduction_test
+32/65 Test #32: reduction_test ...................   Passed    0.21 sec
+      Start 33: p0_extended_test
+33/65 Test #33: p0_extended_test .................   Passed    0.21 sec
+      Start 34: gemm_batched_test
+34/65 Test #34: gemm_batched_test ................   Passed    2.32 sec
+      Start 35: gpu_matrix_test
+35/65 Test #35: gpu_matrix_test ..................   Passed    0.23 sec
+      Start 36: gpu_level1_test
+36/65 Test #36: gpu_level1_test ..................   Passed    4.05 sec
+      Start 37: gpu_level2_test
+37/65 Test #37: gpu_level2_test ..................   Passed    4.80 sec
+      Start 38: gpu_relu_test
+38/65 Test #38: gpu_relu_test ....................   Passed    2.91 sec
+      Start 39: gpu_reduction_test
+39/65 Test #39: gpu_reduction_test ...............   Passed    0.02 sec
+      Start 40: cuda_kernel_source_test
+40/65 Test #40: cuda_kernel_source_test ..........   Passed    0.18 sec
+      Start 41: ger_test
+41/65 Test #41: ger_test .........................   Passed    0.32 sec
+      Start 42: movement_test
+42/65 Test #42: movement_test ....................   Passed    0.57 sec
+      Start 43: activation_movement_test
+43/65 Test #43: activation_movement_test .........   Passed    0.54 sec
+      Start 44: random_test
+44/65 Test #44: random_test ......................   Passed    0.33 sec
+      Start 45: indexing_test
+45/65 Test #45: indexing_test ....................   Passed    0.20 sec
+      Start 46: conv2d_test
+46/65 Test #46: conv2d_test ......................   Passed    1.33 sec
+      Start 47: max_pool2d_test
+47/65 Test #47: max_pool2d_test ..................   Passed    0.40 sec
+      Start 48: avg_pool2d_test
+48/65 Test #48: avg_pool2d_test ..................   Passed    0.56 sec
+      Start 49: argmin_test
+49/65 Test #49: argmin_test ......................   Passed    0.30 sec
+      Start 50: var_std_test
+50/65 Test #50: var_std_test .....................   Passed    0.55 sec
+      Start 51: softmax_loss_test
+51/65 Test #51: softmax_loss_test ................   Passed    0.32 sec
+      Start 52: loss_extended_test
+52/65 Test #52: loss_extended_test ...............   Passed    0.38 sec
+      Start 53: optimizer_normalization_test
+53/65 Test #53: optimizer_normalization_test .....   Passed    1.69 sec
+      Start 54: axis_reductions_test
+54/65 Test #54: axis_reductions_test .............   Passed    2.47 sec
+      Start 55: sort_test
+55/65 Test #55: sort_test ........................   Passed    0.99 sec
+      Start 56: pool_upsample_test
+56/65 Test #56: pool_upsample_test ...............   Passed    0.25 sec
+      Start 57: conv_grouped_test
+57/65 Test #57: conv_grouped_test ................   Passed    0.43 sec
+      Start 58: recurrent_test
+58/65 Test #58: recurrent_test ...................   Passed    0.30 sec
+      Start 59: prepacked_test
+59/65 Test #59: prepacked_test ...................   Passed    0.24 sec
+      Start 60: segment_test
+60/65 Test #60: segment_test .....................   Passed    0.55 sec
+      Start 61: einsum_test
+61/65 Test #61: einsum_test ......................   Passed    0.38 sec
+      Start 62: shape_ops_test
+62/65 Test #62: shape_ops_test ...................   Passed    1.39 sec
+      Start 63: scatter_masked_test
+63/65 Test #63: scatter_masked_test ..............   Passed    0.86 sec
+      Start 64: training_ops_test
+64/65 Test #64: training_ops_test ................   Passed    0.72 sec
+      Start 65: shape_nd_test
+65/65 Test #65: shape_nd_test ....................   Passed    1.80 sec
+
+100% tests passed out of 65
+
+Total Test time (real) =  93.44 sec

@@ -1,4 +1,5 @@
 #include "mensurflow/mensurflow.hpp"
+#include "reference/extrema_cases.hpp"
 #include "test_util.hpp"
 
 #include <cmath>
@@ -109,6 +110,36 @@ void axis_cases(Device d) {
     test::require_throws<std::invalid_argument>([&] { mean(x, 3); }, "axis above range");
 }
 
+void extrema_cases(Device d) {
+    const auto on = test::execution_on(d);
+    auto check_extrema = [&](const Tensor& x, float hi, float lo, const std::string& name) {
+        const auto before = stream_stats(d);
+        const Tensor high = max(x, on);
+        const Tensor low = min(x, on);
+        const auto after = stream_stats(d);
+        if (d.type == DeviceType::CUDA) {
+            test::require(after.dispatches == before.dispatches + 2 &&
+                              after.waits == before.waits && after.transfers == before.transfers,
+                          name + " stays on CUDA");
+        }
+        auto scalar = [&](const Tensor& t, float want, const std::string& op) {
+            test::require(t.device() == d && t.dim() == 0 && t.dtype() == DType::F32, name + op);
+            test::require(reference::same_extremum(t.item<float>(), want), name + op);
+        };
+        scalar(high, hi, " max");
+        scalar(low, lo, " min");
+    };
+    for (const auto& c : reference::extrema_cases()) {
+        const auto x = Tensor::from_vector(c.input, {static_cast<std::int64_t>(c.input.size())}, d);
+        check_extrema(x, c.maximum, c.minimum, c.name);
+    }
+    const auto x = Tensor::from_vector<float>({99, 7, -100, -4, 100, 3}, {1, 6}, d);
+    check_extrema(x.slice(1, 1, 6, 2).expand({257, 3}).transpose(0, 1), 7, -4, "strided view");
+    const Tensor empty = Tensor::empty({0}, DType::F32, d);
+    test::require_throws<std::invalid_argument>([&] { max(empty, on); }, "empty max");
+    test::require_throws<std::invalid_argument>([&] { min(empty, on); }, "empty min");
+}
+
 void cases(Device d) {
     for (int n : {1, 255, 256, 257, 1024, 1000003}) {
         std::vector<float> values(n);
@@ -143,9 +174,10 @@ int main(int argc, char** argv) {
         bool cuda = false;
         for (Device d : list_devices()) {
             if (d.type == DeviceType::CPU || d.type == DeviceType::CUDA) {
-                std::cout << "sum and mean on " << to_string(d) << '\n';
+                std::cout << "sum, mean, max and min on " << to_string(d) << '\n';
                 cases(d);
                 axis_cases(d);
+                extrema_cases(d);
                 cuda |= d.type == DeviceType::CUDA;
             }
         }

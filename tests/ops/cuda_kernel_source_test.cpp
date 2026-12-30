@@ -4,6 +4,7 @@
 // about the launch, the stream or real hardware: run gpu_relu_test and gpu_reduction_test with --require-cuda for those.
 #include "backends/cuda/strided_dims.hpp"
 #include "mensurflow/mensurflow.hpp"
+#include "reference/extrema_cases.hpp"
 #include "reference/relu_cases.hpp"
 #include "test_util.hpp"
 
@@ -33,7 +34,7 @@ static Index blockIdx, threadIdx;
 // sees the other warps' partials. This models arithmetic only, not barrier correctness.
 static Index gridDim;
 static unsigned shuffle_step;
-static double lanes[10][32]; // five shuffles per warp sum, up to two sums per thread
+static double lanes[10][32]; // five shuffles per warp reduction, up to two reductions per thread
 
 static double __shfl_down_sync(unsigned, double value, int offset) {
     const unsigned lane = threadIdx.x % 32;
@@ -42,6 +43,7 @@ static double __shfl_down_sync(unsigned, double value, int offset) {
     return lane + offset < 32 ? stage[lane + offset] : value;
 }
 
+using std::signbit;
 #define __shared__ static
 #define __syncthreads() ((void)0)
 #include "backends/cuda/kernels/reduction.cu"
@@ -109,6 +111,38 @@ void test_reduction() {
             }
         }
     }
+}
+
+void test_extrema() {
+    auto check = [](const float* src, long long n, StridedDims dims, float hi, float lo,
+                    const std::string& name) {
+        const int blocks = static_cast<int>(std::min(1024LL, 1 + (n - 1) / MF_BLOCK_THREADS));
+        for (bool maximum : {true, false}) {
+            const float inf = std::numeric_limits<float>::infinity();
+            const float identity = maximum ? -inf : inf;
+            float result = 1234.0f;
+            std::vector<float> partials(blocks);
+            run_reduction(blocks, [&] {
+                extrema_f32(src, n, dims, blocks > 1 ? partials.data() : nullptr, &result,
+                            identity);
+            });
+            if (blocks > 1) {
+                run_reduction(
+                    1, [&] { finish_extrema_f32(partials.data(), blocks, &result, identity); });
+            }
+            test::require(reference::same_extremum(result, maximum ? hi : lo),
+                          name + (maximum ? " max" : " min"));
+        }
+    };
+    for (const auto& c : reference::extrema_cases()) {
+        check(c.input.data(), c.input.size(), {}, c.maximum, c.minimum, c.name);
+    }
+    const std::vector<float> data{99, 7, -100, -4, 100, 3};
+    const auto view =
+        Tensor::from_vector(data, {1, 6}).slice(1, 1, 6, 2).expand({257, 3}).transpose(0, 1);
+    check(data.data() + view.offset(), view.numel(),
+          detail::cuda::strided_dims(detail::merged_dims(view)), 7, -4,
+          "stepped broadcast transpose");
 }
 
 void test_axis_reduction() {
@@ -224,5 +258,6 @@ int main() {
         test_offsets();
         test_reduction();
         test_axis_reduction();
+        test_extrema();
     });
 }

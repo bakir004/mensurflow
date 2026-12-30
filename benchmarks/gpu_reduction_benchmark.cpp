@@ -1,11 +1,13 @@
 // Synchronized public API wall time, including allocation. Inputs are resident.
-// Readback is outside the timed region. Pass --axis for the January 9 cases.
+// Readback is outside the timed region. Use --axis for axis sums/means or --extrema for full max/min.
 #include "backends/cpu/threads.hpp"
 #include "bench.hpp"
 #include "mensurflow/mensurflow.hpp"
 
+#include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,16 +23,23 @@ struct Case {
     bool keepdim = false;
 };
 
-void run(Device d, const Case& c) {
+void run(Device d, const Case& c, bool extrema = false) {
     const bool axis = c.axis >= 0;
     const int n = c.rows * c.cols;
     const int width = axis ? (c.axis == 0 ? c.rows : c.cols) : n;
     std::vector<float> host(n * c.stride);
     std::vector<double> totals(n / width);
+    float high = -std::numeric_limits<float>::infinity();
+    float low = std::numeric_limits<float>::infinity();
     for (int i = 0; i < n * c.stride; ++i) {
         host[i] = static_cast<float>(i % 31 - 14) / 16.0f;
         if (i % c.stride != 0)
             continue;
+        if (extrema) {
+            high = std::max(high, host[i]);
+            low = std::min(low, host[i]);
+            continue;
+        }
         const int row = c.transpose ? i % c.rows : i / c.cols;
         const int col = c.transpose ? i / c.rows : i % c.cols;
         totals[axis ? (c.axis == 0 ? col : row) : 0] += host[i];
@@ -51,10 +60,15 @@ void run(Device d, const Case& c) {
             expected.erase(expected.begin() + c.axis);
     }
     const auto on = d.type == DeviceType::CPU ? Execution::CPU : Execution::GPU;
-    for (bool average : {false, true}) {
+    enum class Op { Sum, Mean, Max, Min };
+    for (Op op : {extrema ? Op::Max : Op::Sum, extrema ? Op::Min : Op::Mean}) {
+        const bool average = op == Op::Mean;
+        const char* name = extrema ? (op == Op::Max ? "max" : "min") : (average ? "mean" : "sum");
         Tensor result;
         auto call = [&] {
-            if (axis) {
+            if (extrema) {
+                result = op == Op::Max ? max(x, on) : min(x, on);
+            } else if (axis) {
                 result = average ? mean(x, c.axis, c.keepdim, on) : sum(x, c.axis, c.keepdim, on);
             } else {
                 result = average ? mean(x, on) : sum(x, on);
@@ -67,14 +81,15 @@ void run(Device d, const Case& c) {
         }
         const auto values = result.to_vector<float>();
         for (std::size_t i = 0; i < totals.size(); ++i) {
-            if (values[i] != static_cast<float>(totals[i] / (average ? width : 1))) {
+            const float want = extrema ? (op == Op::Max ? high : low)
+                                       : static_cast<float>(totals[i] / (average ? width : 1));
+            if (values[i] != want) {
                 throw std::runtime_error("reduction reference mismatch on " + to_string(d));
             }
         }
         auto read = [&] { return result.to_vector<float>().front(); };
         const auto s = bench::measure({3, 9, 0.0, 0.2, 9}, call, read);
-        std::cout << to_string(d) << ',' << cpu::max_threads() << ',' << (average ? "mean" : "sum")
-                  << ',' << n << ',';
+        std::cout << to_string(d) << ',' << cpu::max_threads() << ',' << name << ',' << n << ',';
         if (axis) {
             std::cout << c.rows << ',' << c.cols << ',' << c.axis << ',' << c.keepdim << ','
                       << (c.transpose ? "transposed" : "row_major") << ',' << x.strides()[c.axis]
@@ -94,8 +109,9 @@ void run(Device d, const Case& c) {
 
 int main(int argc, char** argv) {
     const bool axis = argc == 2 && std::string(argv[1]) == "--axis";
-    if (argc != 1 && !axis) {
-        std::cerr << "usage: gpu_reduction_benchmark [--axis]\n";
+    const bool extrema = argc == 2 && std::string(argv[1]) == "--extrema";
+    if (argc != 1 && !axis && !extrema) {
+        std::cerr << "usage: gpu_reduction_benchmark [--axis | --extrema]\n";
         return 1;
     }
     std::cout << std::setprecision(10) << "device,cpu_thread_cap,op,n,"
@@ -112,8 +128,8 @@ int main(int argc, char** argv) {
             run(d, {1024, 1024, 0, 1, true, true});
         } else {
             for (int n : {1024, 1000003, 10000000})
-                run(d, {1, n, -1});
-            run(d, {1, 1000003, -1, 2});
+                run(d, {1, n, -1}, extrema);
+            run(d, {1, 1000003, -1, 2}, extrema);
         }
     }
 }
