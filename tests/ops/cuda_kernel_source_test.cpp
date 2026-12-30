@@ -111,6 +111,38 @@ void test_reduction() {
     }
 }
 
+void test_axis_reduction() {
+    std::vector<float> data(3 * 517 * 5);
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<float>(static_cast<int>(i % 43) - 12);
+    }
+    auto check = [&](const Tensor& x, int axis) {
+        const auto dims = detail::cuda::strided_dims(detail::merged_dims(x, axis));
+        const auto width = x.size(axis);
+        const float* src = width ? data.data() + x.offset() : nullptr;
+        for (bool average : {false, true}) {
+            if (average && !width)
+                continue;
+            const auto want = (average ? mean(x, axis) : sum(x, axis)).to_vector<float>();
+            std::vector<float> got(want.size(), -999.0f);
+            run_reduction(static_cast<unsigned>(want.size()), [&] {
+                reduce_axis_f32(src, got.data(), dims, want.size(), width, x.strides()[axis],
+                                average ? width : 1);
+            });
+            test::require(got == want, "CUDA axis reduction " + to_string(x.shape()) + " axis " +
+                                           std::to_string(axis));
+        }
+    };
+    const auto x = Tensor::from_vector(data, {3, 517, 5});
+    for (int axis : {0, 1, 2}) {
+        check(x, axis);
+        check(x.transpose(0, 2).slice(1, 1, 517, 2), axis);
+        check(x.slice(0, 0, 1).expand({4, 517, 5}), axis);
+    }
+    check(x.view({x.numel()}), 0);
+    check(Tensor::empty({3, 0, 2}, DType::F32), 1);
+}
+
 void test_views() {
     constexpr float guard = 12345.0f;
     for (const auto& view : reference::relu_views()) {
@@ -191,5 +223,6 @@ int main() {
         test_views();
         test_offsets();
         test_reduction();
+        test_axis_reduction();
     });
 }

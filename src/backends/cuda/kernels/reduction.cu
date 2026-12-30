@@ -55,3 +55,25 @@ extern "C" __global__ void finish_reduce_f32(const double* partials, int count, 
         *out = static_cast<float>(value / divisor);
     }
 }
+
+// One block reduces one input line at a time. The remaining axes map an output
+// index to its line's first element. A zero stride repeats the same input value.
+extern "C" __global__ void reduce_axis_f32(const float* x, float* out, const StridedDims dims,
+                                           long long lines, long long width, long long stride,
+                                           long long divisor) {
+    for (long long line = blockIdx.x; line < lines; line += gridDim.x) {
+        const long long base = strided_offset(dims, line);
+        double value = 0.0;
+        for (long long k = threadIdx.x; k < width; k += MF_BLOCK_THREADS) {
+            value += x[base + k * stride];
+        }
+        value = block_sum(value);
+        if (threadIdx.x == 0) {
+            out[line] = static_cast<float>(value / divisor);
+        }
+        // Finish reading shared warp sums before the block reuses them for another line.
+        if (line + gridDim.x < lines) {
+            __syncthreads();
+        }
+    }
+}

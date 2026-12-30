@@ -42,6 +42,26 @@ std::vector<Tensor> reduce(const OpArgs& args, cudaStream_t stream, bool average
     }
     return keep;
 }
+
+std::vector<Tensor> reduce_axis(const OpArgs& args, cudaStream_t stream, bool average) {
+    const Tensor& x = args.inputs[0];
+    const Tensor& out = args.outputs[0];
+    long long lines = out.numel();
+    if (lines == 0) {
+        return {};
+    }
+    long long width = x.size(args.axis);
+    long long stride = x.strides()[args.axis];
+    long long divisor = average ? width : 1;
+    const float* src = width ? TensorAccess::data<float>(x) : nullptr;
+    float* dst = TensorAccess::data<float>(out);
+    // Dropping the axis and keeping it at size one have the same linear output order.
+    StridedDims dims = cuda::strided_dims(merged_dims(x, args.axis));
+    void* params[] = {&src, &dst, &dims, &lines, &width, &stride, &divisor};
+    const int blocks = static_cast<int>(std::min(65535LL, lines));
+    cuda::launch_blocks("reduce_axis_f32", blocks, params, stream);
+    return {};
+}
 } // namespace
 
 std::vector<Tensor> cuda_sum(const OpArgs& args, cublasHandle_t, cudaStream_t stream) {
@@ -50,6 +70,14 @@ std::vector<Tensor> cuda_sum(const OpArgs& args, cublasHandle_t, cudaStream_t st
 
 std::vector<Tensor> cuda_mean(const OpArgs& args, cublasHandle_t, cudaStream_t stream) {
     return reduce(args, stream, true);
+}
+
+std::vector<Tensor> cuda_axis_sum(const OpArgs& args, cublasHandle_t, cudaStream_t stream) {
+    return reduce_axis(args, stream, false);
+}
+
+std::vector<Tensor> cuda_axis_mean(const OpArgs& args, cublasHandle_t, cudaStream_t stream) {
+    return reduce_axis(args, stream, true);
 }
 
 } // namespace mensurflow::detail

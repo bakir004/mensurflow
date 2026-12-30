@@ -85,7 +85,10 @@ Tensor reduce_axis(detail::OpId op, const Tensor& x, int axis, bool keepdim, Exe
         output_shape.erase(output_shape.begin() + normalized_axis);
     }
     Tensor out = Tensor::empty(output_shape, x.dtype(), x.device());
-    const Tensor input = x.contiguous();
+    // CUDA maps each output to a strided input line directly, including broadcast views.
+    const bool reads_strides = (op == detail::OpId::AxisSum || op == detail::OpId::AxisMean) &&
+                               x.device().type == DeviceType::CUDA;
+    const Tensor input = reads_strides ? x : x.contiguous();
     detail::OpArgs args{{input}, {out}};
     args.axis = normalized_axis;
     args.keepdim = keepdim;

@@ -14,9 +14,13 @@ struct Dims {
     std::vector<std::int64_t> sizes, strides;
 };
 
-inline Dims merged_dims(const Tensor& t) {
+// For reductions, skip the axis walked separately by the kernel.
+inline Dims merged_dims(const Tensor& t, int skip_axis = -1) {
     Dims out;
     for (int d = 0; d < t.dim(); ++d) {
+        if (d == skip_axis) {
+            continue;
+        }
         const std::int64_t size = t.size(d), stride = t.strides()[d];
         if (size == 1) {
             continue;

@@ -423,6 +423,10 @@ class CudaBackend final : public Backend {
                                    retaining_kernel<cuda_sum>);
         dispatcher.register_kernel({OpId::Mean, DeviceType::CUDA, DType::F32},
                                    retaining_kernel<cuda_mean>);
+        dispatcher.register_kernel({OpId::AxisSum, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_axis_sum>);
+        dispatcher.register_kernel({OpId::AxisMean, DeviceType::CUDA, DType::F32},
+                                   retaining_kernel<cuda_axis_mean>);
         // No Div: cuBLAS cannot divide elementwise. A call reports NotImplemented until a
         // dedicated CUDA kernel exists.
     }

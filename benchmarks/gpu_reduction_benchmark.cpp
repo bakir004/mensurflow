@@ -1,5 +1,5 @@
 // Synchronized public API wall time, including allocation. Inputs are resident.
-// The scalar readback is outside the timed region.
+// Readback is outside the timed region. Pass --axis for the January 9 cases.
 #include "backends/cpu/threads.hpp"
 #include "bench.hpp"
 #include "mensurflow/mensurflow.hpp"
@@ -7,38 +7,83 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace mensurflow;
 
 namespace {
-void run(Device d, int n, int stride) {
-    std::vector<float> host(n * stride);
-    double total = 0;
-    for (int i = 0; i < n * stride; ++i) {
+struct Case {
+    int rows, cols;
+    int axis; // -1 denotes the original full-vector benchmark
+    int stride = 1;
+    bool transpose = false;
+    bool keepdim = false;
+};
+
+void run(Device d, const Case& c) {
+    const bool axis = c.axis >= 0;
+    const int n = c.rows * c.cols;
+    const int width = axis ? (c.axis == 0 ? c.rows : c.cols) : n;
+    std::vector<float> host(n * c.stride);
+    std::vector<double> totals(n / width);
+    for (int i = 0; i < n * c.stride; ++i) {
         host[i] = static_cast<float>(i % 31 - 14) / 16.0f;
-        if (i % stride == 0)
-            total += host[i];
+        if (i % c.stride != 0)
+            continue;
+        const int row = c.transpose ? i % c.rows : i / c.cols;
+        const int col = c.transpose ? i / c.rows : i % c.cols;
+        totals[axis ? (c.axis == 0 ? col : row) : 0] += host[i];
     }
-    Tensor x = Tensor::from_vector(host, {n * stride}, d);
-    if (stride > 1)
-        x = x.slice(0, 0, n * stride, stride);
+    const Shape shape =
+        !axis ? Shape{n * c.stride} : (c.transpose ? Shape{c.cols, c.rows} : Shape{c.rows, c.cols});
+    Tensor x = Tensor::from_vector(host, shape, d);
+    if (c.stride > 1)
+        x = x.slice(0, 0, n * c.stride, c.stride);
+    if (c.transpose)
+        x = x.transpose(0, 1);
+    Shape expected;
+    if (axis) {
+        expected = x.shape();
+        if (c.keepdim)
+            expected[c.axis] = 1;
+        else
+            expected.erase(expected.begin() + c.axis);
+    }
     const auto on = d.type == DeviceType::CPU ? Execution::CPU : Execution::GPU;
     for (bool average : {false, true}) {
         Tensor result;
         auto call = [&] {
-            result = average ? mean(x, on) : sum(x, on);
+            if (axis) {
+                result = average ? mean(x, c.axis, c.keepdim, on) : sum(x, c.axis, c.keepdim, on);
+            } else {
+                result = average ? mean(x, on) : sum(x, on);
+            }
             synchronize(d);
         };
-        auto read = [&] { return result.item<float>(); };
         call();
-        if (result.device() != d || read() != static_cast<float>(average ? total / n : total)) {
-            throw std::runtime_error("reduction reference mismatch on " + to_string(d));
+        if (result.device() != d || result.shape() != expected) {
+            throw std::runtime_error("reduction output mismatch on " + to_string(d));
         }
+        const auto values = result.to_vector<float>();
+        for (std::size_t i = 0; i < totals.size(); ++i) {
+            if (values[i] != static_cast<float>(totals[i] / (average ? width : 1))) {
+                throw std::runtime_error("reduction reference mismatch on " + to_string(d));
+            }
+        }
+        auto read = [&] { return result.to_vector<float>().front(); };
         const auto s = bench::measure({3, 9, 0.0, 0.2, 9}, call, read);
         std::cout << to_string(d) << ',' << cpu::max_threads() << ',' << (average ? "mean" : "sum")
-                  << ',' << n << ',' << stride << ',' << s.median_s * 1e3 << ',' << s.min_s * 1e3
-                  << ',' << s.max_s * 1e3 << ',' << n / s.median_s << ',';
+                  << ',' << n << ',';
+        if (axis) {
+            std::cout << c.rows << ',' << c.cols << ',' << c.axis << ',' << c.keepdim << ','
+                      << (c.transpose ? "transposed" : "row_major") << ',' << x.strides()[c.axis]
+                      << ',';
+        } else {
+            std::cout << c.stride << ',';
+        }
+        std::cout << s.median_s * 1e3 << ',' << s.min_s * 1e3 << ',' << s.max_s * 1e3 << ','
+                  << n / s.median_s << ',';
         for (std::size_t i = 0; i < s.runs_s.size(); ++i) {
             std::cout << (i ? ";" : "") << s.runs_s[i] * 1e3;
         }
@@ -47,15 +92,28 @@ void run(Device d, int n, int stride) {
 }
 } // namespace
 
-int main() {
-    std::cout
-        << std::setprecision(10)
-        << "device,cpu_thread_cap,op,n,stride,median_ms,min_ms,max_ms,elements_per_s,samples_ms\n";
+int main(int argc, char** argv) {
+    const bool axis = argc == 2 && std::string(argv[1]) == "--axis";
+    if (argc != 1 && !axis) {
+        std::cerr << "usage: gpu_reduction_benchmark [--axis]\n";
+        return 1;
+    }
+    std::cout << std::setprecision(10) << "device,cpu_thread_cap,op,n,"
+              << (axis ? "rows,cols,axis,keepdim,layout,axis_stride," : "stride,")
+              << "median_ms,min_ms,max_ms,elements_per_s,samples_ms\n";
     for (Device d : list_devices()) {
-        if (d.type == DeviceType::CPU || d.type == DeviceType::CUDA) {
+        if (d.type != DeviceType::CPU && d.type != DeviceType::CUDA)
+            continue;
+        if (axis) {
+            run(d, {1024, 1024, 1});
+            run(d, {1024, 1024, 0});
+            run(d, {4096, 32, 1});
+            run(d, {32, 32768, 1});
+            run(d, {1024, 1024, 0, 1, true, true});
+        } else {
             for (int n : {1024, 1000003, 10000000})
-                run(d, n, 1);
-            run(d, 1000003, 2);
+                run(d, {1, n, -1});
+            run(d, {1, 1000003, -1, 2});
         }
     }
 }

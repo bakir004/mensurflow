@@ -37,6 +37,78 @@ void check(const Tensor& x, const std::string& label) {
     scalar(m, static_cast<float>(total / static_cast<double>(host.size())), " mean");
 }
 
+void check_axis(const Tensor& x, int axis, bool keepdim) {
+    const Device d = x.device();
+    const auto on = test::execution_on(d);
+    const std::string label = to_string(x.shape()) + " axis " + std::to_string(axis) +
+                              (keepdim ? " keepdim" : " squeeze");
+    const int a = axis < 0 ? axis + x.dim() : axis;
+    const auto width = x.size(a);
+    Shape shape = x.shape();
+    if (keepdim) {
+        shape[a] = 1;
+    } else {
+        shape.erase(shape.begin() + a);
+    }
+    // Independent reference in logical order, including broadcast and sliced inputs.
+    const auto host = x.to_vector<float>();
+    std::int64_t inner = 1;
+    for (int i = a + 1; i < x.dim(); ++i)
+        inner *= x.size(i);
+    std::vector<double> sums(numel(shape), 0.0);
+    for (std::int64_t i = 0; i < x.numel(); ++i) {
+        sums[i / (width * inner) * inner + i % inner] += host[i];
+    }
+    for (bool average : {false, true}) {
+        if (width == 0 && average) {
+            test::require_throws<std::invalid_argument>([&] { mean(x, axis, keepdim, on); },
+                                                        label + " empty mean");
+            continue;
+        }
+        const auto before = stream_stats(d);
+        const Tensor y = average ? mean(x, axis, keepdim, on) : sum(x, axis, keepdim, on);
+        const auto after = stream_stats(d);
+        if (d.type == DeviceType::CUDA) {
+            test::require(after.dispatches == before.dispatches + 1 &&
+                              after.waits == before.waits && after.transfers == before.transfers,
+                          label + " stays on CUDA");
+        }
+        test::require(y.device() == d && y.shape() == shape && y.dtype() == DType::F32, label);
+        const auto got = y.to_vector<float>();
+        for (std::size_t i = 0; i < sums.size(); ++i) {
+            const float want = static_cast<float>(sums[i] / (average ? width : 1));
+            if (!(std::isnan(want) ? std::isnan(got[i]) : got[i] == want)) {
+                throw std::runtime_error(label + (average ? " mean" : " sum") + " at " +
+                                         std::to_string(i));
+            }
+        }
+    }
+}
+
+void axis_cases(Device d) {
+    std::vector<float> values(3 * 513 * 5);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<float>(static_cast<int>(i % 37) - 15) / 16.0f;
+    }
+    values[512 * 5 + 3] = std::numeric_limits<float>::quiet_NaN();
+    const Tensor x = Tensor::from_vector(values, {3, 513, 5}, d);
+    for (bool keep : {false, true}) {
+        check_axis(x, 0, keep);
+        check_axis(x, -2, keep);
+        check_axis(x.transpose(0, 2), 1, keep);
+        check_axis(x.slice(1, 1, 513, 2), -1, keep);
+        check_axis(x.slice(1, 1, 513, 2), 1, keep);
+        check_axis(x.slice(0, 0, 1).expand({4, 513, 5}), 0, keep);
+        check_axis(Tensor::from_vector<float>({2, 3, 5}, {3}, d), -1, keep);
+        check_axis(Tensor::empty({2, 0, 3}, DType::F32, d), 1, keep);
+        check_axis(Tensor::empty({0, 2}, DType::F32, d), 1, keep);
+    }
+    // Exercise a second line in the same block after the launch grid reaches its cap.
+    check_axis(Tensor::from_vector<float>({2, 3}, {1, 2}, d).expand({65537, 2}), 1, false);
+    test::require_throws<std::invalid_argument>([&] { sum(x, -4); }, "axis below range");
+    test::require_throws<std::invalid_argument>([&] { mean(x, 3); }, "axis above range");
+}
+
 void cases(Device d) {
     for (int n : {1, 255, 256, 257, 1024, 1000003}) {
         std::vector<float> values(n);
@@ -73,6 +145,7 @@ int main(int argc, char** argv) {
             if (d.type == DeviceType::CPU || d.type == DeviceType::CUDA) {
                 std::cout << "sum and mean on " << to_string(d) << '\n';
                 cases(d);
+                axis_cases(d);
                 cuda |= d.type == DeviceType::CUDA;
             }
         }
