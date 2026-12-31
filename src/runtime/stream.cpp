@@ -1,6 +1,8 @@
 // Waiting for a device. See stream.hpp.
 #include "runtime/stream.hpp"
 
+#include "backends/gpu.hpp"
+
 #include "backends/cuda/backend.hpp"
 #if MENSURFLOW_HAS_METAL
 #include "backends/metal/backend.hpp"
@@ -56,10 +58,12 @@ void flush(Device device) {
 
 void synchronize(Device device) {
     if (device.kind != DeviceKind::automatic) {
-        return flush(device);
+        flush(device);
+        return gpu_check_errors(device);
     }
     for (Device d : list_devices()) {
         flush(d);
+        gpu_check_errors(d);
     }
 }
 

@@ -2,6 +2,7 @@
 // index_select. Nothing here has a kernel of its own (see include/mensurflow/conv.hpp).
 #include <mensurflow/blas/gemm.hpp>
 #include <mensurflow/conv.hpp>
+#include <mensurflow/indexing.hpp>
 #include <mensurflow/elementwise.hpp>
 #include <mensurflow/movement.hpp>
 #include <mensurflow/reduction.hpp>
@@ -190,14 +191,17 @@ MaxPool2dResult max_pool2d_with_indices(const Tensor& x, Size2d kernel, Size2d s
                                         {x.shape[0], x.shape[1], p.ho, p.wo, p.kernel.h * p.kernel.w});
     MaxPool2dResult r;
     r.output = max(windows_flat, 4, false, how);
-    std::vector<int64_t> where = to_ints(argmax(windows_flat, 4, false, how)); // CPU
-    for (size_t i = 0; i < where.size(); ++i) {
-        const int64_t ow = int64_t(i) % p.wo, oh = (int64_t(i) / p.wo) % p.ho;
-        const int64_t ih = oh * p.stride.h - padding.h + where[i] / p.kernel.w;
-        const int64_t iw = ow * p.stride.w - padding.w + where[i] % p.kernel.w;
-        where[i] = ih * x.shape[3] + iw;
-    }
-    r.indices = int_tensor(where, r.output.shape);
+    // The window's argmax as the input element's index in its H × W plane, ih * W + iw, in integer ops where
+    // x is: ih = oh * stride.h - padding.h + argmax / kernel.w, iw likewise with argmax % kernel.w.
+    Kernel k = how;
+    k.device = device_of(xp);
+    const auto constant = [&](int64_t v) { return scalar_on(double(v), DType::i64, k.device); };
+    const Tensor within = argmax(windows_flat, 4, false, k);
+    const Tensor oh = reshape(arange(0, double(p.ho), 1, DType::i64, k.device), {p.ho, 1});
+    const Tensor ow = reshape(arange(0, double(p.wo), 1, DType::i64, k.device), {1, p.wo});
+    const Tensor ih = add(add(mul(oh, constant(p.stride.h), k), constant(-padding.h), k), floor_div(within, constant(p.kernel.w), k), k);
+    const Tensor iw = add(add(mul(ow, constant(p.stride.w), k), constant(-padding.w), k), remainder(within, constant(p.kernel.w), k), k);
+    r.indices = add(mul(ih, constant(x.shape[3]), k), iw, k);
     return r;
 }
 
@@ -274,18 +278,20 @@ Tensor upsample_nearest2d(const Tensor& x, Size2d output_size, Kernel how) {
         const Tensor spread = broadcast_to(reshape(x, {x.shape[0], x.shape[1], h, 1, w, 1}), {x.shape[0], x.shape[1], h, sh, w, sw});
         return reshape(contiguous(spread, how), {x.shape[0], x.shape[1], output_size.h, output_size.w});
     }
-    const auto sources = [](int64_t in, int64_t out) {
+    const Device device = device_of(x);
+    const auto sources = [device](int64_t in, int64_t out) { // a table from the sizes, put where x is
         std::vector<int64_t> v;
         for (int64_t i = 0; i < out; ++i) {
             v.push_back(std::min(in - 1, (i * in) / out));
         }
-        return int_tensor(v, {out});
+        return to(int_tensor(v, {out}), device);
     };
     const Tensor rows = index_select(x, sources(h, output_size.h), 2, how);
     return index_select(rows, sources(w, output_size.w), 3, how);
 }
 
-// x resampled linearly along axis to `size` (CPU: index_select).
+// x resampled linearly along axis to `size`: two index_selects and a blend, by tables computed from the
+// sizes on the host and put where x is.
 static Tensor linear_axis(const Tensor& x, int axis, int64_t size, bool align_corners, const Kernel& how) {
     const int64_t n = x.shape[size_t(axis)];
     std::vector<int64_t> low(static_cast<size_t>(size)), high(static_cast<size_t>(size));
@@ -300,14 +306,15 @@ static Tensor linear_axis(const Tensor& x, int axis, int64_t size, bool align_co
     }
     Shape weight_shape(size_t(rank(x)), 1);
     weight_shape[size_t(axis)] = size;
-    const Tensor l = tensor(weight, weight_shape);
-    const Tensor a = index_select(x, int_tensor(low, {size}), axis, how);
-    const Tensor b = index_select(x, int_tensor(high, {size}), axis, how);
+    const Device device = device_of(x);
+    const Tensor l = to(tensor(weight, weight_shape), device);
+    const Tensor a = index_select(x, to(int_tensor(low, {size}), device), axis, how);
+    const Tensor b = index_select(x, to(int_tensor(high, {size}), device), axis, how);
     return add(a, mul(sub(b, a, how), l, how), how);
 }
 
 Tensor upsample_bilinear2d(const Tensor& x, Size2d output_size, bool align_corners, Kernel how) {
-    const TunedScope tuned("upsample_bilinear2d", cpu_use, how, {x}, {{"oh", output_size.h, true}, {"ow", output_size.w, true}},
+    const TunedScope tuned("upsample_bilinear2d", gpu_use, how, {x}, {{"oh", output_size.h, true}, {"ow", output_size.w, true}},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { upsample_bilinear2d(in[0], output_size, align_corners, k); });
     how = tuned.how;
     require_nchw("upsample_bilinear2d", x);

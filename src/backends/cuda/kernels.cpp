@@ -105,11 +105,10 @@ void* cuda_kernel(CudaContext& ctx, const char* module, const std::string& sourc
     return f;
 }
 
-void cuda_launch(const CudaContext& ctx, void* kernel, unsigned groups, unsigned threads, std::initializer_list<void*> arguments,
+void cuda_launch(const CudaContext& ctx, void* kernel, unsigned groups, unsigned threads, std::vector<void*> arguments,
                  unsigned shared_bytes) {
-    std::vector<void*> pointers(arguments);
     const int status = kernel_functions(ctx).cuLaunchKernel(kernel, groups, 1, 1, threads, 1, 1, shared_bytes, nullptr,
-                                                            pointers.data(), nullptr);
+                                                            arguments.data(), nullptr);
     if (status != 0) {
         throw std::runtime_error("mensurflow: " + ctx.name + ": cuLaunchKernel failed (CUresult " + std::to_string(status) +
                                  ")");

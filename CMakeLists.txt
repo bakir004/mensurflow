@@ -29,9 +29,8 @@ add_library(mensurflow
     src/backends/cuda/blas/gemm.cpp
     src/backends/cuda/context.cpp
     src/backends/cuda/detect.cpp
-    src/backends/cuda/elementwise/map.cpp
     src/backends/cuda/kernels.cpp
-    src/backends/cuda/reduction/reduce.cpp
+    src/backends/cuda/launch.cpp
     src/backends/gpu.cpp
     src/device/device.cpp
     src/ops/blas/checks.cpp
@@ -62,6 +61,25 @@ add_library(mensurflow
     src/tuning/file.cpp
     src/tuning/optimize.cpp)
 target_link_libraries(mensurflow PRIVATE ${CMAKE_DL_LIBS}) # dlopen, for the GPU detectors
+
+# Our GPU kernels (src/backends/kernels/<name>.h), each written once for all three GPU languages. Metal and
+# CUDA compile them at run time from strings: each file becomes build/generated/kernels/<name>.inc, a raw
+# string literal that src/backends/gpu.cpp includes. Vulkan compiles them here (below).
+set(mf_kernels compact gather generate map offsets prelude reduce scan scatter search sort where)
+set(generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
+foreach(kernel ${mf_kernels})
+    set(source ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/kernels/${kernel}.h)
+    add_custom_command(
+        OUTPUT ${generated}/kernels/${kernel}.inc
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${source} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src
+                -DOUTPUT=${generated}/kernels/${kernel}.inc -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_kernel.cmake
+        DEPENDS ${source} ${CMAKE_CURRENT_SOURCE_DIR}/src/ops/elementwise/table.def
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_kernel.cmake
+        COMMENT "embed ${kernel}.h")
+    set_property(SOURCE src/backends/gpu.cpp APPEND PROPERTY OBJECT_DEPENDS ${generated}/kernels/${kernel}.inc)
+    target_sources(mensurflow PRIVATE ${generated}/kernels/${kernel}.inc)
+endforeach()
+target_include_directories(mensurflow PRIVATE ${generated})
 
 # The multi-threaded CPU kernels are OpenMP directives. Apple's clang has no OpenMP of its own:
 # `brew install libomp`, which is found here without extra flags. GCC and MSVC ship one.
@@ -112,8 +130,7 @@ if(APPLE)
     set(CMAKE_OBJCXX_STANDARD 20)
     set(metal_sources src/backends/metal/detect.mm src/backends/metal/blas/gemm.mm
                       src/backends/metal/memory.mm src/backends/metal/stream.mm src/backends/metal/kernels.mm
-                      src/backends/metal/elementwise/map.mm
-                      src/backends/metal/reduction/reduce.mm)
+                      src/backends/metal/launch.mm)
     target_sources(mensurflow PRIVATE ${metal_sources})
     set_source_files_properties(${metal_sources} PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     target_link_libraries(mensurflow PRIVATE "-framework Metal" "-framework MetalPerformanceShaders"
@@ -125,15 +142,14 @@ find_program(MENSURFLOW_GLSLC glslc HINTS $ENV{VULKAN_SDK}/bin)
 if(MENSURFLOW_VULKAN_INCLUDE AND MENSURFLOW_GLSLC)
     # Our Vulkan kernels: each is backends/vulkan/<group>/<kernel>.comp, a compute shader, and the .cpp next to
     # it that runs it.
-    set(vulkan_kernels blas/dot blas/gemm elementwise/map reduction/reduce)
+    set(vulkan_kernels blas/dot blas/gemm)
     target_sources(mensurflow PRIVATE src/backends/vulkan/context.cpp src/backends/vulkan/detect.cpp
-                                      src/backends/vulkan/stream.cpp)
+                                      src/backends/vulkan/launch.cpp src/backends/vulkan/stream.cpp)
     target_include_directories(mensurflow PRIVATE ${MENSURFLOW_VULKAN_INCLUDE})
     target_compile_definitions(mensurflow PRIVATE MENSURFLOW_HAS_VULKAN=1)
     # Each shader (src/X.comp) becomes build/generated/X.spv.inc: its SPIR-V words as C numbers, which
     # X.cpp includes into an array. Nothing is read from disk at run time. Shaders may #include files from
     # src/ (the elementwise table).
-    set(generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
     foreach(kernel ${vulkan_kernels})
         set(shader backends/vulkan/${kernel})
         get_filename_component(dir ${generated}/${shader} DIRECTORY)
@@ -147,7 +163,7 @@ if(MENSURFLOW_VULKAN_INCLUDE AND MENSURFLOW_GLSLC)
         set_property(SOURCE src/${shader}.cpp APPEND PROPERTY OBJECT_DEPENDS ${generated}/${shader}.spv.inc)
         target_sources(mensurflow PRIVATE src/${shader}.cpp ${generated}/${shader}.spv.inc)
     endforeach()
-    target_include_directories(mensurflow PRIVATE ${generated})
+    include(cmake/vulkan_kernels.cmake)
 elseif(MENSURFLOW_VULKAN_INCLUDE)
     message(STATUS "Vulkan: headers found but not glslc; building without Vulkan")
 endif()

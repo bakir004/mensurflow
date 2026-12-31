@@ -24,8 +24,6 @@ OpKind kind_of(BinaryOp op);
 const char* name_of(UnaryOp op);
 const char* name_of(BinaryOp op);
 
-// Whether the GPU kernels run this op: F, N and A ops on f32.
-bool gpu_runs(OpKind kind, DType dtype);
 
 // The controllers every public elementwise function calls: they check the dtypes and shapes, choose the
 // device and call its backend. a and b are the op's float parameters (table.def).

@@ -89,7 +89,7 @@ void* cuda_kernel(CudaContext& ctx, const char* module, const std::string& sourc
 
 // Launches `kernel` on the default stream (the one cuBLAS runs on, so everything stays in program order):
 // `groups` blocks of `threads` threads, with pointers to its arguments.
-void cuda_launch(const CudaContext& ctx, void* kernel, unsigned groups, unsigned threads, std::initializer_list<void*> arguments,
+void cuda_launch(const CudaContext& ctx, void* kernel, unsigned groups, unsigned threads, std::vector<void*> arguments,
                  unsigned shared_bytes = 0);
 
 } // namespace mensurflow

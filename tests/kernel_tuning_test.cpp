@@ -61,7 +61,9 @@ static void check_errors() {
                    "cannot be combined with fixed threads"));
     CHECK(contains(error_of([&] { mf::unique(x, {.threads = 2}); }), "unique: has no threads parameter"));
     CHECK(contains(error_of([&] { mf::sort(x, -1, false, {.simd = mf::Toggle::on}); }), "sort: has no simd parameter"));
-    CHECK(contains(error_of([&] { mf::sort(x, -1, false, {.block = 64}); }), "sort: has no block parameter"));
+    // sort has GPU kernels: block is its parameter there, not on the CPU this call runs on.
+    CHECK(contains(error_of([&] { mf::sort(x, -1, false, {.device = mf::cpu(), .block = 64}); }),
+                   "block exists on metal, vulkan, cuda, not on cpu"));
     // An op inside another takes the outer op's parameters as they are, even ones its own kernels lack.
     CHECK(error_of([&] { mf::cross_entropy(mf::uniform({4, 5}, 0, 1, 2), mf::int_tensor({0, 1, 2, 3}, {4}),
                                            mf::Reduction::mean, 0, {.threads = 2, .simd = mf::Toggle::off}); })
@@ -127,11 +129,10 @@ static void check_tuning(const std::string& file) {
     const mf::Device best = mf::best_device_for("relu", {{512, 1024}});
     CHECK(mf::is_available(best));
     CHECK(contains(text, "device=" + mf::name(best)));
-    // A CPU-only op on auto is searched on the CPU alone.
+    // sort, which has GPU kernels now, likewise: searched on every device.
     mf::sort(x, -1, false, {.autotune = true});
     text = read_file(file);
-    CHECK(contains(text, "sort | cpu"));
-    CHECK(!contains(text, "sort | metal") && !contains(text, "sort | vulkan"));
+    CHECK(contains(text, "sort | auto"));
 
     // The next call with these shapes reads the entry without searching; nearby shapes (within 2x) use it too.
     const Tensor again = mf::softmax(mf::uniform({600, 1000}, -1, 1, 7), -1, {.device = mf::cpu()});

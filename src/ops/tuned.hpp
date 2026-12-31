@@ -38,6 +38,7 @@ inline constexpr KernelUse threads_use = {true, false, true}; // CPU (threads on
 inline constexpr KernelUse cpu_use = {true, false, false};    // a CPU kernel run on threads
 inline constexpr KernelUse cpu_simd_use = {true, true, false};
 inline constexpr KernelUse no_use = {false, false, false}; // a CPU kernel on one thread: nothing to choose
+inline constexpr KernelUse block_use = {false, false, true}; // a CPU kernel on one thread, and our GPU kernels
 
 // Runs the op once with fixed parameters on inputs already on k.device. Its result is discarded.
 using Rerun = std::function<void(const std::vector<Tensor>& inputs, const Kernel& k)>;

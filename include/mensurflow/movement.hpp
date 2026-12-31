@@ -3,8 +3,8 @@
 //
 // Views share x's storage and cost the same at any size; they work for every dtype and on every device.
 // The copies return a new contiguous tensor on x's device. Most are views plus copies into slices of the
-// output, so they run on every device (GPUs: f32); the ones that read index tensors (gather, index_select,
-// reverse_sequence, tril, triu) run on the CPU. Axes may be negative (counted from the end).
+// output, so they run on every device; the ones that read index tensors (gather, index_select,
+// reverse_sequence) use the GPU's gather kernel there. Axes may be negative (counted from the end).
 #pragma once
 
 #include <mensurflow/device.hpp>
@@ -63,11 +63,11 @@ Tensor flip(const Tensor& x, const std::vector<int>& axes, Kernel how = {});
 Tensor roll(const Tensor& x, const std::vector<int64_t>& shifts, const std::vector<int>& axes = {}, Kernel how = {});
 
 // The lower (tril) or upper (triu) triangle of the matrices in the last two axes: tril keeps j <= i +
-// diagonal, triu j >= i + diagonal; the rest is 0. CPU.
+// diagonal, triu j >= i + diagonal; the rest is 0.
 Tensor tril(const Tensor& x, int64_t diagonal = 0, Kernel how = {});
 Tensor triu(const Tensor& x, int64_t diagonal = 0, Kernel how = {});
 
-// Picking by index tensors (i32 or i64, in [0, size) or negative from the end); CPU.
+// Picking by index tensors (i32 or i64, in [0, size) or negative from the end).
 // gather: out[i][j][k] = x[i][indices[i][j][k]][k] for axis 1 (torch.gather); indices has x's rank.
 Tensor gather(const Tensor& x, const Tensor& indices, int axis = 0, Kernel how = {});
 // The whole slices of x at `indices` (1-d) along axis.

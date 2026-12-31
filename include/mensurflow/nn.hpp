@@ -2,7 +2,8 @@
 //
 // The normalizations and the losses of two tensors (mse, huber, smooth_l1, bce_with_logits, kl_div) are
 // built from reductions and elementwise ops, so they run on every device. The losses that pick by integer
-// labels (cross_entropy, nll_loss, accuracy) run on the CPU.
+// labels (cross_entropy, nll_loss, accuracy) gather by them, also on every device; a label out of [0, C) is
+// an error at the call on the CPU, and when values next come back to the host on a GPU.
 #pragma once
 
 #include <mensurflow/device.hpp>
@@ -54,12 +55,12 @@ Tensor kl_div(const Tensor& input, const Tensor& target, Reduction reduction = R
               Kernel how = {});
 
 // logits [N, C] against labels [N] (i32 or i64, in [0, C)); label_smoothing spreads that much of each
-// target uniformly over the C classes. CPU.
+// target uniformly over the C classes.
 Tensor cross_entropy(const Tensor& logits, const Tensor& labels, Reduction reduction = Reduction::mean,
                      float label_smoothing = 0, Kernel how = {});
-// -log_probs[i, labels[i]]. CPU.
+// -log_probs[i, labels[i]].
 Tensor nll_loss(const Tensor& log_probs, const Tensor& labels, Reduction reduction = Reduction::mean, Kernel how = {});
-// The fraction of rows whose largest logit is at the label, as a 0-d f32. CPU.
+// The fraction of rows whose largest logit is at the label, as a 0-d f32.
 Tensor accuracy(const Tensor& logits, const Tensor& labels, Kernel how = {});
 
 // ---- recurrent cells (torch.nn.RNNCell, LSTMCell, GRUCell): gemms and elementwise ops, every device ----
@@ -78,8 +79,7 @@ Tensor gru_cell(const Tensor& x, const Tensor& h, const Tensor& weight_ih, const
 // ---- attention ----
 // softmax(q kᵀ · scale + mask) v for q [..., L, D], k [..., S, D], v [..., S, Dv] with the same leading axes;
 // scale 0 means 1 / sqrt(D). mask (optional) broadcasts to [..., L, S]: f32 is added to the scores (0 or
-// -inf), bool keeps the true positions (CPU). causal hides keys after each query (j > i + S - L); on a GPU it
-// uploads that [L, S] mask. Rows with nothing to attend to give NaN, as in PyTorch.
+// -inf), bool keeps the true positions. causal hides keys after each query (j > i + S - L). Rows with nothing to attend to give NaN, as in PyTorch.
 Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor* mask = nullptr, bool causal = false,
                  float scale = 0, Kernel how = {});
 

@@ -1,4 +1,6 @@
 #include "ops.hpp"
+#include "ops/elementwise/elementwise.hpp"
+#include "backends/gpu.hpp"
 
 #include "runtime/memory.hpp"
 #include "tensor/tensor.hpp"
@@ -59,6 +61,26 @@ Tensor output_on(Shape shape, DType dtype, Device device) {
     return device.kind == DeviceKind::cpu ? empty(std::move(shape), dtype)
                                           : device_empty(std::move(shape), device, Writer::gpu, dtype);
 }
+
+Tensor full_on(Shape shape, double value, DType dtype, Device device) {
+    if (device.kind == DeviceKind::cpu) {
+        return full(std::move(shape), value, dtype);
+    }
+    Tensor out = output_on(std::move(shape), dtype, device);
+    Kernel how;
+    how.device = device;
+    if (dtype == DType::i32 || dtype == DType::i64) { // an arange of step 0: 64-bit exact, unlike a float fill
+        Tensor flat = out;
+        flat.shape = {numel(out)};
+        flat.strides = {1};
+        gpu_arange(flat, value, 0, how);
+    } else if (numel(out) > 0) {
+        unary_into(UnaryOp::fill, out, out, how, float(value));
+    }
+    return out;
+}
+
+Tensor scalar_on(double value, DType dtype, Device device) { return full_on({}, value, dtype, device); }
 
 Device op_device(const char* op, Device requested, std::initializer_list<NamedInput> inputs) {
     const Device device = choose_device(op, requested, inputs);

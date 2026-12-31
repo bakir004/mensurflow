@@ -8,9 +8,9 @@
 // i64 indices; the rest take and give f32. NaN wins in max and min, and argmax/argmin point at the first
 // NaN, as in PyTorch.
 //
-// Devices: sum, mean, prod, max, min and sum_of_squares of f32 run on every GPU with one kernel, and the
-// ops built from them too (var, std, logsumexp, norm, normalize, softmax, log_softmax). argmax, argmin, any,
-// all, cumsum, cumprod and integer inputs run on the CPU.
+// Devices: every reduction, of every dtype it takes, runs on every GPU with one kernel (reduce), and the
+// ops built from them too (var, std, logsumexp, norm, normalize, softmax, log_softmax); cumsum and cumprod
+// with another (scan).
 #pragma once
 
 #include <mensurflow/device.hpp>

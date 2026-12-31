@@ -6,6 +6,7 @@
 #include <mensurflow/blas/gemm.hpp>
 
 #include "ops/elementwise/elementwise.hpp"
+#include "backends/launch.hpp"
 #include "tensor/layout.hpp"
 
 #include <cstddef>
@@ -33,11 +34,8 @@ void cuda_flush(int index);
 Tensor cuda_dot(const Tensor& x, const Tensor& y, const DotKernel& how);
 Tensor cuda_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, const GemmKernel& how);
 
-// The ops outside BLAS (see src/backends/gpu.hpp), with our own kernels (NVRTC): f32 inputs on `device`.
-void cuda_unary(UnaryOp op, const Tensor& out, const Tensor& x, float a, float b, GpuLaunch launch, Device device);
-void cuda_binary(BinaryOp op, const Tensor& out, const Tensor& x, const Tensor& y, float a, float b, GpuLaunch launch,
-                   Device device);
-// A reduction pass (src/backends/gpu.cpp builds the parameters; op is a ReduceOp's number).
-void cuda_reduce(int op, const Tensor& out, const Tensor& x, const GpuReduceParams& p, GpuLaunch launch, Device device);
+// The ops outside BLAS run our own kernels (src/backends/kernels/), compiled with NVRTC: src/backends/gpu.cpp
+// builds each dispatch, this runs it (launch.cpp).
+void cuda_run(const GpuCall& call, Device device);
 
 } // namespace mensurflow

@@ -1,8 +1,9 @@
-// Each GPU op on its device's backend. A backend that is not built, or has no kernel for the op, ends in
-// not_implemented.
+// The GPU ops: each builds the dispatches of our kernels and runs them on the device's backend. See gpu.hpp.
 #include "backends/gpu.hpp"
 
+#include "backends/cpu/backend.hpp"
 #include "ops/ops.hpp"
+#include "runtime/memory.hpp"
 #include "tensor/layout.hpp"
 #include "tensor/tensor.hpp"
 #if MENSURFLOW_HAS_METAL
@@ -14,119 +15,116 @@
 #include "backends/cuda/backend.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace mensurflow {
 
-std::string gpu_map_cases() {
-    struct Case {
-        int code;
-        OpKind kind;
-        const char* expression;
+// ---- kernel sources, for the backends that compile at run time ----
+
+static const char* kernel_text(const std::string& name) {
+    struct Text {
+        const char* name;
+        const char* text;
     };
-    static const Case cases[] = {
-#define MF_UNARY(code, name, kind, expression) {code, OpKind::kind, #expression},
-#define MF_BINARY(code, name, kind, expression) {code, OpKind::kind, #expression},
-#include "ops/elementwise/table.def"
+    static const Text texts[] = {
+        {"prelude",
+#include "kernels/prelude.inc"
+        },
+        {"map",
+#include "kernels/map.inc"
+        },
+        {"where",
+#include "kernels/where.inc"
+        },
+        {"reduce",
+#include "kernels/reduce.inc"
+        },
+        {"scan",
+#include "kernels/scan.inc"
+        },
+        {"generate",
+#include "kernels/generate.inc"
+        },
+        {"offsets",
+#include "kernels/offsets.inc"
+        },
+        {"gather",
+#include "kernels/gather.inc"
+        },
+        {"scatter",
+#include "kernels/scatter.inc"
+        },
+        {"compact",
+#include "kernels/compact.inc"
+        },
+        {"sort",
+#include "kernels/sort.inc"
+        },
+        {"search",
+#include "kernels/search.inc"
+        },
     };
-    std::string text;
-    for (const Case& c : cases) {
-        if (c.kind == OpKind::F || c.kind == OpKind::N || c.kind == OpKind::A) {
-            text += "    case " + std::to_string(c.code) + ": return " + c.expression + ";\n";
+    for (const Text& t : texts) {
+        if (name == t.name) {
+            return t.text;
         }
     }
-    return text;
+    throw std::logic_error("mensurflow: internal: no GPU kernel " + name);
 }
 
-// The same functions as map.comp's GLSL prelude (see there for why each one is written so).
-const char* const gpu_shared_prelude = R"(
-#define T float
-MF_FN float mf_log10(float x) { return log2(x) * 0.30102999566398120f; }
-MF_FN float mf_log1p(float x) {
-    const float u = 1.0f + x;
-    return u == 1.0f ? x : (isinf(u) ? u : log(u) * x / (u - 1.0f));
-}
-MF_FN float mf_expm1(float x) {
-    if (fabs(x) < 1e-5f) {
-        return x + 0.5f * x * x;
+// The kernel file in its four parts around the language's entry point (prelude.h explains the parts).
+static std::string build_source(const GpuCall& call, bool cuda) {
+    std::string defines = cuda ? "#define MF_CUDA 1\n" : "#define MF_MSL 1\n";
+    for (size_t i = 0; i + 1 < call.variant.size(); i += 2) { // "x1o3": X_ID 1, O_ID 3
+        defines += std::string("#define ") + char(call.variant[i] - 'a' + 'A') + "_ID " + call.variant[i + 1] + "\n";
     }
-    const float u = exp(x);
-    return u == 1.0f ? x : (u - 1.0f == -1.0f ? -1.0f : (isinf(u) ? u : (u - 1.0f) * x / log(u)));
-}
-MF_FN float mf_tanh(float x) { return fabs(x) > 15.0f ? (x > 0.0f ? 1.0f : -1.0f) : tanh(x); }
-MF_FN float mf_erf(float x) {
-    const float ax = fabs(x);
-    if (ax < 0.5f) {
-        const float x2 = x * x;
-        return x * (1.1283791670955126f + x2 * (-0.37612638903183754f + x2 * (0.11283791670955126f +
-                    x2 * (-0.026866170645131252f + x2 * 0.005223977625442188f))));
+    const std::string kernel = kernel_text(call.kernel);
+    const auto part = [&](int n) { return "#define MF_PART " + std::to_string(n) + "\n" + kernel + "\n#undef MF_PART\n"; };
+    std::string s = defines + kernel_text("prelude") + "\n";
+    if (cuda) {
+        return s + part(1) + "extern \"C\" __global__ void mf_kernel(\n" + part(2) + "int OP) {\n" + part(3) + part(4) + "}\n";
     }
-    const float t = 1.0f / (1.0f + 0.3275911f * ax);
-    const float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t +
-                            0.254829592f) * t * exp(-ax * ax);
-    return x < 0.0f ? -y : y;
+    return s + "constant uint OP_CODE [[function_constant(0)]];\n#define OP int(OP_CODE)\n" + part(1) +
+           "kernel void mf_kernel(\n" + part(2) +
+           "    uint mf_lid [[thread_position_in_threadgroup]], uint mf_block [[threads_per_threadgroup]],\n"
+           "    uint mf_wg [[threadgroup_position_in_grid]], uint mf_groups [[threadgroups_per_grid]],\n"
+           "    uint mf_gid [[thread_position_in_grid]], uint mf_nthreads [[threads_per_grid]]) {\n" +
+           part(3) + part(4) + "}\n";
 }
-MF_FN float mf_sigmoid(float x) {
-    if (x >= 0.0f) {
-        return 1.0f / (1.0f + exp(-x));
-    }
-    const float z = exp(x);
-    return z / (1.0f + z);
-}
-MF_FN float mf_pow(float x, float y) {
-    if (y == 0.0f) {
-        return 1.0f;
-    }
-    if (x == 0.0f) {
-        return y < 0.0f ? INFINITY : 0.0f;
-    }
-    if (x < 0.0f) {
-        if (y != floor(y)) {
-            return NAN;
-        }
-        const float r = pow(-x, y);
-        return fmod(y, 2.0f) != 0.0f ? -r : r;
-    }
-    return pow(x, y);
-}
-MF_FN float mf_atan2(float y, float x) { return (x == 0.0f && y == 0.0f) ? 0.0f : atan2(y, x); }
-MF_FN float mf_div(float x, float y) { return x / y; }
-MF_FN float mf_finite_or_zero(float x) { return (isinf(x) || isnan(x)) ? 0.0f : x; }
-MF_FN float mf_maximum(float x, float y) { return (isnan(x) || isnan(y)) ? x + y : fmax(x, y); }
-MF_FN float mf_minimum(float x, float y) { return (isnan(x) || isnan(y)) ? x + y : fmin(x, y); }
-MF_FN float mf_fmod(float x, float y) { return fmod(x, y); }
-MF_FN float mf_remainder(float x, float y) {
-    const float r = fmod(x, y);
-    return (r != 0.0f && ((r < 0.0f) != (y < 0.0f))) ? r + y : r;
-}
-MF_FN float mf_floor_div(float x, float y) { return floor(x / y); }
-MF_FN float mf_abs(float x) { return fabs(x); }
-MF_FN float mf_sqrt(float x) { return sqrt(x); }
-MF_FN float mf_exp(float x) { return exp(x); }
-MF_FN float mf_log(float x) { return log(x); }
-MF_FN float mf_log2(float x) { return log2(x); }
-MF_FN float mf_sin(float x) { return sin(x); }
-MF_FN float mf_cos(float x) { return cos(x); }
-MF_FN float mf_tan(float x) { return tan(x); }
-MF_FN float mf_asin(float x) { return asin(x); }
-MF_FN float mf_acos(float x) { return acos(x); }
-MF_FN float mf_atan(float x) { return atan(x); }
-MF_FN float mf_sinh(float x) { return sinh(x); }
-MF_FN float mf_cosh(float x) { return cosh(x); }
-MF_FN float mf_asinh(float x) { return asinh(x); }
-MF_FN float mf_acosh(float x) { return acosh(x); }
-MF_FN float mf_atanh(float x) { return atanh(x); }
-MF_FN float mf_floor(float x) { return floor(x); }
-MF_FN float mf_ceil(float x) { return ceil(x); }
-MF_FN float mf_trunc(float x) { return trunc(x); }
-MF_FN float mf_rint(float x) { return rint(x); }
 
-struct Params {
-    unsigned int n, rank, o_off, x_off, y_off;
-    float a, b;
-    unsigned int shape[6], o_str[6], x_str[6], y_str[6];
-};
-)";
+const std::string& gpu_kernel_source(const GpuCall& call, bool cuda) {
+    static std::mutex lock;
+    static std::map<std::string, std::string>& sources = *new std::map<std::string, std::string>;
+    std::lock_guard<std::mutex> guard(lock);
+    std::string& s = sources[std::string(cuda ? "cuda/" : "msl/") + call.kernel + "_" + call.variant];
+    if (s.empty()) {
+        s = build_source(call, cuda);
+    }
+    return s;
+}
+
+// ---- launching ----
+
+void gpu_launch(const GpuCall& call, Device device) {
+    switch (device.kind) {
+#if MENSURFLOW_HAS_METAL
+    case DeviceKind::metal:
+        return metal_launch(call, device);
+#endif
+#if MENSURFLOW_HAS_VULKAN
+    case DeviceKind::vulkan:
+        return vulkan_launch(call, device);
+#endif
+    case DeviceKind::cuda:
+        return cuda_run(call, device);
+    default:
+        break;
+    }
+    not_implemented(call.kernel, device);
+}
 
 GpuLaunch map_launch(const Kernel& how) { return {uint32_t(how.block ? how.block : 256), uint32_t(how.items ? how.items : 1)}; }
 
@@ -144,121 +142,216 @@ void block_too_large(const char* op, uint32_t block, uint64_t most, Device devic
                                 name(device) + " runs in one workgroup (" + std::to_string(most) + ")");
 }
 
-void gpu_unary(UnaryOp op, const Tensor& out, const Tensor& x, float a, float b, const Kernel& how) {
-    const Device device = how.device;
-    const GpuLaunch launch = map_launch(how);
-    switch (device.kind) {
-#if MENSURFLOW_HAS_METAL
-    case DeviceKind::metal:
-        return metal_unary(op, out, x, a, b, launch, device);
-#endif
-#if MENSURFLOW_HAS_VULKAN
-    case DeviceKind::vulkan:
-        return vulkan_unary(op, out, x, a, b, launch, device);
-#endif
-    case DeviceKind::cuda:
-        return cuda_unary(op, out, x, a, b, launch, device);
-    default:
-        break;
+static const uint32_t most_groups = 65535;
+
+// A dtype as a variant letter's id ("x" + 1 for i32): src/backends/kernels/prelude.h.
+static std::string id(char letter, DType dtype) { return std::string(1, letter) + std::to_string(int(dtype)); }
+
+// A size or offset as the kernels' 32-bit index; std::invalid_argument past 2^32.
+static uint32_t index32(const char* op, int64_t value) {
+    if (value < 0 || value > int64_t(UINT32_MAX)) {
+        throw std::invalid_argument(std::string("mensurflow: ") + op +
+                                    ": the GPU kernels index with 32 bits, and this op reaches past element 2^32");
     }
-    not_implemented(name_of(op), device);
+    return uint32_t(value);
+}
+
+// The dimensions of an index space as the kernels take them: at most 6 (gpu_map_dims).
+static uint32_t space_rank(const char* op, const Shape& shape) {
+    if (shape.size() > size_t(gpu_map_dims)) {
+        throw std::invalid_argument(std::string("mensurflow: ") + op + ": the GPU kernel takes up to " +
+                                    std::to_string(gpu_map_dims) + " dimensions here; this has " +
+                                    std::to_string(shape.size()));
+    }
+    return uint32_t(shape.size());
+}
+
+// ---- index errors ----
+
+namespace {
+struct StatusWord {
+    Tensor tensor;
+    bool armed = false; // a kernel bound it since the last check
+};
+std::mutex status_lock;
+std::vector<std::string>& check_names() {
+    static std::vector<std::string>& names = *new std::vector<std::string>;
+    return names;
+}
+std::map<std::pair<int, int>, StatusWord>& status_words() {
+    static std::map<std::pair<int, int>, StatusWord>& words = *new std::map<std::pair<int, int>, StatusWord>;
+    return words;
+}
+} // namespace
+
+uint32_t gpu_check_code(const char* op) {
+    std::lock_guard<std::mutex> guard(status_lock);
+    std::vector<std::string>& names = check_names();
+    const auto found = std::find(names.begin(), names.end(), op);
+    if (found != names.end()) {
+        return uint32_t(found - names.begin()) + 1;
+    }
+    names.push_back(op);
+    return uint32_t(names.size());
+}
+
+const Tensor& gpu_status(Device device) {
+    std::lock_guard<std::mutex> guard(status_lock);
+    StatusWord& s = status_words()[{int(device.kind), device.index}];
+    if (!s.tensor.storage) {
+        s.tensor = device_empty({1}, device, Writer::host, DType::i32);
+        const uint32_t zero = 0;
+        write_device(s.tensor, device, &zero, sizeof(zero));
+    }
+    s.armed = true;
+    return s.tensor;
+}
+
+void gpu_check_errors(Device device) {
+    std::lock_guard<std::mutex> guard(status_lock);
+    const auto found = status_words().find({int(device.kind), device.index});
+    if (found == status_words().end() || !found->second.armed) {
+        return;
+    }
+    StatusWord& s = found->second;
+    s.armed = false;
+    uint32_t code = 0;
+    read_device(s.tensor, device, &code, sizeof(code));
+    if (code == 0) {
+        return;
+    }
+    const uint32_t zero = 0;
+    write_device(s.tensor, device, &zero, sizeof(zero));
+    const std::string op = code <= check_names().size() ? check_names()[code - 1] : "a kernel";
+    throw std::invalid_argument("mensurflow: " + op + " on " + name(device) +
+                                ": an index was out of range, so its result is not valid (a GPU kernel reports this "
+                                "when values next come back to the host)");
+}
+
+// ---- elementwise ----
+
+static void run_map(const char* op, uint32_t code, const Tensor& out, const Tensor& x, const Tensor* y, float a, float b,
+                    const Kernel& how) {
+    if (numel(out) == 0) {
+        return;
+    }
+    const GpuLaunch launch = map_launch(how);
+    const GpuMapParams p = gpu_map_params(op, map_loop(out, {&x, y}), a, b);
+    GpuCall call;
+    call.kernel = "map";
+    call.variant = id('x', x.dtype) + id('o', out.dtype);
+    call.op = code;
+    call.buffers = {{&x, false}, {y ? y : &x, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = map_groups(p.n, launch, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, how.device);
+}
+
+void gpu_unary(UnaryOp op, const Tensor& out, const Tensor& x, float a, float b, const Kernel& how) {
+    run_map(name_of(op), uint32_t(op), out, x, nullptr, a, b, how);
 }
 
 void gpu_binary(BinaryOp op, const Tensor& out, const Tensor& x, const Tensor& y, float a, float b, const Kernel& how) {
-    const Device device = how.device;
-    const GpuLaunch launch = map_launch(how);
-    switch (device.kind) {
-#if MENSURFLOW_HAS_METAL
-    case DeviceKind::metal:
-        return metal_binary(op, out, x, y, a, b, launch, device);
-#endif
-#if MENSURFLOW_HAS_VULKAN
-    case DeviceKind::vulkan:
-        return vulkan_binary(op, out, x, y, a, b, launch, device);
-#endif
-    case DeviceKind::cuda:
-        return cuda_binary(op, out, x, y, a, b, launch, device);
-    default:
-        break;
+    run_map(name_of(op), uint32_t(op), out, x, &y, a, b, how);
+}
+
+void gpu_cast(const Tensor& out, const Tensor& x, const Kernel& how) { run_map("cast", 0, out, x, nullptr, 0, 0, how); }
+
+struct WhereParams {
+    uint32_t n, rank, c_off, x_off, y_off;
+    uint32_t shape[6], c_str[6], x_str[6], y_str[6];
+};
+
+void gpu_where(const Tensor& out, const Tensor& condition, const Tensor& x, const Tensor& y, const Kernel& how) {
+    if (numel(out) == 0) {
+        return;
     }
-    not_implemented(name_of(op), device);
+    const MapLoop loop = map_loop(out, {&condition, &x, &y});
+    const GpuMapParams checked = gpu_map_params("where", loop, 0, 0); // dimensions and 32-bit indices
+    WhereParams p = {};
+    p.n = checked.n;
+    p.rank = checked.rank;
+    p.c_off = uint32_t(loop.offsets[1]);
+    p.x_off = uint32_t(loop.offsets[2]);
+    p.y_off = uint32_t(loop.offsets[3]);
+    for (uint32_t d = 0; d < p.rank; ++d) {
+        p.shape[d] = uint32_t(loop.shape[d]);
+        p.c_str[d] = uint32_t(loop.strides[1][d]);
+        p.x_str[d] = uint32_t(loop.strides[2][d]);
+        p.y_str[d] = uint32_t(loop.strides[3][d]);
+    }
+    const GpuLaunch launch = map_launch(how);
+    GpuCall call;
+    call.kernel = "where";
+    call.variant = id('x', x.dtype);
+    call.buffers = {{&condition, false}, {&x, false}, {&y, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = map_groups(p.n, launch, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, how.device);
+}
+
+struct GenerateParams {
+    uint32_t n, seed_lo, seed_hi, start_lo, start_hi, step_lo, step_hi;
+    float a, b;
+};
+
+static void run_generate(uint32_t op, const Tensor& out, GenerateParams p, const Kernel& how) {
+    p.n = index32("generate", numel(out));
+    if (p.n == 0) {
+        return;
+    }
+    const GpuLaunch launch = map_launch(how);
+    GpuCall call;
+    call.kernel = "generate";
+    call.variant = id('o', out.dtype);
+    call.op = op;
+    call.buffers = {{&out, true}};
+    call.params = params_bytes(p);
+    call.groups = map_groups(p.n, launch, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, how.device);
+}
+
+void gpu_arange(const Tensor& out, double start, double step, const Kernel& how) {
+    GenerateParams p = {};
+    p.a = float(start);
+    p.b = float(step);
+    const auto saturated = [](double v) { // as cast: 2^63 and above is the largest i64
+        return v >= 9223372036854775807.0 ? INT64_MAX : v <= -9223372036854775808.0 ? INT64_MIN : int64_t(v);
+    };
+    const auto first = uint64_t(saturated(start)), by = uint64_t(saturated(step));
+    p.start_lo = uint32_t(first);
+    p.start_hi = uint32_t(first >> 32);
+    p.step_lo = uint32_t(by);
+    p.step_hi = uint32_t(by >> 32);
+    run_generate(0, out, p, how);
+}
+
+void gpu_random(int kind, const Tensor& out, uint64_t seed, float a, float b, const Kernel& how) {
+    GenerateParams p = {};
+    p.seed_lo = uint32_t(seed);
+    p.seed_hi = uint32_t(seed >> 32);
+    p.a = a;
+    p.b = b;
+    run_generate(kind == 4 ? 3 : uint32_t(kind), out, p, how); // the hash is the integer variant's op 3
 }
 
 // ---- reductions ----
 
-const char* const gpu_reduce_struct = R"(
-struct ReduceParams {
-    unsigned int outputs, rank, x_off, n, stride, per_group, groups_per_out, mode;
-    float scale;
-    unsigned int shape[6], x_str[6];
-};
-)";
-
-// op: 0 sum, 1 prod, 2 max, 3 min, 4 sum of squares (ReduceOp). NaN wins in max and min.
-const char* const gpu_reduce_body = R"(
-    const float identity = OP == 1 ? 1.0f : OP == 2 ? -INFINITY : OP == 3 ? INFINITY : 0.0f;
-#define MF_COMBINE(a, b) (OP == 1 ? (a) * (b) \
-        : OP == 2 ? (isnan(a) ? (a) : (isnan(b) || (b) > (a)) ? (b) : (a)) \
-        : OP == 3 ? (isnan(a) ? (a) : (isnan(b) || (b) < (a)) ? (b) : (a)) : (a) + (b))
-#define MF_BASE(o, base) { base = p.x_off; unsigned int rest = o; \
-        for (int d = int(p.rank) - 1; d >= 0; --d) { base += (rest % p.shape[d]) * p.x_str[d]; rest /= p.shape[d]; } }
-    if (p.mode == 0u) { // one thread per output
-        for (unsigned int o = gid; o < p.outputs; o += nthreads) {
-            unsigned int at;
-            MF_BASE(o, at)
-            float acc = identity;
-            for (unsigned int j = 0u; j < p.n; ++j, at += p.stride) {
-                const float v = x_[at];
-                acc = MF_COMBINE(acc, OP == 4 ? v * v : v);
-            }
-            out_[o] = acc * p.scale;
-        }
-        return;
-    }
-    const unsigned int total = p.outputs * p.groups_per_out;
-    for (unsigned int g = wg; g < total; g += groups) { // one workgroup per output (or piece of one)
-        const unsigned int o = g / p.groups_per_out, piece = g % p.groups_per_out;
-        unsigned int base;
-        MF_BASE(o, base)
-        const unsigned int first = piece * p.per_group;
-        const unsigned int last = min(p.n, first + p.per_group);
-        float acc = identity;
-        for (unsigned int j = first + lid; j < last; j += block) {
-            const float v = x_[base + j * p.stride];
-            acc = MF_COMBINE(acc, OP == 4 ? v * v : v);
-        }
-        partial[lid] = acc;
-        BARRIER;
-        for (unsigned int s = block / 2u; s > 0u; s /= 2u) {
-            if (lid < s) {
-                partial[lid] = MF_COMBINE(partial[lid], partial[lid + s]);
-            }
-            BARRIER;
-        }
-        if (lid == 0u) {
-            out_[g] = partial[0] * p.scale;
-        }
-        BARRIER;
-    }
-)";
-
 static void launch_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const GpuReduceParams& p, GpuLaunch launch,
                           Device device) {
-    switch (device.kind) {
-#if MENSURFLOW_HAS_METAL
-    case DeviceKind::metal:
-        return metal_reduce(int(op), out, x, p, launch, device);
-#endif
-#if MENSURFLOW_HAS_VULKAN
-    case DeviceKind::vulkan:
-        return vulkan_reduce(int(op), out, x, p, launch, device);
-#endif
-    case DeviceKind::cuda:
-        return cuda_reduce(int(op), out, x, p, launch, device);
-    default:
-        break;
-    }
-    not_implemented(name_of(op), device);
+    const uint64_t work = p.mode == 0 ? (p.outputs + launch.block - 1) / launch.block : uint64_t(p.outputs) * p.groups_per_out;
+    GpuCall call;
+    call.kernel = "reduce";
+    call.variant = id('x', x.dtype) + id('o', out.dtype);
+    call.op = uint32_t(op);
+    call.buffers = {{&x, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = uint32_t(std::clamp<uint64_t>(work, 1, most_groups));
+    call.block = launch.block;
+    gpu_launch(call, device);
 }
 
 void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vector<int>& axes, float scale, const Kernel& how) {
@@ -276,18 +369,20 @@ void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vect
     if (p.outputs == 0) {
         return;
     }
+    const bool arg = op == ReduceOp::argmax || op == ReduceOp::argmin;
     if (n <= 64) {
         p.mode = 0; // short runs: a workgroup per output would leave most of it idle
         return launch_reduce(op, out, x, p, launch, device);
     }
     // Aim for about 1024 workgroups: few outputs over long runs are cut into pieces of at least block · items
-    // elements (4096 by default), so each thread adds up `items` of them before the workgroup combines.
+    // elements (4096 by default), so each thread adds up `items` of them before the workgroup combines. The
+    // arg ops keep one piece: their partial results would need their indices too.
     const int64_t piece = int64_t(launch.block) * launch.items;
-    const int64_t pieces = p.outputs >= 512 ? 1 : std::clamp<int64_t>(1024 / p.outputs, 1, (n + piece - 1) / piece);
+    const int64_t pieces = arg || p.outputs >= 512 ? 1 : std::clamp<int64_t>(1024 / p.outputs, 1, (n + piece - 1) / piece);
     if (pieces == 1) {
         return launch_reduce(op, out, x, p, launch, device);
     }
-    Tensor partial = device_empty({int64_t(p.outputs) * pieces}, device);
+    Tensor partial = device_empty({int64_t(p.outputs) * pieces}, device, Writer::gpu, out.dtype);
     p.groups_per_out = uint32_t(pieces);
     p.per_group = uint32_t((n + pieces - 1) / pieces);
     p.scale = 1;
@@ -304,6 +399,339 @@ void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vect
     q.shape[0] = p.outputs;
     q.x_str[0] = uint32_t(pieces);
     launch_reduce(op == ReduceOp::sum_squares ? ReduceOp::sum : op, out, partial, q, launch, device); // squares are summed once
+}
+
+struct ScanParams {
+    uint32_t lines, size, inner, piece, pieces, reverse, has_carry;
+};
+
+static void launch_scan(bool product, const Tensor& out, const Tensor& x, const Tensor& carry, const ScanParams& p,
+                        GpuLaunch launch, Device device) {
+    GpuCall call;
+    call.kernel = "scan";
+    call.variant = id('x', x.dtype) + id('o', out.dtype);
+    call.op = product ? 1 : 0;
+    call.buffers = {{&x, false}, {&carry, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = std::min(p.lines * p.pieces, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, device);
+}
+
+void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool reverse, const Kernel& how) {
+    int64_t outer = 1, size = x.shape[size_t(axis)], inner = 1;
+    for (int d = 0; d < rank(x); ++d) {
+        if (d != axis) {
+            (d < axis ? outer : inner) *= x.shape[size_t(d)];
+        }
+    }
+    const GpuLaunch launch = reduce_launch(how);
+    ScanParams p = {};
+    p.lines = index32("cumsum", outer * inner);
+    p.size = index32("cumsum", size);
+    p.inner = index32("cumsum", inner);
+    p.reverse = reverse ? 1 : 0;
+    index32("cumsum", numel(x));
+    // Many lines, or short ones: a workgroup per line. Few long lines are cut into pieces, whose totals
+    // (a first reduce) are scanned, so each piece starts from the total of the pieces before it.
+    if (p.lines >= 64 || size <= 4 * int64_t(launch.block)) {
+        p.piece = p.size;
+        p.pieces = 1;
+        return launch_scan(product, out, x, x, p, launch, how.device);
+    }
+    const int64_t pieces = std::clamp<int64_t>(1024 / p.lines, 1, (size + launch.block - 1) / launch.block);
+    p.piece = uint32_t((size + pieces - 1) / pieces);
+    p.pieces = uint32_t((size + p.piece - 1) / p.piece);
+    Tensor totals = device_empty({int64_t(p.lines) * p.pieces}, how.device, Writer::gpu, out.dtype);
+    GpuReduceParams r = {};
+    r.outputs = p.lines;
+    r.rank = 2;
+    r.n = p.size;
+    r.stride = p.inner;
+    r.per_group = p.piece;
+    r.groups_per_out = p.pieces;
+    r.mode = 1;
+    r.scale = 1;
+    r.shape[0] = uint32_t(outer);
+    r.shape[1] = p.inner;
+    r.x_str[0] = p.size * p.inner;
+    r.x_str[1] = 1;
+    launch_reduce(product ? ReduceOp::prod : ReduceOp::sum, totals, x, r, launch, how.device);
+    totals.shape = {int64_t(p.lines), int64_t(p.pieces)}; // the pieces of each line in a row
+    totals.strides = contiguous_strides(totals.shape);
+    Tensor carries = device_empty(totals.shape, how.device, Writer::gpu, out.dtype);
+    gpu_scan(product, carries, totals, 1, reverse, how);
+    p.has_carry = 1;
+    launch_scan(product, out, x, carries, p, launch, how.device);
+}
+
+// ---- indexing ----
+
+GpuIndexing along_axis(const char* op, const Tensor& target, int axis, const Tensor& indices, bool wrap) {
+    GpuIndexing at;
+    at.op = op;
+    at.shape = indices.shape;
+    at.target_strides = target.strides;
+    at.target_strides[size_t(axis)] = 0;
+    at.target_offset = target.offset;
+    at.index_strides = indices.strides;
+    at.index_offset = indices.offset;
+    at.axis_stride = target.strides[size_t(axis)];
+    at.axis_size = target.shape[size_t(axis)];
+    at.wrap = wrap;
+    return at;
+}
+
+GpuIndexing by_offsets(const char* op, const Tensor& target, const Tensor& offsets, int64_t inner) {
+    GpuIndexing at;
+    at.op = op;
+    at.shape = offsets.shape;
+    at.shape.push_back(inner);
+    at.target_strides.assign(at.shape.size(), 0);
+    at.target_strides.back() = 1;
+    at.target_offset = target.offset;
+    at.index_strides = offsets.strides;
+    at.index_strides.push_back(0);
+    at.index_offset = offsets.offset;
+    at.axis_stride = 1;
+    at.axis_size = numel(target);
+    at.wrap = false;
+    return at;
+}
+
+struct GatherParams {
+    uint32_t n, rank, x_off, i_off, axis_stride, axis_size, wrap, check;
+    uint32_t shape[6], x_str[6], i_str[6];
+};
+
+void gpu_gather(const Tensor& out, const Tensor& x, const Tensor& indices, const GpuIndexing& at, const Kernel& how) {
+    GatherParams p = {};
+    p.n = index32(at.op, numel(at.shape));
+    if (p.n == 0) {
+        return;
+    }
+    p.rank = space_rank(at.op, at.shape);
+    p.x_off = index32(at.op, at.target_offset);
+    p.i_off = index32(at.op, at.index_offset);
+    p.axis_stride = uint32_t(at.axis_stride);
+    p.axis_size = index32(at.op, at.axis_size);
+    p.wrap = at.wrap ? 1 : 0;
+    p.check = gpu_check_code(at.op);
+    for (uint32_t d = 0; d < p.rank; ++d) {
+        p.shape[d] = uint32_t(at.shape[d]);
+        p.x_str[d] = uint32_t(at.target_strides[d]);
+        p.i_str[d] = uint32_t(at.index_strides[d]);
+    }
+    const GpuLaunch launch = map_launch(how);
+    GpuCall call;
+    call.kernel = "gather";
+    call.variant = id('x', x.dtype) + id('i', indices.dtype);
+    call.buffers = {{&x, false}, {&indices, false}, {&out, true}, {&gpu_status(how.device), true}};
+    call.params = params_bytes(p);
+    call.groups = map_groups(p.n, launch, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, how.device);
+}
+
+struct ScatterParams {
+    uint32_t n, rank, o_off, s_off, i_off, axis_stride, axis_size, wrap, check, fill, serial;
+    float value;
+    uint32_t shape[6], o_str[6], s_str[6], i_str[6];
+};
+
+void gpu_scatter(const Tensor& out, const Tensor* source, const Tensor& indices, const GpuIndexing& at, ScatterMode mode,
+                 int fill, float value, const Kernel& how) {
+    ScatterParams p = {};
+    p.n = index32(at.op, numel(at.shape));
+    if (p.n == 0) {
+        return;
+    }
+    p.rank = space_rank(at.op, at.shape);
+    p.o_off = index32(at.op, at.target_offset);
+    p.s_off = index32(at.op, at.source_offset);
+    p.i_off = index32(at.op, at.index_offset);
+    p.axis_stride = uint32_t(at.axis_stride);
+    p.axis_size = index32(at.op, at.axis_size);
+    p.wrap = at.wrap ? 1 : 0;
+    p.check = gpu_check_code(at.op);
+    p.fill = uint32_t(fill);
+    p.value = value;
+    // Combinations of 64-bit or bool values run in order on one thread (scatter.h).
+    const bool wide = out.dtype == DType::i64 || out.dtype == DType::boolean;
+    p.serial = mode != ScatterMode::assign && fill == 0 && wide ? 1 : 0;
+    for (uint32_t d = 0; d < p.rank; ++d) {
+        p.shape[d] = uint32_t(at.shape[d]);
+        p.o_str[d] = uint32_t(at.target_strides[d]);
+        p.s_str[d] = source ? uint32_t(at.source_strides[d]) : 0;
+        p.i_str[d] = uint32_t(at.index_strides[d]);
+    }
+    uint32_t op = 0;
+    switch (mode) {
+    case ScatterMode::assign: op = 0; break;
+    case ScatterMode::sum:
+    case ScatterMode::mean: op = 1; break;
+    case ScatterMode::prod: op = 2; break;
+    case ScatterMode::amax: op = 3; break;
+    case ScatterMode::amin: op = 4; break;
+    }
+    const GpuLaunch launch = map_launch(how);
+    GpuCall call;
+    call.kernel = "scatter";
+    call.variant = id('x', out.dtype) + id('i', indices.dtype);
+    call.op = op;
+    call.buffers = {{&out, true}, {source ? source : &out, false}, {&indices, false}, {&gpu_status(how.device), true}};
+    call.params = params_bytes(p);
+    call.groups = p.serial ? 1 : map_groups(p.n, launch, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, how.device);
+}
+
+struct OffsetsParams {
+    uint32_t rows, k, i_off, per_batch, batch_stride, wrap, check;
+    uint32_t sizes[8], strides[8];
+};
+
+Tensor gpu_offsets(const char* op, const Tensor& indices, const std::vector<int64_t>& sizes, const std::vector<int64_t>& strides,
+                   int64_t per_batch, int64_t batch_stride, bool wrap, const Kernel& how) {
+    const int64_t k = int64_t(sizes.size());
+    if (k > 8) {
+        throw std::invalid_argument(std::string("mensurflow: ") + op + ": the GPU kernel takes up to 8 index columns, got " +
+                                    std::to_string(k));
+    }
+    const int64_t rows = k == 0 ? numel(indices) : numel(indices) / k;
+    Tensor out = output_on({rows}, DType::i64, how.device);
+    OffsetsParams p = {};
+    p.rows = index32(op, rows);
+    if (p.rows == 0) {
+        return out;
+    }
+    p.k = uint32_t(k);
+    p.i_off = index32(op, indices.offset);
+    p.per_batch = index32(op, per_batch);
+    p.batch_stride = index32(op, batch_stride);
+    p.wrap = wrap ? 1 : 0;
+    p.check = gpu_check_code(op);
+    for (int64_t j = 0; j < k; ++j) {
+        p.sizes[j] = index32(op, sizes[size_t(j)]);
+        p.strides[j] = index32(op, strides[size_t(j)]);
+    }
+    const GpuLaunch launch = map_launch(how);
+    GpuCall call;
+    call.kernel = "offsets";
+    call.variant = id('i', indices.dtype);
+    call.buffers = {{&indices, false}, {&out, true}, {&gpu_status(how.device), true}};
+    call.params = params_bytes(p);
+    call.groups = map_groups(p.rows, launch, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, how.device);
+    return out;
+}
+
+struct CompactParams {
+    uint32_t n, rank;
+    uint32_t shape[6];
+};
+
+void gpu_compact(int op, const Tensor& out, const Tensor& mask, const Tensor& positions, const Tensor& x, const Shape& shape,
+                 const Kernel& how) {
+    CompactParams p = {};
+    p.n = index32("compact", numel(mask));
+    if (p.n == 0 || numel(out) == 0) {
+        return;
+    }
+    p.rank = space_rank("nonzero", shape);
+    for (uint32_t d = 0; d < p.rank; ++d) {
+        p.shape[d] = uint32_t(shape[d]);
+    }
+    const GpuLaunch launch = map_launch(how);
+    GpuCall call;
+    call.kernel = "compact";
+    call.variant = id('x', out.dtype);
+    call.op = uint32_t(op);
+    call.buffers = {{&mask, false}, {&positions, false}, {&x, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = map_groups(p.n, launch, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, how.device);
+}
+
+// ---- sorting ----
+
+struct SortParams {
+    uint32_t lines, size, padded, inner, k, j, descending, chunk;
+};
+
+void gpu_sort(const Tensor& values, const Tensor& indices, const Tensor& x, int axis, bool descending, const Kernel& how) {
+    int64_t outer = 1, size = x.shape[size_t(axis)], inner = 1;
+    for (int d = 0; d < rank(x); ++d) {
+        if (d != axis) {
+            (d < axis ? outer : inner) *= x.shape[size_t(d)];
+        }
+    }
+    int64_t padded = 1;
+    while (padded < size) {
+        padded *= 2;
+    }
+    SortParams p = {};
+    p.lines = index32("sort", outer * inner);
+    p.size = index32("sort", size);
+    p.padded = index32("sort", padded);
+    index32("sort", int64_t(p.lines) * padded);
+    p.inner = uint32_t(inner);
+    p.descending = descending ? 1 : 0;
+    // Passes with j < chunk run in shared memory: 1024 elements, two per thread.
+    const uint32_t block = std::min<uint32_t>(map_launch(how).block, 512);
+    p.chunk = std::min<uint32_t>(2 * block, p.padded);
+    Tensor keys = device_empty({int64_t(p.lines) * padded}, how.device, Writer::gpu, x.dtype);
+    Tensor work = device_empty({int64_t(p.lines) * padded}, how.device, Writer::gpu, DType::i64);
+    GpuCall call;
+    call.kernel = "sort";
+    call.variant = id('x', x.dtype);
+    call.buffers = {{&x, false}, {&keys, true}, {&work, true}, {&values, true}, {&indices, true}};
+    call.block = block;
+    const auto run = [&](uint32_t op, uint64_t work_items, bool per_chunk) {
+        call.op = op;
+        call.params = params_bytes(p);
+        call.groups = uint32_t(std::clamp<uint64_t>(per_chunk ? work_items : (work_items + block - 1) / block, 1, most_groups));
+        gpu_launch(call, how.device);
+    };
+    const uint64_t chunks = uint64_t(p.lines) * p.padded / p.chunk;
+    run(0, uint64_t(p.lines) * p.padded, false);
+    run(2, chunks, true); // every k up to chunk
+    for (uint32_t k = 2 * p.chunk; k <= p.padded; k *= 2) {
+        p.k = k;
+        for (uint32_t j = k / 2; j >= p.chunk; j /= 2) { // j >= chunk: across chunks, one pass each
+            p.j = j;
+            run(1, uint64_t(p.lines) * p.padded / 2, false);
+        }
+        run(3, chunks, true); // j < chunk: inside each chunk
+    }
+    run(4, uint64_t(p.lines) * p.size, false);
+}
+
+struct SearchParams {
+    uint32_t count, m, per_row, rows, right;
+};
+
+void gpu_search(const Tensor& out, const Tensor& sorted, const Tensor& values, bool right, const Kernel& how) {
+    SearchParams p = {};
+    p.count = index32("searchsorted", numel(values));
+    if (p.count == 0) {
+        return;
+    }
+    p.m = index32("searchsorted", sorted.shape.back());
+    p.rows = rank(sorted) == 1 ? 1 : 2;
+    p.per_row = rank(sorted) == 1 ? p.count : index32("searchsorted", values.shape.back());
+    p.right = right ? 1 : 0;
+    const GpuLaunch launch = map_launch(how);
+    GpuCall call;
+    call.kernel = "search";
+    call.variant = id('x', sorted.dtype);
+    call.buffers = {{&sorted, false}, {&values, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = map_groups(p.count, launch, most_groups);
+    call.block = launch.block;
+    gpu_launch(call, how.device);
 }
 
 } // namespace mensurflow

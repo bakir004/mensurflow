@@ -1,10 +1,13 @@
 // The movement ops that copy. Almost all are views plus elementwise copies into slices of the output, so
 // they run wherever the copy kernel runs (every backend) and need no kernels of their own: concat is one
 // copy per input, repeat a single copy from a broadcast view, flip a copy from a view with negative strides.
-// The ones that read index tensors call CPU kernels (src/backends/cpu/movement/).
+// The ones that read index tensors call CPU kernels (src/backends/cpu/movement/) or the GPU's gather kernel.
+#include <mensurflow/elementwise.hpp>
+#include <mensurflow/indexing.hpp>
 #include <mensurflow/movement.hpp>
 
 #include "backends/cpu/backend.hpp"
+#include "backends/gpu.hpp"
 #include "ops/elementwise/elementwise.hpp"
 #include "ops/ops.hpp"
 #include "ops/tuned.hpp"
@@ -264,44 +267,46 @@ Tensor roll(const Tensor& x, const std::vector<int64_t>& shifts, const std::vect
     return contiguous(current, k);
 }
 
-// ---- reading index tensors: CPU ----
+// ---- by index: the CPU primitives, or the GPU's gather kernel (backends/gpu.hpp) ----
 
-static Kernel cpu_only(const char* op, const Kernel& how, std::initializer_list<NamedInput> inputs) {
-    const Kernel k = on_device(op, how, inputs);
-    if (k.device.kind != DeviceKind::cpu) {
-        not_implemented(op, k.device);
-    }
-    return k;
-}
+static bool on_gpu(const Kernel& k) { return k.device.kind != DeviceKind::cpu; }
 
 static void require_indices(const char* op, const char* name, const Tensor& t) {
     require_dtype(op, name, t, {DType::i32, DType::i64});
 }
 
+// The lower (upper) triangle of the last two axes: on a GPU, x where column - row <= (>=) diagonal, else 0.
+static Tensor triangle(const Tensor& x, int64_t diagonal, bool upper, const Kernel& k) {
+    if (!on_gpu(k)) {
+        Tensor out = empty(x.shape, x.dtype);
+        cpu_triangle(out, x, diagonal, upper, k);
+        return out;
+    }
+    const int64_t rows = x.shape[x.shape.size() - 2], columns = x.shape.back();
+    const Tensor row = reshape(arange(0, double(rows), 1, DType::i64, k.device), {rows, 1});
+    const Tensor column = reshape(arange(0, double(columns), 1, DType::i64, k.device), {1, columns});
+    const Tensor offset = sub(column, row, k);
+    const Tensor limit = scalar_on(double(diagonal), DType::i64, k.device);
+    const Tensor keep = upper ? ge(offset, limit, k) : le(offset, limit, k);
+    return where(keep, x, scalar_on(0, x.dtype, k.device), k);
+}
+
 Tensor tril(const Tensor& x, int64_t diagonal, Kernel how) {
-    const TunedScope tuned("tril", cpu_use, how, {x}, {},
+    const TunedScope tuned("tril", threads_use, how, {x}, {},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { tril(in[0], diagonal, k); });
-    how = tuned.how;
     require_rank_at_least("tril", "x", x, 2);
-    const Kernel k = cpu_only("tril", how, {{"x", &x}});
-    Tensor out = empty(x.shape, x.dtype);
-    cpu_triangle(out, x, diagonal, false, k);
-    return out;
+    return triangle(x, diagonal, false, on_device("tril", tuned.how, {{"x", &x}}));
 }
 
 Tensor triu(const Tensor& x, int64_t diagonal, Kernel how) {
-    const TunedScope tuned("triu", cpu_use, how, {x}, {},
+    const TunedScope tuned("triu", threads_use, how, {x}, {},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { triu(in[0], diagonal, k); });
-    how = tuned.how;
     require_rank_at_least("triu", "x", x, 2);
-    const Kernel k = cpu_only("triu", how, {{"x", &x}});
-    Tensor out = empty(x.shape, x.dtype);
-    cpu_triangle(out, x, diagonal, true, k);
-    return out;
+    return triangle(x, diagonal, true, on_device("triu", tuned.how, {{"x", &x}}));
 }
 
 Tensor gather(const Tensor& x, const Tensor& indices, int axis, Kernel how) {
-    const TunedScope tuned("gather", cpu_use, how, {x, indices}, {{"axis", axis, false}},
+    const TunedScope tuned("gather", gpu_use, how, {x, indices}, {{"axis", axis, false}},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { gather(in[0], in[1], axis, k); });
     how = tuned.how;
     require_rank_at_least("gather", "x", x, 1);
@@ -316,14 +321,18 @@ Tensor gather(const Tensor& x, const Tensor& indices, int axis, Kernel how) {
                                    " along axis " + std::to_string(a));
         }
     }
-    const Kernel k = cpu_only("gather", how, {{"x", &x}, {"indices", &indices}});
-    Tensor out = empty(indices.shape, x.dtype);
-    cpu_gather(out, x, indices, d, k);
+    const Kernel k = on_device("gather", how, {{"x", &x}, {"indices", &indices}});
+    Tensor out = output_on(indices.shape, x.dtype, k.device);
+    if (on_gpu(k)) {
+        gpu_gather(out, x, indices, along_axis("gather", x, d, indices, true), k);
+    } else {
+        cpu_gather(out, x, indices, d, k);
+    }
     return out;
 }
 
 Tensor index_select(const Tensor& x, const Tensor& indices, int axis, Kernel how) {
-    const TunedScope tuned("index_select", cpu_use, how, {x, indices}, {{"axis", axis, false}},
+    const TunedScope tuned("index_select", gpu_use, how, {x, indices}, {{"axis", axis, false}},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { index_select(in[0], in[1], axis, k); });
     how = tuned.how;
     require_rank_at_least("index_select", "x", x, 1);
@@ -332,16 +341,23 @@ Tensor index_select(const Tensor& x, const Tensor& indices, int axis, Kernel how
         op_error("index_select", "indices must be 1-d, has shape " + shape_text(indices.shape));
     }
     const int d = normalize_axis("index_select", axis, rank(x));
-    const Kernel k = cpu_only("index_select", how, {{"x", &x}, {"indices", &indices}});
+    const Kernel k = on_device("index_select", how, {{"x", &x}, {"indices", &indices}});
     Shape shape = x.shape;
     shape[size_t(d)] = indices.shape[0];
-    Tensor out = empty(shape, x.dtype);
-    cpu_index_select(out, x, indices, d, k);
+    Tensor out = output_on(shape, x.dtype, k.device);
+    if (on_gpu(k)) { // a gather along axis by the indices repeated over every other axis
+        Shape lifted(shape.size(), 1);
+        lifted[size_t(d)] = indices.shape[0];
+        const Tensor spread = broadcast_to(reshape(indices, lifted), shape);
+        gpu_gather(out, x, spread, along_axis("index_select", x, d, spread, true), k);
+    } else {
+        cpu_index_select(out, x, indices, d, k);
+    }
     return out;
 }
 
 Tensor reverse_sequence(const Tensor& x, const Tensor& lengths, int seq_axis, int batch_axis, Kernel how) {
-    const TunedScope tuned("reverse_sequence", cpu_use, how, {x, lengths}, {{"seq_axis", seq_axis, false}},
+    const TunedScope tuned("reverse_sequence", gpu_use, how, {x, lengths}, {{"seq_axis", seq_axis, false}},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { reverse_sequence(in[0], in[1], seq_axis, batch_axis, k); });
     how = tuned.how;
     require_rank_at_least("reverse_sequence", "x", x, 2);
@@ -352,7 +368,19 @@ Tensor reverse_sequence(const Tensor& x, const Tensor& lengths, int seq_axis, in
         op_error("reverse_sequence", "seq_axis and batch_axis must differ");
     }
     require_shape("reverse_sequence", "lengths", lengths, {x.shape[size_t(b)]});
-    const Kernel k = cpu_only("reverse_sequence", how, {{"x", &x}, {"lengths", &lengths}});
+    const Kernel k = on_device("reverse_sequence", how, {{"x", &x}, {"lengths", &lengths}});
+    if (on_gpu(k)) { // a gather along seq_axis at i < length ? length - 1 - i : i, for each batch entry's length
+        Shape along_seq(x.shape.size(), 1), along_batch(x.shape.size(), 1);
+        along_seq[size_t(s)] = x.shape[size_t(s)];
+        along_batch[size_t(b)] = x.shape[size_t(b)];
+        const Tensor i = reshape(arange(0, double(x.shape[size_t(s)]), 1, DType::i64, k.device), along_seq);
+        const Tensor length = reshape(cast(lengths, DType::i64, k), along_batch);
+        const Tensor reversed = sub(sub(length, scalar_on(1, DType::i64, k.device), k), i, k);
+        const Tensor source = broadcast_to(where(lt(i, length, k), reversed, broadcast_to(i, reversed.shape), k), x.shape);
+        Tensor out = output_on(x.shape, x.dtype, k.device);
+        gpu_gather(out, x, source, along_axis("reverse_sequence", x, s, source, false), k);
+        return out;
+    }
     Tensor out = empty(x.shape, x.dtype);
     cpu_reverse_sequence(out, x, lengths, s, b, k);
     return out;

@@ -53,10 +53,6 @@ const char* name_of(BinaryOp op) {
     return "?";
 }
 
-bool gpu_runs(OpKind kind, DType dtype) {
-    return (kind == OpKind::F || kind == OpKind::N || kind == OpKind::A) && dtype == DType::f32;
-}
-
 static void require_kind(const char* op, const char* name, const Tensor& t, OpKind kind) {
     switch (kind) {
     case OpKind::F:
@@ -72,11 +68,6 @@ static void require_kind(const char* op, const char* name, const Tensor& t, OpKi
     }
 }
 
-// The parameters an op's kernels read: the GPU's block and items only for the ops our map kernel runs.
-static KernelUse use_of(OpKind kind) {
-    return kind == OpKind::F || kind == OpKind::N || kind == OpKind::A ? gpu_use : cpu_simd_use;
-}
-
 // The dtype of an op's result: bool for comparisons and predicates, else the input's.
 static DType result_dtype(OpKind kind, DType input) {
     return kind == OpKind::P || kind == OpKind::FP ? DType::boolean : input;
@@ -86,9 +77,6 @@ void unary_into(UnaryOp op, const Tensor& out, const Tensor& x, const Kernel& ho
     if (how.device.kind == DeviceKind::cpu) {
         return cpu_unary(op, out, x, a, b, how);
     }
-    if (!gpu_runs(kind_of(op), x.dtype)) {
-        not_implemented(name_of(op), how.device);
-    }
     gpu_unary(op, out, x, a, b, how);
 }
 
@@ -96,22 +84,16 @@ void binary_into(BinaryOp op, const Tensor& out, const Tensor& x, const Tensor& 
     if (how.device.kind == DeviceKind::cpu) {
         return cpu_binary(op, out, x, y, a, b, how);
     }
-    if (!gpu_runs(kind_of(op), x.dtype)) {
-        not_implemented(name_of(op), how.device);
-    }
     gpu_binary(op, out, x, y, a, b, how);
 }
 
 Tensor unary(UnaryOp op, const Tensor& x, const Kernel& how, float a, float b) {
     const char* name = name_of(op);
     require_kind(name, "x", x, kind_of(op));
-    const TunedScope tuned(name, use_of(kind_of(op)), how, {x}, {},
+    const TunedScope tuned(name, gpu_use, how, {x}, {},
                            [op, a, b](const std::vector<Tensor>& in, const Kernel& k) { unary(op, in[0], k, a, b); });
     Kernel k = tuned.how;
     k.device = op_device(name, k.device, {{"x", &x}});
-    if (k.device.kind != DeviceKind::cpu && !gpu_runs(kind_of(op), x.dtype)) {
-        not_implemented(name, k.device); // before allocating on the GPU
-    }
     Tensor out = output_on(x.shape, result_dtype(kind_of(op), x.dtype), k.device);
     unary_into(op, out, x, k, a, b);
     return out;
@@ -122,13 +104,10 @@ Tensor binary(BinaryOp op, const Tensor& x, const Tensor& y, const Kernel& how, 
     require_kind(name, "a", x, kind_of(op));
     require_kind(name, "b", y, kind_of(op));
     require_same_dtype(name, "a", x, "b", y);
-    const TunedScope tuned(name, use_of(kind_of(op)), how, {x, y}, {},
+    const TunedScope tuned(name, gpu_use, how, {x, y}, {},
                            [op, a, b](const std::vector<Tensor>& in, const Kernel& k) { binary(op, in[0], in[1], k, a, b); });
     Kernel k = tuned.how;
     k.device = op_device(name, k.device, {{"a", &x}, {"b", &y}});
-    if (k.device.kind != DeviceKind::cpu && !gpu_runs(kind_of(op), x.dtype)) {
-        not_implemented(name, k.device);
-    }
     Tensor out = output_on(broadcast_shapes(name, x.shape, y.shape), result_dtype(kind_of(op), x.dtype), k.device);
     binary_into(op, out, x, y, k, a, b);
     return out;
@@ -336,15 +315,16 @@ Tensor where(const Tensor& condition, const Tensor& x, const Tensor& y, Kernel h
     require_defined("where", "y", y);
     require_same_dtype("where", "x", x, "y", y);
     const Shape shape = broadcast_shapes("where", broadcast_shapes("where", condition.shape, x.shape), y.shape);
-    const TunedScope tuned("where", cpu_simd_use, how, {condition, x, y}, {},
+    const TunedScope tuned("where", gpu_use, how, {condition, x, y}, {},
                            [](const std::vector<Tensor>& in, const Kernel& k) { where(in[0], in[1], in[2], k); });
     Kernel k = tuned.how;
     k.device = op_device("where", k.device, {{"condition", &condition}, {"x", &x}, {"y", &y}});
-    if (k.device.kind != DeviceKind::cpu) {
-        not_implemented("where", k.device);
+    Tensor out = output_on(shape, x.dtype, k.device);
+    if (k.device.kind == DeviceKind::cpu) {
+        cpu_where(out, condition, x, y, k);
+    } else {
+        gpu_where(out, condition, x, y, k);
     }
-    Tensor out = empty(shape, x.dtype);
-    cpu_where(out, condition, x, y, k);
     return out;
 }
 
@@ -373,15 +353,16 @@ Tensor shift_right(const Tensor& x, const Tensor& count, Kernel how) { return bi
 Tensor cast(const Tensor& x, DType dtype, Kernel how) {
     require_defined("cast", "x", x);
     dtype_name(dtype); // throws for a value that is not a dtype
-    const TunedScope tuned("cast", cpu_simd_use, how, {x}, {{"to", int64_t(dtype), false}},
+    const TunedScope tuned("cast", gpu_use, how, {x}, {{"to", int64_t(dtype), false}},
                            [dtype](const std::vector<Tensor>& in, const Kernel& k) { cast(in[0], dtype, k); });
     Kernel k = tuned.how;
     k.device = op_device("cast", k.device, {{"x", &x}});
-    if (k.device.kind != DeviceKind::cpu) {
-        not_implemented("cast", k.device);
+    Tensor out = output_on(x.shape, dtype, k.device);
+    if (k.device.kind == DeviceKind::cpu) {
+        cpu_cast(out, x, k);
+    } else {
+        gpu_cast(out, x, k);
     }
-    Tensor out = empty(x.shape, dtype);
-    cpu_cast(out, x, k);
     return out;
 }
 

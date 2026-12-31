@@ -7,6 +7,7 @@
 #include <mensurflow/blas/gemm.hpp>
 
 #include "ops/elementwise/elementwise.hpp"
+#include "backends/launch.hpp"
 #include "tensor/layout.hpp"
 
 #include <cstddef>
@@ -33,11 +34,8 @@ void metal_flush(int index);
 // Metal buffers and the result back; per-device copies in Storage remove that (docs/FINAL_PLAN.md, 2.1).
 Tensor metal_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, const GemmKernel& how);
 
-// The ops outside BLAS (see src/backends/gpu.hpp), with our own MSL kernels: f32 inputs on `device`.
-void metal_unary(UnaryOp op, const Tensor& out, const Tensor& x, float a, float b, GpuLaunch launch, Device device);
-void metal_binary(BinaryOp op, const Tensor& out, const Tensor& x, const Tensor& y, float a, float b, GpuLaunch launch,
-                   Device device);
-// A reduction pass (src/backends/gpu.cpp builds the parameters; op is a ReduceOp's number).
-void metal_reduce(int op, const Tensor& out, const Tensor& x, const GpuReduceParams& p, GpuLaunch launch, Device device);
+// The ops outside BLAS run our own kernels (src/backends/kernels/): src/backends/gpu.cpp builds each
+// dispatch, this runs it (launch.mm).
+void metal_launch(const GpuCall& call, Device device);
 
 } // namespace mensurflow

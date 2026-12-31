@@ -1,8 +1,10 @@
 // Creating, picking and placing elements by index. The controllers are src/ops/indexing/.
 //
 // Index tensors are i32 or i64; a negative index counts from the end of its axis, and one out of range
-// throws. Results are new tensors (x is never changed). slice_scatter, select_scatter and diagonal_scatter
-// are copies into views, so they run on every device; the rest run on the CPU.
+// throws std::invalid_argument. Results are new tensors (x is never changed). Every op runs on every device.
+// On a GPU the indices are checked by the kernel, which cannot throw: the error comes when values next
+// return to the host (to_vector, item, synchronize), naming the op. masked_select, nonzero, unique and
+// segment_sum read a count back from the GPU, since their result's size depends on the values.
 #pragma once
 
 #include <mensurflow/device.hpp>
@@ -15,9 +17,9 @@
 
 namespace mensurflow {
 
-// start, start + step, ... before end (step may be negative, not 0), on the host.
-Tensor arange(double start, double end, double step = 1, DType dtype = DType::f32);
-Tensor arange(double end, DType dtype = DType::f32);
+// start, start + step, ... before end (step may be negative, not 0), made on `device`.
+Tensor arange(double start, double end, double step = 1, DType dtype = DType::f32, Device device = cpu());
+Tensor arange(double end, DType dtype = DType::f32, Device device = cpu());
 
 // indices [...] -> [..., classes] of 0 and 1 (i64), a 1 at each index.
 Tensor one_hot(const Tensor& indices, int64_t classes, Kernel how = {});
@@ -27,7 +29,7 @@ Tensor embedding(const Tensor& weight, const Tensor& indices, Kernel how = {});
 Tensor hardmax(const Tensor& x, int axis = -1, Kernel how = {});
 
 // x with out[i][index[i][j][k]][k] = src[i][j][k] along axis 1 (torch.scatter); index has x's rank and is no
-// larger than src. Later writes to one element win.
+// larger than src. Where indices repeat, the CPU keeps the last write; a GPU keeps one of them (as PyTorch).
 Tensor scatter(const Tensor& x, int axis, const Tensor& index, const Tensor& src, Kernel how = {});
 Tensor scatter(const Tensor& x, int axis, const Tensor& index, float value, Kernel how = {});
 // The same, combining every value sent to one element (and x's own unless include_self is false).

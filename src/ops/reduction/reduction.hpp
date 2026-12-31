@@ -4,10 +4,9 @@
 
 namespace mensurflow {
 
-// The GPU reduce kernels run the first five on f32; the CPU runs all of them.
+// Every backend runs all of them, on every dtype the op takes (src/backends/kernels/reduce.h on the GPUs).
 enum class ReduceOp { sum, prod, max, min, sum_squares, any, all, argmax, argmin };
 
 const char* name_of(ReduceOp op);
-inline bool gpu_reduces(ReduceOp op) { return int(op) <= int(ReduceOp::sum_squares); }
 
 } // namespace mensurflow

@@ -32,7 +32,7 @@ namespace mensurflow {
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier)                \
     X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkGetFenceStatus)                  \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp)                  \
-    X(vkGetQueryPoolResults)
+    X(vkGetQueryPoolResults) X(vkGetPhysicalDeviceFeatures2)
 
 struct VulkanFunctions {
 #define MF_VULKAN_MEMBER(name) PFN_##name name = nullptr;
@@ -66,6 +66,17 @@ struct VulkanShader {
     uint32_t buffers;
     uint32_t push_bytes;
 };
+
+// Our kernels (src/backends/kernels/) compiled for Vulkan, one entry per variant ("map_x0o3"), ending in a null
+// name: the generated build/generated/vulkan_kernels.cpp (cmake/vulkan_kernels.cmake). int64 and bytes say
+// whether the variant needs 64-bit integers or byte buffers (VulkanContext's flags of the same names).
+struct VulkanKernelCode {
+    const char* name;
+    const uint32_t* words;
+    size_t size;
+    int int64, bytes;
+};
+extern const VulkanKernelCode vulkan_kernel_codes[];
 
 struct VulkanPipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -113,6 +124,8 @@ struct VulkanContext {
     int index = 0;
     std::string name;            // "vulkan:0", for error messages
     uint32_t timestamp_bits = 0; // valid bits of the compute queue's timestamps; 0: it has none
+    bool int64 = false;          // shaderInt64 is on: the kernels of i64 tensors run
+    bool bytes = false;          // storageBuffer8BitAccess is on: the kernels of bool tensors run
     std::map<std::string, VulkanPipeline> pipelines; // by shader name and specialization constants
     std::mutex lock;                                 // one op, submission or flush at a time per device
 

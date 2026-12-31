@@ -5,6 +5,7 @@
 #include <mensurflow/blas/gemm.hpp>
 
 #include "ops/elementwise/elementwise.hpp"
+#include "backends/launch.hpp"
 #include "tensor/layout.hpp"
 
 #include <cstddef>
@@ -32,11 +33,8 @@ void vulkan_flush(int index);
 Tensor vulkan_dot(const Tensor& x, const Tensor& y, const DotKernel& how);
 Tensor vulkan_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, const GemmKernel& how);
 
-// The ops outside BLAS (see src/backends/gpu.hpp): f32 inputs already on `device`.
-void vulkan_unary(UnaryOp op, const Tensor& out, const Tensor& x, float a, float b, GpuLaunch launch, Device device);
-void vulkan_binary(BinaryOp op, const Tensor& out, const Tensor& x, const Tensor& y, float a, float b, GpuLaunch launch,
-                   Device device);
-// A reduction pass (src/backends/gpu.cpp builds the parameters; op is a ReduceOp's number).
-void vulkan_reduce(int op, const Tensor& out, const Tensor& x, const GpuReduceParams& p, GpuLaunch launch, Device device);
+// The ops outside BLAS run our own kernels (src/backends/kernels/): src/backends/gpu.cpp builds each
+// dispatch, this runs it (launch.cpp).
+void vulkan_launch(const GpuCall& call, Device device);
 
 } // namespace mensurflow

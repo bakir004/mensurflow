@@ -45,6 +45,11 @@ DeviceCopy take_buffer(Device device, size_t bytes, Writer writer);
 // Writer::host, counted as an upload. For ops whose output starts from host values (gemm's C).
 void upload_into(const Tensor& t, Device device, const void* values, size_t bytes);
 
+// The bytes of t's copy on `device`, after the device has run everything before, and back: for the
+// kernels' status word (backends/gpu.hpp), so neither counts as a transfer in the device's stats.
+void write_device(const Tensor& t, Device device, const void* values, size_t bytes);
+void read_device(const Tensor& t, Device device, void* values, size_t bytes);
+
 // The GPU commands being recorded on `device` use these tensors' buffers (a null pointer is skipped). The
 // backends call it for every tensor a command binds.
 void mark_used(Device device, std::initializer_list<const Tensor*> tensors);

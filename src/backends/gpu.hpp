@@ -1,9 +1,12 @@
-// The GPU kernels of the ops outside BLAS, by op, whatever the GPU: each function switches on the
-// device's kind and calls that backend (metal_, vulkan_, cuda_), or throws not_implemented when the
-// backend has no kernel or is not built. The controllers call these after their checks; the inputs are
-// f32 and already on `device`.
+// The GPU side of the ops outside BLAS, the same for every GPU. Each function builds the dispatches of our
+// kernels (src/backends/kernels/, each written once for GLSL, MSL and CUDA) and runs them on how.device's
+// backend (gpu_launch): Metal, Vulkan or CUDA, or not_implemented when that backend is not built. The
+// controllers (src/ops/) call these after their checks; inputs are already on how.device, and outputs are
+// contiguous tensors made there (output_on) unless a function says otherwise. Every dtype runs (f32, i32,
+// i64, bool), as on the CPU.
 #pragma once
 
+#include "backends/launch.hpp"
 #include "ops/elementwise/elementwise.hpp"
 #include "ops/reduction/reduction.hpp"
 #include "tensor/layout.hpp"
@@ -11,19 +14,18 @@
 #include <mensurflow/device.hpp>
 #include <mensurflow/tensor.hpp>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace mensurflow {
 
-// The GPU ops of table.def as C-like source, for the backends that compile their kernels at run time
-// (Metal, CUDA): "case 1: return -x;" and so on, one case per F and N op.
-std::string gpu_map_cases();
+enum class ScatterMode;
 
-// The mf_* functions every GPU source shares: those GLSL, MSL and CUDA all lack or define differently
-// (log1p, expm1, erf, pow of a negative base, NaN-propagating maximum). Written in the C subset of MSL and
-// CUDA; `MF_FN` is each one's function prefix ("inline" or "__device__ inline").
-extern const char* const gpu_shared_prelude;
+// ---- launching ----
+
+// Runs `call` on the device's backend.
+void gpu_launch(const GpuCall& call, Device device);
 
 // GpuLaunch (tensor/layout.hpp) from Kernel's block and items, with the defaults filled in. A block the
 // device cannot run throws std::invalid_argument (to the tuner, an invalid point).
@@ -32,20 +34,84 @@ GpuLaunch reduce_launch(const Kernel& how); // items default 16: runs are split 
 uint32_t map_groups(uint32_t n, GpuLaunch launch, uint32_t most); // workgroups for n elements, at most `most`
 [[noreturn]] void block_too_large(const char* op, uint32_t block, uint64_t most, Device device);
 
-// Elementwise ops write `out`, a tensor made by device_empty on how.device or a view into one; the inputs
-// broadcast to out's shape.
+// ---- index errors ----
+// A kernel cannot throw. One that finds an index out of range writes its op's code (gpu_check_code) into
+// the device's status word (gpu_status, bound to the kernel), and gpu_check_errors throws
+// std::invalid_argument naming the op the next time values come back to the host (host_values,
+// synchronize): the GPU's results are only known then, as with CUDA's own asynchronous errors.
+uint32_t gpu_check_code(const char* op);
+const Tensor& gpu_status(Device device);
+void gpu_check_errors(Device device);
+
+// ---- elementwise ----
+
+// out (made by output_on, or a view into one) = op(x[, y]) with the inputs broadcast to out's shape.
 void gpu_unary(UnaryOp op, const Tensor& out, const Tensor& x, float a, float b, const Kernel& how);
 void gpu_binary(BinaryOp op, const Tensor& out, const Tensor& x, const Tensor& y, float a, float b, const Kernel& how);
+void gpu_cast(const Tensor& out, const Tensor& x, const Kernel& how); // to out.dtype, as cpu_cast
+void gpu_where(const Tensor& out, const Tensor& condition, const Tensor& x, const Tensor& y, const Kernel& how);
 
-// Reduces x over `axes` into the contiguous `out` (op one of the first five ReduceOps, f32, scale for
-// mean). x's reduced axes must be one strided run (reduced_run); the controller copies them into one first.
-// Few outputs over long runs take two passes: the runs are cut into pieces, then the pieces are reduced.
+// out (1-d) = start + i * step: f32 in f32 arithmetic, integers in 64-bit integers.
+void gpu_arange(const Tensor& out, double start, double step, const Kernel& how);
+// out from (seed, i) as src/ops/random/random.cpp: kind 1 uniform in [a, b), 2 normal (mean a, stddev b),
+// 3 bernoulli (bool out, probability a), 4 the raw 64-bit hash (i64 out: randperm's sort keys).
+void gpu_random(int kind, const Tensor& out, uint64_t seed, float a, float b, const Kernel& how);
+
+// ---- reductions ----
+
+// Reduces x over `axes` into the contiguous out (any ReduceOp; out's dtype as cpu_reduce; scale for mean).
+// x's reduced axes must be one strided run (reduced_run); the controller copies them into one first. Few
+// outputs over long runs take two passes: the runs are cut into pieces, then the pieces are reduced.
 void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vector<int>& axes, float scale, const Kernel& how);
 
-// The reduce kernel's body, shared by the Metal and CUDA sources (Vulkan has reduce.comp). It needs
-// `unsigned int` names lid, block, wg, groups, gid, nthreads; float partial[1024] in shared memory; BARRIER;
-// the int OP; x_, out_ and the params p (struct ReduceParams, also defined here as gpu_reduce_struct).
-extern const char* const gpu_reduce_struct;
-extern const char* const gpu_reduce_body;
+// Running sums or products along axis of the contiguous x into out (as cpu_scan).
+void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool reverse, const Kernel& how);
+
+// ---- indexing ----
+
+// The index space of a gather or scatter (gather.h, scatter.h): element c of `shape` reads (gather) or
+// writes (scatter) the target at target_offset + sum of c[d] * target_strides[d] + v * axis_stride, where
+// v is the index at index_offset + sum of c[d] * index_strides[d], checked against axis_size (negative from
+// the end when wrap). A scatter's values are at source_offset + sum of c[d] * source_strides[d].
+struct GpuIndexing {
+    Shape shape;
+    Strides target_strides, index_strides, source_strides;
+    int64_t target_offset = 0, index_offset = 0, source_offset = 0;
+    int64_t axis_stride = 0, axis_size = 0;
+    bool wrap = true;
+    const char* op = ""; // named in an index error
+};
+
+// Along one axis of `target` by an index tensor of the same rank (torch.gather and scatter): the space is
+// the index's shape, the target's strides with `axis` picked by the index.
+GpuIndexing along_axis(const char* op, const Tensor& target, int axis, const Tensor& indices, bool wrap);
+// Rows of `inner` elements of the contiguous `target`, picked by element offsets [rows...] (i64): the
+// space is offsets' shape followed by inner.
+GpuIndexing by_offsets(const char* op, const Tensor& target, const Tensor& offsets, int64_t inner);
+
+// out (the contiguous result, at.shape) = x read at the space's targets.
+void gpu_gather(const Tensor& out, const Tensor& x, const Tensor& indices, const GpuIndexing& at, const Kernel& how);
+// out (a contiguous tensor already holding its starting values) gets the source (null: `value` when fill
+// is 1, the mode's identity when fill is 2) written at the space's targets, combined by mode (not mean).
+void gpu_scatter(const Tensor& out, const Tensor* source, const Tensor& indices, const GpuIndexing& at, ScatterMode mode,
+                 int fill, float value, const Kernel& how);
+
+// The element offsets of rows of k indices (offsets.h): indices is the contiguous [rows, k], sizes and
+// strides have k entries. Returns the i64 offsets [rows].
+Tensor gpu_offsets(const char* op, const Tensor& indices, const std::vector<int64_t>& sizes, const std::vector<int64_t>& strides,
+                   int64_t per_batch, int64_t batch_stride, bool wrap, const Kernel& how);
+
+// The elements the contiguous bool mask [n] selects, in order (compact.h): `positions` is the i64 running
+// count of the mask. op 0 writes x's elements (x contiguous [n]), 1 their positions, 2 their indices over
+// `shape` as rows of out [count, rank].
+void gpu_compact(int op, const Tensor& out, const Tensor& mask, const Tensor& positions, const Tensor& x, const Shape& shape,
+                 const Kernel& how);
+
+// ---- sorting ----
+
+// Sorts the lines along axis of the contiguous x into values and indices (i64), x's shape (as cpu_sort).
+void gpu_sort(const Tensor& values, const Tensor& indices, const Tensor& x, int axis, bool descending, const Kernel& how);
+// Where each value goes in its row of sorted (as cpu_search); sorted and values contiguous.
+void gpu_search(const Tensor& out, const Tensor& sorted, const Tensor& values, bool right, const Kernel& how);
 
 } // namespace mensurflow

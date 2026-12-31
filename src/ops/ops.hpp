@@ -41,6 +41,12 @@ Device op_device(const char* op, Device requested, std::initializer_list<NamedIn
 // op's kernel fills (device_empty).
 Tensor output_on(Shape shape, DType dtype, Device device);
 
+// A tensor of `shape` filled with value on `device`, made there by a kernel, so nothing is uploaded: for
+// the constants and starting values of ops built from other ops, since a GPU op takes no host tensors.
+// Integers are exact over their whole range (value saturates, as cast does).
+Tensor full_on(Shape shape, double value, DType dtype, Device device);
+Tensor scalar_on(double value, DType dtype, Device device); // 0-d
+
 // ---- argument checks ----
 
 void require_defined(const char* op, const char* name, const Tensor& t); // not a default-constructed Tensor

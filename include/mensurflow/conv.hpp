@@ -2,8 +2,8 @@
 //
 // A convolution is im2col and one gemm: the input's patches are one strided view, packed by a copy, and
 // multiplied with the weights by the device's gemm (cuBLAS, MPS, our Vulkan kernel, the CPU's). Pooling is a
-// reduction over the same view. So all of these run on every device, except max_pool2d_with_indices and the
-// upsampling of sizes that are not whole multiples (CPU).
+// reduction over the same view, and upsampling index_selects by tables of the sizes. All of these run on
+// every device.
 #pragma once
 
 #include <mensurflow/blas/gemm.hpp>
@@ -43,7 +43,7 @@ struct MaxPool2dResult {
     Tensor indices; // i64, the position ih * W + iw in x of each maximum (the first of equal ones)
 };
 MaxPool2dResult max_pool2d_with_indices(const Tensor& x, Size2d kernel, Size2d stride = {0, 0}, Size2d padding = {0, 0},
-                                        Kernel how = {}); // CPU
+                                        Kernel how = {});
 Tensor avg_pool2d(const Tensor& x, Size2d kernel, Size2d stride = {0, 0}, Size2d padding = {0, 0},
                   bool count_include_pad = true, Kernel how = {});
 // The output cell (i, j) averages rows floor(i H / Ho) to ceil((i + 1) H / Ho) and the same for columns.
@@ -51,8 +51,8 @@ Tensor adaptive_avg_pool2d(const Tensor& x, Size2d output_size, Kernel how = {})
 Tensor global_avg_pool2d(const Tensor& x, Kernel how = {}); // [N, C, 1, 1]
 Tensor global_max_pool2d(const Tensor& x, Kernel how = {});
 
-// Nearest: output (i, j) copies input (floor(i H / Ho), floor(j W / Wo)); on every device when the sizes are
-// whole multiples, else on the CPU. Bilinear (CPU): half-pixel centers, or the corners aligned.
+// Nearest: output (i, j) copies input (floor(i H / Ho), floor(j W / Wo)); a single copy when the sizes are
+// whole multiples. Bilinear: half-pixel centers, or the corners aligned.
 Tensor upsample_nearest2d(const Tensor& x, Size2d output_size, Kernel how = {});
 Tensor upsample_bilinear2d(const Tensor& x, Size2d output_size, bool align_corners = false, Kernel how = {});
 

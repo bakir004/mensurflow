@@ -6,6 +6,7 @@
 #include "runtime/memory.hpp"
 #include "tensor/tensor.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -23,6 +24,11 @@ static bool has_extension(const std::vector<VkExtensionProperties>& list, const 
 
 static VulkanInstance create_instance() {
     VulkanInstance result;
+    // MoltenVK (macOS) translates our SPIR-V to MSL with fast math by default, which assumes no NaN: x != x
+    // folds to false, and sort, unique and the comparisons lose NaN. Off, unless the user chose otherwise.
+#ifdef __APPLE__
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "0", 0);
+#endif
     // Homebrew's loader is not on macOS's default library search path.
     void* library = open_library({"libvulkan.so.1", "vulkan-1.dll", "libvulkan.1.dylib",
                                   "/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib"});
@@ -127,6 +133,35 @@ static void open_device(VulkanContext& ctx, int index) {
     vk.vkEnumerateDeviceExtensionProperties(ctx.gpu, nullptr, &extension_count, extensions.data());
     const char* portability_subset = "VK_KHR_portability_subset";
 
+    // The kernels of i64 and bool tensors need 64-bit integers and byte buffers (cmake/vulkan_kernels.cmake):
+    // turned on where the GPU has them; f32 kernels need neither.
+    const char* byte_buffers = "VK_KHR_8bit_storage";
+    const bool has_bytes = has_extension(extensions, byte_buffers);
+    VkPhysicalDevice8BitStorageFeaturesKHR bytes = {};
+    bytes.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 features = {};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = has_bytes ? &bytes : nullptr;
+    if (vk.vkGetPhysicalDeviceFeatures2) {
+        vk.vkGetPhysicalDeviceFeatures2(ctx.gpu, &features);
+    }
+    ctx.int64 = features.features.shaderInt64 == VK_TRUE;
+    ctx.bytes = has_bytes && bytes.storageBuffer8BitAccess == VK_TRUE;
+    VkPhysicalDevice8BitStorageFeaturesKHR enable_bytes = {};
+    enable_bytes.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR;
+    enable_bytes.storageBuffer8BitAccess = ctx.bytes ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceFeatures2 enable = {};
+    enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    enable.pNext = ctx.bytes ? &enable_bytes : nullptr;
+    enable.features.shaderInt64 = ctx.int64 ? VK_TRUE : VK_FALSE;
+    std::vector<const char*> names;
+    if (has_extension(extensions, portability_subset)) {
+        names.push_back(portability_subset);
+    }
+    if (ctx.bytes) {
+        names.push_back(byte_buffers);
+    }
+
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue = {};
     queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -135,12 +170,11 @@ static void open_device(VulkanContext& ctx, int index) {
     queue.pQueuePriorities = &priority;
     VkDeviceCreateInfo info = {};
     info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    info.pNext = vk.vkGetPhysicalDeviceFeatures2 ? &enable : nullptr;
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &queue;
-    if (has_extension(extensions, portability_subset)) {
-        info.enabledExtensionCount = 1;
-        info.ppEnabledExtensionNames = &portability_subset;
-    }
+    info.enabledExtensionCount = uint32_t(names.size());
+    info.ppEnabledExtensionNames = names.data();
     vulkan_check(vk.vkCreateDevice(ctx.gpu, &info, nullptr, &ctx.device), ctx, "vkCreateDevice");
     vk.vkGetDeviceQueue(ctx.device, family, 0, &ctx.queue);
     ctx.timestamp_bits = families[family].timestampValidBits;

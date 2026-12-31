@@ -1,4 +1,5 @@
-// Sorting, binary search and segment reductions. CPU. The controllers are src/ops/sort/.
+// Sorting, binary search and segment reductions, on every device (on the GPUs a bitonic sort, stable like
+// the CPU's). The controllers are src/ops/sort/.
 #pragma once
 
 #include <mensurflow/kernel.hpp>

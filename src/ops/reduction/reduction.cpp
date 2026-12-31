@@ -125,15 +125,11 @@ static Tensor reduce(ReduceOp op, const Tensor& x, const Axes& axes_in, bool kee
     if (needs_element && reduced_count(x, axes) == 0 && numel(shape) > 0) {
         op_error(name, "reduces over no elements, which have no " + std::string(name));
     }
-    const KernelUse use = gpu_reduces(op) && x.dtype == DType::f32 ? gpu_use : cpu_simd_use;
-    const TunedScope tuned(name, use, how, {x}, {axes_option(name, x, axes_in)},
+    const TunedScope tuned(name, gpu_use, how, {x}, {axes_option(name, x, axes_in)},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { reduce(op, in[0], axes_in, keepdim, scale, k); });
     Kernel k = tuned.how;
     k.device = op_device(name, k.device, {{"x", &x}});
     const bool gpu = k.device.kind != DeviceKind::cpu;
-    if (gpu && (!gpu_reduces(op) || x.dtype != DType::f32)) {
-        not_implemented(name, k.device);
-    }
     Tensor out = output_on(shape, reduce_dtype(op, x.dtype), k.device);
     if (numel(out) == 0) {
         return out;
@@ -276,16 +272,19 @@ Tensor argmin(const Tensor& x, int axis, bool keepdim, Kernel how) { return arg(
 static Tensor scan(const char* op, bool product, const Tensor& x, int axis, bool reverse, const Kernel& how) {
     require_defined(op, "x", x);
     const int d = normalize_axis(op, axis, rank(x));
-    const TunedScope tuned(op, cpu_use, how, {x}, {{"axis", d, false}, {"reverse", reverse, false}},
+    const TunedScope tuned(op, threads_use, how, {x}, {{"axis", d, false}, {"reverse", reverse, false}},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { scan(op, product, in[0], axis, reverse, k); });
     Kernel k = tuned.how;
     k.device = op_device(op, k.device, {{"x", &x}});
-    if (k.device.kind != DeviceKind::cpu) {
-        not_implemented(op, k.device);
+    Tensor out = output_on(x.shape, x.dtype == DType::f32 ? DType::f32 : DType::i64, k.device);
+    if (numel(out) == 0) {
+        return out;
     }
-    Tensor out = empty(x.shape, x.dtype == DType::f32 ? DType::f32 : DType::i64);
-    if (numel(out) > 0) {
-        cpu_scan(product, out, rank(x) == 0 ? reshape(x, {1}) : x, rank(x) == 0 ? 0 : d, reverse, k);
+    const Tensor line = rank(x) == 0 ? reshape(x, {1}) : x;
+    if (k.device.kind == DeviceKind::cpu) {
+        cpu_scan(product, out, line, rank(x) == 0 ? 0 : d, reverse, k);
+    } else {
+        gpu_scan(product, out, contiguous(line, k), rank(x) == 0 ? 0 : d, reverse, k); // scan.h reads lines in order
     }
     return out;
 }

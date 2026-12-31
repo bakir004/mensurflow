@@ -1,6 +1,8 @@
 // Device copies of storages and the transfer counters. See memory.hpp.
 #include "runtime/memory.hpp"
 
+#include "backends/gpu.hpp"
+
 #include "runtime/stream.hpp"
 
 #include "backends/cuda/backend.hpp"
@@ -356,6 +358,9 @@ std::byte* host_values(Storage& s) {
         st.downloads += 1;
         st.download_bytes += int64_t(bytes);
     }
+    if (s.home.kind != DeviceKind::cpu) {
+        gpu_check_errors(s.home); // an index error in a kernel that made these values
+    }
     return s.host.data();
 }
 
@@ -373,6 +378,16 @@ void* device_buffer(const Tensor& t, Device device) {
 
 void upload_into(const Tensor& t, Device device, const void* values, size_t bytes) {
     upload(device, device_buffer(t, device), values, bytes);
+}
+
+void write_device(const Tensor& t, Device device, const void* values, size_t bytes) {
+    flush(device); // a pending kernel may still read the old values
+    backend_upload(device, device_buffer(t, device), values, bytes);
+}
+
+void read_device(const Tensor& t, Device device, void* values, size_t bytes) {
+    flush(device);
+    backend_download(device, device_buffer(t, device), values, bytes);
 }
 
 } // namespace mensurflow

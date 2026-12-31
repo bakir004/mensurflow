@@ -9,8 +9,8 @@
 //
 // Dtypes: math and activations take f32. Arithmetic (add ... clamp) takes f32, i32 and i64. Comparisons
 // and logic take any dtype and return bool. Bitwise ops and shifts take i32, i64 and bool.
-// Devices: the CPU runs everything; the GPUs (metal, vulkan, cuda) run the f32 math, activations and
-// arithmetic. The rest raises "no kernel" on a GPU: move the inputs with to(x, cpu()) first.
+// Devices: every op runs on every device, for every dtype it takes (on the GPUs one kernel, map, compiled
+// once per pair of input and output dtypes).
 #pragma once
 
 #include <mensurflow/device.hpp>
@@ -98,7 +98,7 @@ Tensor squared_relu(const Tensor& x, Kernel how = {});
 // x where x > 0, else weight * x. weight has one element, or one per channel (x's dimension 1).
 Tensor prelu(const Tensor& x, const Tensor& weight, Kernel how = {});
 
-// ---- comparisons and logic: any dtype in, bool out; CPU ----
+// ---- comparisons and logic: any dtype in, bool out ----
 Tensor eq(const Tensor& a, const Tensor& b, Kernel how = {});
 Tensor ne(const Tensor& a, const Tensor& b, Kernel how = {}); // true when either is NaN
 Tensor lt(const Tensor& a, const Tensor& b, Kernel how = {});
@@ -114,7 +114,7 @@ Tensor logical_not(const Tensor& x, Kernel how = {});
 // x where condition (bool) is true, else y; x and y of one dtype. All three broadcast.
 Tensor where(const Tensor& condition, const Tensor& x, const Tensor& y, Kernel how = {});
 
-// ---- bits: i32, i64 and bool (where they are the logical ops); CPU ----
+// ---- bits: i32, i64 and bool (where they are the logical ops) ----
 Tensor bitwise_and(const Tensor& a, const Tensor& b, Kernel how = {});
 Tensor bitwise_or(const Tensor& a, const Tensor& b, Kernel how = {});
 Tensor bitwise_xor(const Tensor& a, const Tensor& b, Kernel how = {});
@@ -123,7 +123,7 @@ Tensor bitwise_not(const Tensor& x, Kernel how = {});
 Tensor shift_left(const Tensor& x, const Tensor& count, Kernel how = {});
 Tensor shift_right(const Tensor& x, const Tensor& count, Kernel how = {}); // arithmetic: keeps the sign
 
-// ---- conversion; CPU ----
+// ---- conversion ----
 // The values as another dtype: to bool, nonzero; f32 to an integer, truncated toward zero, with NaN, the
 // infinities and values out of range giving the integer's minimum. Always a new tensor.
 Tensor cast(const Tensor& x, DType dtype, Kernel how = {});

@@ -3,10 +3,12 @@
 #include <mensurflow/blas/level2.hpp>
 #include <mensurflow/elementwise.hpp>
 #include <mensurflow/movement.hpp>
+#include <mensurflow/indexing.hpp>
 #include <mensurflow/nn.hpp>
 #include <mensurflow/reduction.hpp>
 
 #include "ops/elementwise/elementwise.hpp"
+#include "backends/gpu.hpp"
 #include "ops/ops.hpp"
 #include "ops/tuned.hpp"
 #include "tensor/tensor.hpp"
@@ -229,13 +231,17 @@ Tensor kl_div(const Tensor& input, const Tensor& target, Reduction reduction, bo
     return reduced(binary(log_target ? BinaryOp::kl_div_log : BinaryOp::kl_div, input, target, how), reduction, how);
 }
 
-// labels [N] of classes in [0, C) for logits or log-probabilities [N, C].
-static void require_labels(const char* op, const Tensor& scores, const Tensor& labels) {
+// labels [N] of classes in [0, C) for logits or log-probabilities [N, C]. On the host they are read and
+// checked here; on a GPU the gather in picked() checks them (an index error when values next come back).
+static void require_labels(const char* op, const Tensor& scores, const Tensor& labels, const Kernel& how) {
     require_dtype(op, "logits", scores, {DType::f32});
     require_dtype(op, "labels", labels, {DType::i32, DType::i64});
     if (rank(scores) != 2 || rank(labels) != 1 || labels.shape[0] != scores.shape[0]) {
         op_error(op, "takes scores [N, C] and labels [N], got " + shape_text(scores.shape) + " and " +
                          shape_text(labels.shape));
+    }
+    if (op_device(op, how.device, {{"logits", &scores}, {"labels", &labels}}).kind != DeviceKind::cpu) {
+        return;
     }
     for (int64_t label : to_ints(labels)) {
         if (label < 0 || label >= scores.shape[1]) {
@@ -244,29 +250,37 @@ static void require_labels(const char* op, const Tensor& scores, const Tensor& l
     }
 }
 
-// scores[i, labels[i]] as [N].
-static Tensor picked(const Tensor& scores, const Tensor& labels, const Kernel& how) {
-    return reshape(gather(scores, unsqueeze(labels, 1), 1, how), {scores.shape[0]});
+// scores[i, labels[i]] as [N]. On a GPU a gather that refuses labels out of [0, C) (no wrapping from the end).
+static Tensor picked(const char* op, const Tensor& scores, const Tensor& labels, const Kernel& how) {
+    Kernel k = how;
+    k.device = op_device(op, how.device, {{"logits", &scores}, {"labels", &labels}});
+    const Tensor column = unsqueeze(labels, 1);
+    if (k.device.kind == DeviceKind::cpu) {
+        return reshape(gather(scores, column, 1, k), {scores.shape[0]});
+    }
+    Tensor out = output_on(column.shape, scores.dtype, k.device);
+    gpu_gather(out, scores, column, along_axis(op, scores, 1, column, false), k);
+    return reshape(out, {scores.shape[0]});
 }
 
 Tensor nll_loss(const Tensor& log_probs, const Tensor& labels, Reduction reduction, Kernel how) {
-    const TunedScope tuned("nll_loss", cpu_simd_use, how, {log_probs, labels}, {{"reduction", int64_t(reduction), false}},
+    const TunedScope tuned("nll_loss", gpu_use, how, {log_probs, labels}, {{"reduction", int64_t(reduction), false}},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { nll_loss(in[0], in[1], reduction, k); });
     how = tuned.how;
-    require_labels("nll_loss", log_probs, labels);
-    return reduced(neg(picked(log_probs, labels, how), how), reduction, how);
+    require_labels("nll_loss", log_probs, labels, how);
+    return reduced(neg(picked("nll_loss", log_probs, labels, how), how), reduction, how);
 }
 
 Tensor cross_entropy(const Tensor& logits, const Tensor& labels, Reduction reduction, float label_smoothing, Kernel how) {
-    const TunedScope tuned("cross_entropy", cpu_simd_use, how, {logits, labels}, {{"reduction", int64_t(reduction), false}},
+    const TunedScope tuned("cross_entropy", gpu_use, how, {logits, labels}, {{"reduction", int64_t(reduction), false}},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { cross_entropy(in[0], in[1], reduction, label_smoothing, k); });
     how = tuned.how;
-    require_labels("cross_entropy", logits, labels);
+    require_labels("cross_entropy", logits, labels, how);
     if (!(label_smoothing >= 0 && label_smoothing <= 1)) {
         op_error("cross_entropy", "label_smoothing must be in [0, 1]");
     }
     const Tensor log_probs = log_softmax(logits, 1, how);
-    Tensor loss = neg(picked(log_probs, labels, how), how);
+    Tensor loss = neg(picked("cross_entropy", log_probs, labels, how), how);
     if (label_smoothing > 0) { // (1 - e) * nll + e * (the mean of -log p over the classes)
         loss = binary(BinaryOp::axpby, loss, neg(mean(log_probs, 1, false, how), how), how, 1 - label_smoothing,
                       label_smoothing);
@@ -275,10 +289,13 @@ Tensor cross_entropy(const Tensor& logits, const Tensor& labels, Reduction reduc
 }
 
 Tensor accuracy(const Tensor& logits, const Tensor& labels, Kernel how) {
-    const TunedScope tuned("accuracy", cpu_simd_use, how, {logits, labels}, {},
+    const TunedScope tuned("accuracy", gpu_use, how, {logits, labels}, {},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { accuracy(in[0], in[1], k); });
     how = tuned.how;
-    require_labels("accuracy", logits, labels);
+    require_labels("accuracy", logits, labels, how);
+    if (device_of(logits).kind != DeviceKind::cpu) {
+        picked("accuracy", logits, labels, how); // only its range check of the labels
+    }
     const Tensor hits = eq(argmax(logits, 1, false, how), cast(labels, DType::i64, how), how);
     return mean(cast(hits, DType::f32, how), {}, false, how);
 }
@@ -384,17 +401,15 @@ Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor
         Shape scores_shape(q.shape.begin(), q.shape.end() - 2);
         scores_shape.push_back(l);
         scores_shape.push_back(s);
-        Tensor m = mask->dtype == DType::boolean ? where(*mask, zeros({}), full({}, -INFINITY), on) : *mask;
+        const Tensor hidden = scalar_on(-INFINITY, DType::f32, on.device);
+        Tensor m = mask->dtype == DType::boolean ? where(*mask, scalar_on(0, DType::f32, on.device), hidden, on) : *mask;
         scores = add(scores, reshape(contiguous(broadcast_to(m, scores_shape), on), scores.shape), on);
     }
-    if (causal) {
-        std::vector<float> hidden(static_cast<size_t>(l * s), 0);
-        for (int64_t i = 0; i < l; ++i) {
-            for (int64_t j = std::max<int64_t>(i + s - l + 1, 0); j < s; ++j) {
-                hidden[size_t(i * s + j)] = -INFINITY;
-            }
-        }
-        scores = add(scores, to(tensor(hidden, {l, s}), on.device), on);
+    if (causal) { // -inf where key j comes after query i (j > i + S - L), made where the scores are
+        const Tensor i = reshape(arange(0, double(l), 1, DType::i64, on.device), {l, 1});
+        const Tensor j = reshape(arange(0, double(s), 1, DType::i64, on.device), {1, s});
+        const Tensor after = gt(sub(j, i, on), scalar_on(double(s - l), DType::i64, on.device), on);
+        scores = add(scores, where(after, scalar_on(-INFINITY, DType::f32, on.device), scalar_on(0, DType::f32, on.device), on), on);
     }
     Shape out_shape(q.shape.begin(), q.shape.end() - 1);
     out_shape.push_back(dv);
