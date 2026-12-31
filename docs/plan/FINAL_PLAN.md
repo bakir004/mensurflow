@@ -1,0 +1,422 @@
+# Final plan
+
+What the finished library looks like, and the order we get there in. Written 2026-12-31.
+
+The library has five layers, and each one has to be finished before it is worth polishing the next:
+
+1. **Kernels**, written to use the GPU fully.
+2. **Infrastructure** around the kernels: streams, barriers, data movement, allocation.
+3. **Auto-tuning**: kernel parameters and device choice, per call, read from a tuning file.
+4. **User experience**: programs that read like PyTorch.
+5. **Benchmarks** against PyTorch, per kernel and per program, on the same hardware and vendor.
+
+## Scope: BLAS first
+
+Until the five layers work end to end, we only work on the BLAS group from the observability tool:
+
+| Level | Kernels |
+|---|---|
+| 1 (vector) | `dot`, `scal`, `asum`, `nrm2`, `copy` |
+| 2 (matrix–vector) | `matvec`, `gemv`, `ger` |
+| 3 (matrix–matrix) | `matmul`, `gemm`, `gemm_strided_batched` |
+
+No new kernels outside this list until these 11 are finished on every backend. "Finished" is defined at the
+end of this document.
+
+### Where we are today
+
+| Kernel | CPU | Metal | CUDA | Vulkan |
+|---|---|---|---|---|
+| `dot` | ✅ own | ✅ own | cuBLAS | ✅ own |
+| `scal`, `asum`, `nrm2`, `copy` | ✅ own | ❌ | cuBLAS | ✅ own |
+| `matvec`, `gemv`, `ger` | ✅ own | ❌ | cuBLAS | ✅ own |
+| `matmul`, `gemm` | ✅ own (tunable) | ✅ own (tunable) | cuBLAS | ✅ own (tunable) |
+| `gemm_strided_batched` | ✅ own | ❌ | cuBLAS | ✅ own |
+
+- **Metal** is missing 8 of the 11.
+- **CUDA** calls cuBLAS for all 11. That is fast, but it isn't our kernel: there is nothing for us to tune or
+  optimize, and a benchmark against PyTorch ends up comparing cuBLAS with cuBLAS. See the decision in
+  [Open decisions](#open-decisions).
+
+### Which backend runs a kernel
+
+- **Order of preference:** CUDA > Metal > Vulkan > CPU. `default_device()` already uses this order.
+- **NVIDIA:** an NVIDIA machine never picks Vulkan over CUDA.
+- **Mac:** a Mac always picks Metal.
+- **Vulkan is the fallback,** for AMD, Intel and anything else. It has to be correct and reasonably fast, but
+  it is not where we spend optimization time. CUDA and Metal get that.
+- **CPU vs GPU:** whether a given call is better off on the CPU is not decided by this order. That is a
+  tuning decision (layer 3).
+
+## 1. Kernels written to use the GPU fully
+
+The terms below are CUDA's. The same ideas exist on every vendor:
+
+| CUDA | Metal | Vulkan / GLSL |
+|---|---|---|
+| block | threadgroup | workgroup |
+| warp (32) | SIMD-group (32) | subgroup (32 or 64 on AMD) |
+| shared memory | `threadgroup` memory | `shared` |
+| `__shfl_down_sync` | `simd_shuffle_down` | `subgroupShuffleDown` (`GL_KHR_shader_subgroup`) |
+| registers | registers | registers |
+
+### The rules every kernel follows
+
+- **Memory hierarchy:** every value is read from global memory as few times as possible. Data that is
+  reused lives in shared memory, and data reused by one thread lives in registers.
+  - **Level 1:** each element is read exactly once.
+  - **Level 2:** each element of the matrix is read once.
+  - **Level 3:** a tile of A and B is loaded into shared memory once and used by the whole block; each
+    thread keeps a small `tm × tn` tile of C in registers.
+- **Coalesced access:** the 32 threads of a warp read 32 consecutive elements, so one memory transaction
+  serves the whole warp. Where alignment allows, threads use vector loads (`float4`).
+- **No shared-memory bank conflicts:** pad shared-memory tiles (e.g. `[TILE][TILE + 1]`) when threads read
+  them column-wise.
+- **Reductions use warp shuffles:** values are combined in registers inside the warp, and shared memory is
+  only used between warps. A reduction ends with one atomic per block, or a second small pass, instead of
+  one atomic per thread.
+- **Enough work in flight:**
+  - **Occupancy:** enough resident warps per SM to hide memory latency. We check it with the occupancy
+    calculator on CUDA, and with `maxTotalThreadsPerThreadgroup` and register use on Metal.
+  - **No tail effect:** the grid has many more blocks than the GPU has SMs, or uses a grid-stride loop
+    sized to the GPU. A grid barely larger than the number of SMs leaves the last blocks running almost
+    alone.
+- **Tensor and matrix units are optional:** tensor cores (`mma` / WMMA) on NVIDIA and `simdgroup_matrix`
+  on Apple belong in `gemm` once the plain tiled kernel is finished. They are a later step, not a
+  requirement.
+
+### Per kernel group
+
+| Group | Bottleneck | Target | Technique |
+|---|---|---|---|
+| `copy`, `scal` | memory bandwidth | ≥ 80% of peak bandwidth | `float4` loads, grid-stride loop |
+| `dot`, `asum`, `nrm2` | memory bandwidth | ≥ 70% of peak bandwidth | per-thread partial sums in registers → warp shuffle → shared → one atomic or a second pass; `nrm2` scaled to avoid overflow |
+| `matvec`, `gemv` | memory bandwidth (A is read once) | ≥ 70% of peak bandwidth | row-major: one warp per row, `x` staged in shared memory, a warp-shuffle sum; transposed: a coalesced column walk |
+| `ger` | memory bandwidth (A is read and written once) | ≥ 70% of peak bandwidth | `x` and `y` slices in registers or shared memory, A updated in coalesced tiles |
+| `matmul`, `gemm`, `gemm_strided_batched` | compute (large n), bandwidth (small n) | ≥ 60% of peak FLOPs at n ≥ 1024 | shared-memory tiles `bm × bn × bk`, a `tm × tn` register tile per thread, double-buffered tile loads; batched = `blockIdx.z` over the batch |
+
+"Peak" means the measured peak of the machine, from a bandwidth or FMA micro-benchmark on each person's GPU,
+not the number on the datasheet. Every kernel reports its percentage of that peak in the observability tool,
+next to its time. That number tells us when a kernel is done, which raw time can't.
+
+## 2. Infrastructure around the kernels
+
+### Already in place
+
+| Part | What it does | Doc |
+|---|---|---|
+| Dependency levels (Tomasulo) | one barrier between levels instead of one per command; up to 7.3× on the RX 5700 | `SCHEDULING.md` |
+| Buffer renaming | new buffers for independent work, so reuse doesn't create false dependencies | `SCHEDULING.md` |
+| Memory pools on every backend | freed buffers are reused by size class; the minimum buffer count is proved by the liveness planner | `MEMORY_REUSE.md` |
+| Explicit transfers | `.to(device)` moves data; same device = no copy; a device mismatch throws (becomes the strict mode in 2.1) | `SCHEDULING.md` |
+| Readback through a cached copy | fixes 1.7 s → ms reads on integrated GPUs | commit `ead6f89` |
+| Memory types | device-local for tensors, host-visible staging, cached readback | `VULKAN_DESIGN.md` |
+
+### Still to do
+
+**2.1 When data moves: automatic, and never more than needed.** The user doesn't think about where data is.
+The library moves it automatically, but only when a copy is really missing. It never moves the same data
+twice.
+
+**The model:** a tensor can have a valid copy on more than one device at once. Each tensor's storage keeps,
+per device, a copy and a flag that says whether that copy is up to date (a *version* number):
+
+| Event | What happens |
+|---|---|
+| A kernel on device D **reads** a tensor | If D has a valid copy, it's used and nothing moves. Otherwise the tensor is copied to D **once**, and D's copy is marked valid. The original copy stays valid too. |
+| A kernel on D **writes** a tensor (its result) | Only D's copy is valid. Copies on other devices become stale. |
+| The host **reads** a tensor (print, `item()`, `to_vector()`, comparisons) | If the host copy is valid, it's used. Otherwise it's read back **once**, and the GPU copy **stays valid**, so nothing is uploaded again. |
+| The host **writes** a tensor (`data()` for writing, `fill`) | Only the host copy is valid. The GPU copy is uploaded again on the next kernel that needs it. |
+
+**Example:** the loop you described.
+
+```cpp
+auto a = mf::randn({1024, 1024});      // host
+auto b = mf::randn({1024, 1024});      // host
+for (int i = 0; i < 100; ++i) {
+    a = a + b;                         // runs on the GPU
+    std::cout << a << "\n";            // reads a on the host
+}
+```
+
+| | Moves to the GPU | Moves to the host |
+|---|---|---|
+| Iteration 1 | `a` and `b`, once each | the new `a` |
+| Iterations 2–100 | **none**: `b` is still valid on the GPU, and `a` is the previous result, which never left | the new `a`, because its value changed |
+| Total | 2 | 100, the minimum, since every printed value is new |
+
+Without the flags, every iteration would upload `a` and `b` again (200 extra uploads). Printing the same
+`a` twice in a row costs one readback, not two.
+
+**Where a kernel runs when its inputs are on different devices:**
+1. the device the user asked for (`Execution` or `.to()` as a hint), if any;
+2. otherwise, the device that already holds the most input bytes;
+3. otherwise, `best_device()`.
+
+Tuning (layer 3) can replace steps 2 and 3 with a measured choice.
+
+**What stays the same:**
+- **Kernel results stay on the device they were computed on.** A result used by the next kernel never
+  goes to the CPU and back.
+- **`x.to(dev)` stays,** as a way to say where data should live and to upload it early (prefetch).
+- **Every move is visible:**
+  - transfer counters and a `vk::`/`cuda::` trace event per copy, shown in the observability tool;
+  - a strict mode (`MENSURFLOW_TRANSFERS=explicit`, today's behaviour) that throws `TransferRequired` instead
+    of moving, for finding unwanted moves while optimizing.
+
+**Implementation notes:**
+- **Metal on Apple:** CPU and GPU share memory, so every copy is valid everywhere at once and nothing ever
+  moves. The flags matter only for synchronization (wait for the GPU before the host reads).
+- **Writes through views:** a write through a view makes the whole storage stale on other devices. Tracking
+  validity per byte range is possible later but not needed now.
+- **Freeing:** a stale copy is given back to the pool immediately, so a tensor that moved to the host doesn't
+  hold GPU memory it can never use again. A valid copy is kept until the tensor dies or memory runs out; then
+  copies that are also valid somewhere else are dropped first.
+
+**2.2 Overlapping copies and kernels (pipelining).** While a kernel runs, the next batch's data is already
+being copied, so the SMs and the PCIe link are never idle at the same time:
+- **CUDA:**
+  - several streams, plus events for dependencies between streams;
+  - pinned (page-locked) host memory, so copies can be asynchronous;
+  - `cudaMemcpyAsync` on a copy stream while kernels run on a compute stream.
+- **Vulkan:** a dedicated transfer queue (when the GPU has one), with timeline semaphores between the
+  transfer and compute queues.
+- **Metal:** unified memory, so there is nothing to copy. On Apple, pipelining means submitting the next
+  command buffer before the previous one finishes, which we do in part.
+- **API:** two ways to use it:
+  - `x.to(cuda, non_blocking=true)` as in PyTorch;
+  - a small `Prefetcher` that double-buffers inputs for loops over batches.
+
+  The dependency levels need to know which stream a buffer was last used on, so every buffer records its
+  last stream and event.
+- **Measurement:** the Programs timeline already shows the GPU row. It gets a separate row for copies, so
+  overlap can be seen.
+
+**2.3 Other infrastructure ideas,** in order of expected value:
+1. **Exact byte ranges in hazard tracking.** Today a dispatch declares its whole buffer. With exact ranges,
+   kernels writing disjoint halves of one buffer can share a level. This is a prerequisite for any arena or
+   sub-allocator.
+2. **Reductions without a sync.** `dot`, `asum` and `nrm2` keep their result on the device as a 0-d tensor,
+   so a chain of them doesn't stop the GPU after every call. It is read back only when the host asks
+   (see 2.1).
+3. **Reusing recorded work.** A program that repeats the same sequence of kernels records it once and
+   replays it: CUDA Graphs on NVIDIA, pre-recorded command buffers on Vulkan, indirect command buffers on
+   Metal. This removes the per-call launch cost, which is what dominates small kernels.
+4. **Fused epilogues.** `gemm` + bias + activation in one kernel instead of three, so C is written to
+   global memory once instead of three times.
+5. **Pipeline and descriptor caching:** compile each shader or kernel variant once per device, and keep the
+   cache on disk between runs.
+
+## 3. Auto-tuning
+
+### Two kinds of parameters
+
+Every kernel call has:
+- **User parameters:** what the user's data looks like, i.e. shapes, strides, `dtype`, transpose flags, and
+  the input device. These are fixed by the program and mostly the same from one iteration to the next.
+- **Kernel parameters:** how the kernel does its work, e.g. tile sizes (`bm`, `bn`, `bk`, `tm`, `tn`),
+  threads per block, vector width, unrolling, and the **device**. The user never has to know about these.
+
+Tuning means: **for a fixed set of user parameters, find the kernel parameters with the lowest time.** The
+user parameters define the function; the kernel parameters are its inputs. The function is unknown,
+discrete, noisy and has no gradient.
+
+The kernel page in the observability tool already shows this split: user parameters in blue, kernel
+parameters in green.
+
+### Discrete, predefined values
+
+Every kernel parameter has a fixed list of allowed values, declared next to the kernel. Nothing outside the
+list is ever tried.
+- **Rule for sizes:** powers of two up to 64, then steps of 32: `2, 4, 8, 16, 32, 64, 96, 128, 160, …`. The
+  upper bound depends on the parameter: 1024 for threads per block, the shared-memory limit for tiles.
+- **Invalid combinations are skipped and recorded as invalid,** not measured. Examples: a tile that
+  doesn't fit in shared memory, or more threads than the device allows.
+
+### The tuning file
+
+- **Reading:** every kernel call always reads the tuning file, looking up its entry by
+  `kernel + device + user parameters`.
+  - **Entry found:** its kernel parameters are used.
+  - **No entry:** the kernel's defaults are used.
+- **Writing:** only when the user asked for tuning for that call, or for the whole program:
+  - **for one call:** `matmul(a, b, {.autotune = true})`;
+  - **for the whole program:** `--mf-autotune` or `MENSURFLOW_AUTOTUNE=1`, as in `ONLINE_AUTOTUNING.md`.
+
+  A call with tuning on and no entry tunes **while the program runs**: each real call measures one
+  candidate. When the search ends, the best point is written to the file. The next run, with or without the
+  flag, reads it and is fast from the first call.
+- **Contents:** each entry stores the machine (CPU and GPU name, driver) and the default's time next to the
+  best time. A file copied to another machine is ignored, not trusted.
+- **Choosing parameters by hand:** a user who knows better can set kernel parameters directly, e.g.
+  `matmul(a, b, {.params = {{"bm", 128}, {"bn", 64}}})`. That takes priority over the file.
+
+### The device is a tuning parameter too
+
+For small inputs, moving data to the GPU costs more than the kernel saves.
+- **What is compared:** when tuning, the device is one more axis of the search. The candidate times include
+  the transfer cost of every input that has no valid copy on that device yet (2.1).
+- **The result:** a mapping like "`gemm` at 32 × 32 → CPU; at 512 × 512 → CUDA". It replaces the "most input
+  bytes" rule from 2.1 for that call.
+- **Valid copies change the answer:** an input already valid on the GPU costs nothing to use there, but
+  would cost a readback on the CPU. The tuner keys its choice by where the inputs are valid, not just by
+  their shapes. "Small `gemm`, inputs on the host" can go to the CPU while "small `gemm`, inputs already on
+  the GPU" stays there.
+- **A user's explicit choice wins:** a device set with `Execution` or `.to()` is never overridden by tuning.
+
+### Search methods
+
+The space is a discrete grid. We implement every method behind one interface, so they can be compared on
+the same kernels:
+
+| Method | Idea | When it fits |
+|---|---|---|
+| **Exhaustive (systematic)** | every valid point | reference; small spaces; the slowest |
+| **Coordinate binary sampling** | one axis at a time, coarse to fine (exists today) | the current default |
+| **Random search** | N random valid points | surprisingly strong baseline; easy to stop at any budget |
+| **Random local search (hill climbing)** | start somewhere, move to a better neighbour, restart when stuck | smooth spaces |
+| **Simulated annealing** | like hill climbing, but sometimes accepts a worse neighbour, less often over time | spaces with local minima |
+| **Genetic algorithm** | population of points, crossover of good ones, mutation | many interacting parameters |
+| **Particle swarm (discrete)** | points move towards their own and the swarm's best, snapped to the grid | many parameters, cheap evaluations |
+| **Successive halving** | measure many points briefly, keep the best half, measure longer | noisy timings |
+| **Bayesian optimization** | a model of the time function picks the most promising point next | expensive evaluations (large kernels) |
+
+Every method shares:
+- **A budget:** the maximum number of points or seconds.
+- **Noise handling:** each point gets a median of several runs; at the end, the winner is timed again next
+  to the default, and only that comparison is reported. (A grid tune once showed 1.39× that turned out to
+  be 1.07×.)
+- **Invalid points cost nothing.**
+- **The same output:** the best point, the default's time, and every measured point, so the observability
+  heatmap can show it.
+
+How we choose the default method: run all of them on the 11 BLAS kernels with the same budget, and compare
+how close each one gets to the exhaustive optimum. That's a report, not a guess.
+
+## 4. User experience
+
+A program using the library should read like the same program in PyTorch. When in doubt, do what PyTorch
+does, with the same names, the same defaults and the same errors:
+
+```cpp
+#include <mensurflow/mensurflow.hpp>
+namespace mf = mensurflow;
+
+int main(int argc, char** argv) {
+    mf::init(argc, argv);                       // reads --mf-autotune and friends; leaves other args alone
+
+    auto a = mf::randn({1024, 512});            // on the host; no device to think about
+    auto b = mf::randn({512, 256});
+
+    auto c = mf::matmul(a, b);                  // a and b go to the best GPU once; tuned if an entry exists
+    auto s = mf::sum(c);                        // c never leaves the GPU
+
+    std::cout << s.item() << "\n";              // s comes back; c, a and b stay valid on the GPU
+}
+```
+
+Goals:
+- **No wrappers around user code to make tuning work:** no lambdas and no `Algorithm` classes. A flag is
+  enough.
+- **PyTorch's names:**
+  - `randn`, `zeros`, `ones`, `arange`;
+  - `.to()`, `.cpu()`, `.item()`, `.shape()`;
+  - `matmul`, and `operator+`, `operator*` and so on, where C++ allows them.
+- **No device bookkeeping:** data moves automatically and only when a valid copy is missing (2.1).
+  `.to(dev)` is there for users who want control, not required.
+- **Errors that say what to do,** in strict mode: for example, "inputs are on cuda:0 and cpu: move one with
+  .to()".
+- **Printing a tensor works** on any device.
+
+## 5. Benchmarks against PyTorch
+
+### Per kernel
+
+For every kernel that has a PyTorch counterpart:
+- **Same work:** the same shapes, `dtype` and values as input, and the same output. Both outputs are checked
+  against each other, with the maximum difference reported, before any time counts.
+- **Same hardware and vendor:**
+
+  | Machine | Ours | PyTorch |
+  |---|---|---|
+  | Mac | Metal | `mps` |
+  | NVIDIA | CUDA | `cuda` |
+  | Any | CPU | `cpu` |
+
+  Vulkan has no PyTorch counterpart. It is compared only against our own other backends on the same
+  machine, never against PyTorch on a different API.
+- **Metrics:**
+  - **Kernel time:** our trace span or GPU timestamps against PyTorch's `torch.profiler` device time.
+  - **Wall time per call,** synchronized on both sides.
+  - **Peak device memory:**
+    - ours: `memory_stats(dev).peak_bytes`;
+    - PyTorch: `torch.cuda.max_memory_allocated()`, or `torch.mps.driver_allocated_memory()` on a Mac.
+- **Sizes:** the observability tool's small, medium and large sizes, plus the network shapes Asja already
+  benchmarks.
+
+`observability/bench/torch_bench.py` and `torch_ops.py` already do most of this. They need the output check,
+the memory metric and the vendor pairing enforced.
+
+### Per program
+
+A small program written twice, once with our library (`observability/programs/<name>.cpp`) and once in
+PyTorch (`observability/programs/torch/<name>.py`):
+- **Same algorithm:** the same sequence of kernels on the same data, built only from the 11 BLAS kernels at
+  first. For example: an MLP forward pass as a chain of `gemm`s, a batched attention head with
+  `gemm_strided_batched`, and power iteration with `gemv` + `nrm2` + `scal`.
+- **Same vendor:** the same rule as for kernels.
+- **What is timed:** only the program body, after setup, synchronized at the end, as the median over N
+  iterations.
+- **Metrics:** time, peak memory, and the number of host↔device transfers. That last one is where explicit
+  movement and the scheduler should show up.
+
+## Order of work
+
+1. **Measure the peaks.** A bandwidth and FMA micro-benchmark per machine, and a "% of peak" column in the
+   observability tool. Without this, "optimal" has no number.
+2. **The kernels (layer 1),** CUDA and Metal first:
+   - Metal: the 8 missing kernels;
+   - CUDA: our own kernels for all 11 (see the decision below);
+   - then Vulkan brought up to "correct and reasonable", reusing the CUDA designs.
+3. **Data movement (2.1):** per-device copies with valid flags in `Storage`, automatic upload and readback
+   only for missing copies, the strict mode, and 0-d results on the device for reductions (2.3.2). Done when
+   the `a = a + b; print(a)` loop over 100 iterations shows 2 uploads in total and 1 readback per iteration
+   in the transfer counters.
+4. **Tuning (layer 3):**
+   - a per-call `autotune` option;
+   - the discrete value lists for every BLAS kernel;
+   - the device as a tuning axis;
+   - the search-method interface, plus random search and random local search;
+   - the other methods afterwards, with the comparison report.
+5. **Benchmarks (layer 5):** the output check, the memory metric and the vendor pairing in `torch_bench.py`;
+   three program twins.
+6. **Pipelining (2.2):** CUDA streams, pinned memory and the non-blocking `.to`; then the Vulkan transfer
+   queue.
+7. **User experience (layer 4):** `mf::init`, `best_device`, `item`, printing, and PyTorch names. Some of
+   this can happen in parallel with any step above.
+8. **Infrastructure ideas 2.3.1, 2.3.3, 2.3.4,** measured one at a time.
+9. **Only then:** new kernels outside the BLAS group.
+
+## When a kernel is finished
+
+A BLAS kernel is finished when, on CUDA, Metal and the CPU (and correctly on Vulkan):
+- it matches a double-precision CPU reference within tolerance, including strided and transposed inputs;
+- it reaches its target percentage of the machine's peak (table in layer 1), or a written explanation says
+  why it can't;
+- its kernel parameters have value lists, and a tuning entry was found for the standard sizes;
+- it has a benchmark row against PyTorch on the same vendor, with time and memory;
+- the observability tool shows all of the above.
+
+## Open decisions
+
+- **CUDA: our kernels, or cuBLAS?** Today CUDA calls cuBLAS for all 11 kernels.
+  - **The recommendation:** write our own kernels, because that's the point of layer 1, and keep cuBLAS as
+    one more value of an `implementation` tuning parameter (`own | cublas`). Then the tuner decides per
+    size, and cuBLAS stays as a fast and correct baseline.
+  - **The same idea elsewhere:** MPS on Metal and Accelerate on the CPU could be offered the same way.
+- **Automatic movement in the default mode:** this plan makes it the default, with the explicit mode
+  (throw instead of move) as an option for debugging. The opposite default would be safer for performance
+  but would make every program carry `.to()` calls.
+- **What a tuning entry is keyed by:** exact user parameters, or size buckets (e.g. n rounded to powers of
+  two)? Exact is simpler and never wrong, but an ML program with variable batch sizes would fill the file.
+  This plan starts exact; buckets can come later.

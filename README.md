@@ -411,6 +411,7 @@ docs/plan/                Architecture and future roadmap
 
 The detailed plans are:
 
+- [`docs/plan/FINAL_PLAN.md`](docs/plan/FINAL_PLAN.md): **the plan for the finished library**: optimal kernels, infrastructure, per-call auto-tuning, PyTorch-like API and same-vendor benchmarks, scoped to the 11 BLAS kernels first
 - [`docs/plan/ARCHITECTURE.md`](docs/plan/ARCHITECTURE.md)
 - [`docs/plan/KERNELS_ROADMAP.md`](docs/plan/KERNELS_ROADMAP.md)
 - [`docs/plan/VULKAN_DESIGN.md`](docs/plan/VULKAN_DESIGN.md)
