@@ -18,12 +18,10 @@ using mf::Tensor;
 using mf::Device;
 using mf::Shape;
 using mf::Kernel;
-using mf::VectorKernel;
+using mf::DotKernel;
 using mf::GemmKernel;
 using mf::GemmTiles;
-using mf::GemvParams;
 using mf::GemmParams;
-using mf::Stats;
 
 namespace client {
 
@@ -47,7 +45,16 @@ inline float uniform(Rng& rng, float scale) {
     return (float(next(rng) >> 8) * (1.0f / 8388608.0f) - 1.0f) * scale;
 }
 
-// A host tensor of uniform values. Tensors must be drawn in the same order as in the Python version.
+// Where the example runs: the device from --device (the default device), else the best one. Like
+// client.device() in client.py.
+inline Device device() {
+    const Device chosen = mf::default_device();
+    return chosen.kind == mf::DeviceKind::automatic ? mf::best_device() : chosen;
+}
+
+// A tensor of uniform values, made on the host and moved to device() (ops never move their inputs, so the
+// examples put their data where they run, like client.random_tensor(rng, shape, dev) does). Tensors must
+// be drawn in the same order as in the Python version.
 inline Tensor random_tensor(Rng& rng, Shape shape, float scale = 1.0f) {
     int64_t count = 1;
     for (int64_t size : shape) {
@@ -57,7 +64,7 @@ inline Tensor random_tensor(Rng& rng, Shape shape, float scale = 1.0f) {
     for (float& value : data) {
         value = uniform(rng, scale);
     }
-    return mf::tensor(data, shape);
+    return mf::to(mf::tensor(data, shape), device());
 }
 
 // Every value of a tensor, in row-major order.
@@ -100,7 +107,7 @@ inline void print_number(double value) {
 // Prints {"program": ..., "device": ..., "results": {...}} on one line, like client.report().
 inline void report(const char* program, std::initializer_list<Field> fields) {
     std::printf("{\"program\": \"%s\", \"device\": \"%s\", \"results\": {", program,
-                mf::name(mf::default_device()).c_str());
+                mf::name(device()).c_str());
     bool first_field = true;
     for (const Field& field : fields) {
         std::printf("%s\"%s\": ", first_field ? "" : ", ", field.name);

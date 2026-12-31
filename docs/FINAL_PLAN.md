@@ -83,8 +83,8 @@ kernel. Everything above the kernels is always ours.
   unfused op, e.g. a big `gemm` on its own, keeps calling the vendor library, which is hard to beat there.
   cuBLASLt's epilogues (bias and ReLU fused into a `gemm`) are the one vendor exception worth checking.
 - **What that means for the layers below:**
-  - **Layer 1 (kernels):** the optimization work goes into the CPU and Vulkan kernels, the Metal gap
-    kernels, and later the fused kernels. Vendor kernels are used as they are.
+  - **Layer 1 (kernels):** the optimization work goes into the Vulkan kernels, the CPU's memory-bound kernels
+    (`dot`), the Metal gap kernels, and later the fused kernels. Vendor kernels are used as they are.
   - **Layer 3 (tuning):** our kernels have tile and block parameters. A vendor kernel has none, so for it
     tuning chooses the device, and the implementation where there are two (e.g. `cublas` or `own`).
     A `GemmTiles` value on a vendor call is an error that says the vendor library chooses its own tiles.
@@ -162,16 +162,19 @@ next to its time. That number tells us when a kernel is done, which raw time can
 
 ### Still to do
 
-**2.1 When data moves: automatic, and never more than needed.** The user doesn't think about where data is.
-The library moves it automatically, but only when a copy is really missing. It never moves the same data
-twice.
+**2.1 When data moves: only when the program says so, and never more than needed.** Decided on
+2026-12-31, replacing automatic movement: an op never moves its inputs. Moving data to a device is always
+an explicit `to()` in the program, so every upload is visible in the code. Reading values on the host
+(`to_vector`, `item`, printing) still downloads by itself, once. The table of moving functions is in
+`include/mensurflow/tensor.hpp`, and the `data_movement` client shows it, next to the same program in
+PyTorch, which has the same rule.
 
 **The model:** a tensor can have a valid copy on more than one device at once. Each tensor's storage keeps,
 per device, a copy and a flag that says whether that copy is up to date (a *version* number):
 
 | Event | What happens |
 |---|---|
-| A kernel on device D **reads** a tensor | If D has a valid copy, it's used and nothing moves. Otherwise the tensor is copied to D **once**, and D's copy is marked valid. The original copy stays valid too. |
+| A kernel on device D **reads** a tensor | D must have a copy: it's used and nothing moves. Otherwise the call is an error that names the `to()` that moves the tensor. |
 | A kernel on D **writes** a tensor (its result) | Only D's copy is valid. Copies on other devices become stale. |
 | The host **reads** a tensor (print, `item()`, `to_vector()`, comparisons) | If the host copy is valid, it's used. Otherwise it's read back **once**, and the GPU copy **stays valid**, so nothing is uploaded again. |
 | The host **writes** a tensor (`data()` for writing, `fill`) | Only the host copy is valid. The GPU copy is uploaded again on the next kernel that needs it. |
@@ -179,8 +182,8 @@ per device, a copy and a flag that says whether that copy is up to date (a *vers
 **Example:** the loop you described.
 
 ```cpp
-auto a = mf::randn({1024, 1024});      // host
-auto b = mf::randn({1024, 1024});      // host
+auto a = mf::to(mf::randn({1024, 1024}), gpu);  // the two uploads, in the program
+auto b = mf::to(mf::randn({1024, 1024}), gpu);
 for (int i = 0; i < 100; ++i) {
     a = a + b;                         // runs on the GPU
     std::cout << a << "\n";            // reads a on the host
@@ -189,28 +192,22 @@ for (int i = 0; i < 100; ++i) {
 
 | | Moves to the GPU | Moves to the host |
 |---|---|---|
-| Iteration 1 | `a` and `b`, once each | the new `a` |
+| Before the loop | `a` and `b`, once each, by the two `to()` calls | |
+| Iteration 1 | none | the new `a` |
 | Iterations 2–100 | **none**: `b` is still valid on the GPU, and `a` is the previous result, which never left | the new `a`, because its value changed |
 | Total | 2 | 100, the minimum, since every printed value is new |
 
-Without the flags, every iteration would upload `a` and `b` again (200 extra uploads). Printing the same
-`a` twice in a row costs one readback, not two.
+Printing the same `a` twice in a row costs one readback, not two.
 
-**Where a kernel runs when its inputs are on different devices:**
-1. the device the user asked for (`Execution` or `.to()` as a hint), if any;
-2. otherwise, the device that already holds the most input bytes;
-3. otherwise, `best_device()`.
-
-Tuning (layer 3) can replace steps 2 and 3 with a measured choice.
+**Where a kernel runs:** the device the call names, else the device of its first input. Inputs on
+different devices are an error naming the `to()` that fixes it; the library never picks one to move.
 
 **What stays the same:**
 - **Kernel results stay on the device they were computed on.** A result used by the next kernel never
   goes to the CPU and back.
-- **`x.to(dev)` stays,** as a way to say where data should live and to upload it early (prefetch).
-- **Every move is visible:**
-  - transfer counters and a `vk::`/`cuda::` trace event per copy, shown in the observability tool;
-  - a strict mode (`MENSURFLOW_TRANSFERS=explicit`, today's behaviour) that throws `TransferRequired` instead
-    of moving, for finding unwanted moves while optimizing.
+- **`x.to(dev)` is the only move to a device,** which also makes it the way to upload early (prefetch).
+- **Every move is visible:** in the code (a `to()` or a host read), and in the transfer counters
+  (`device_stats()`), shown in the observability tool.
 
 **Implementation notes:**
 - **Metal on Apple:** CPU and GPU share memory, so every copy is valid everywhere at once and nothing ever
@@ -283,13 +280,31 @@ list is ever tried.
 
 ### The tuning file
 
+> Built 2026-12-31: `include/mensurflow/tuning.hpp` and `src/tuning/` (the space, `optimize()` with
+> systematic, random, genetic and annealing search, a fixed number of runs per point, the file), wired into `dot`, `gemm` and `matmul`; `client/autotune.cpp`
+> shows it. A search blocks the call that starts it (the online variant below is not built).
+>
+> Extended 2026-12-31 to every other op: its `Kernel` has `threads` and `simd` (CPU) and `block` and `items`
+> (our map and reduce kernels on Metal, Vulkan and CUDA). Each op is tuned under its own name, keyed by its
+> input shapes (`a0=4096 a1=4096`, `b0=...`) and the options that change its work (an axis, a kernel size).
+> An op built from other ops is tuned as a whole, and the ops inside it run with its parameters
+> (`src/ops/tuned.hpp`). Ops taking a `GemmKernel` (conv, einsum, level-2 BLAS) are tuned through their gemm.
+> `best_device_for(op, shapes)` returns the device an auto search recorded.
+
+- **Where it is:** the program's choice (decided 2026-12-31). The library has no tuning file until the
+  program declares one: `configure_tuning({.file = "..."})`, `--tuning-file PATH` or `MENSURFLOW_TUNING_FILE`.
+  Without one, calls use the defaults, and `autotune` is an error that says how to declare it.
 - **Reading:** every kernel call always reads the tuning file, looking up its entry by
   `kernel + device + user parameters`.
   - **Entry found:** its kernel parameters are used.
+  - **Close entry:** the same op, device and flags, every size within 2×: its parameters are used.
   - **No entry:** the kernel's defaults are used.
 - **Writing:** only when the user asked for tuning for that call, or for the whole program:
   - **for one call:** `matmul(a, b, {.autotune = true})`;
-  - **for the whole program:** `--mf-autotune` or `MENSURFLOW_AUTOTUNE=1`, as in `ONLINE_AUTOTUNING.md`.
+  - **for the whole program:** `--autotune`, `configure_tuning({.autotune = true})` or `MENSURFLOW_AUTOTUNE=1`.
+  - **On a chosen device** only that device is searched; **on auto** every device is, and the file also
+    records the fastest device, which `<op>_device()` (`matmul_device(m, n, k)`) returns so the program can
+    move its data there.
 
   A call with tuning on and no entry tunes **while the program runs**: each real call measures one
   candidate. When the search ends, the best point is written to the file. The next run, with or without the
@@ -297,9 +312,18 @@ list is ever tried.
 - **Contents:** each entry stores the machine (CPU and GPU name, driver) and the default's time next to the
   best time. A file copied to another machine is ignored, not trusted.
 - **Choosing parameters by hand:** a user who knows better can set kernel parameters directly, e.g.
-  `matmul(a, b, {.params = {{"bm", 128}, {"bn", 64}}})`. That takes priority over the file.
+  `matmul(a, b, {.tiles = {.bm = 128, .bn = 64}})`. That takes priority over the file.
+- **One struct per op:** every op has its own `<Op>Kernel` with the device, `autotune`, and only the
+  parameters its kernel has (`DotKernel` has `threads` and `items`; `GemmKernel` has the tiles). Typed fields
+  rather than a map of names, so a misspelled or foreign parameter is a compile error. The controller checks
+  each set value against the op's list and rejects parameters on a vendor kernel (cuBLAS, MPS), which has
+  none of ours.
 
 ### The device is a tuning parameter too
+
+> Changed by 2.1 (2026-12-31): an op no longer moves its inputs, so the tuner can't send a call to another
+> device by itself. What follows becomes advice: the tuner measures where a call would be fastest,
+> transfers included, and reports it (e.g. "this gemm is 3× faster on the CPU"); the program moves its data.
 
 For small inputs, moving data to the GPU costs more than the kernel saves.
 - **What is compared:** when tuning, the device is one more axis of the search. The candidate times include
@@ -310,7 +334,17 @@ For small inputs, moving data to the GPU costs more than the kernel saves.
   would cost a readback on the CPU. The tuner keys its choice by where the inputs are valid, not just by
   their shapes. "Small `gemm`, inputs on the host" can go to the CPU while "small `gemm`, inputs already on
   the GPU" stays there.
-- **A user's explicit choice wins:** a device set with `Execution` or `.to()` is never overridden by tuning.
+- **Auto is a device value:** `Device{}` (or `mf::auto_device()`, `--device auto`) means "the tuner's choice".
+  A call resolves its device in this order, each auto level handing on to the next:
+  1. the call's own `.device`;
+  2. the program's default device (`--device` or `set_default_device()`), auto unless set;
+  3. the tuning file's device for this op and these user parameters, including where the inputs are valid;
+  4. without an entry: the device holding the inputs, else `best_device()`.
+- **A user's explicit choice wins:** a device set at level 1 or 2, or with `.to()`, is never overridden by
+  tuning.
+- **Fixed kernel parameters narrow auto:** `gemm(a, b, nullptr, {}, {.tiles = {.bm = 64}})` with an auto
+  device only considers devices whose gemm kernel is ours (CPU, Vulkan), because only those have tiles. On a
+  vendor device chosen by the user, the same call is an error.
 
 ### Search methods
 
@@ -370,8 +404,8 @@ Goals:
   - `randn`, `zeros`, `ones`, `arange`;
   - `.to()`, `.cpu()`, `.item()`, `.shape()`;
   - `matmul`, and `operator+`, `operator*` and so on, where C++ allows them.
-- **No device bookkeeping:** data moves automatically and only when a valid copy is missing (2.1).
-  `.to(dev)` is there for users who want control, not required.
+- **Device bookkeeping like PyTorch's:** data goes to a device with `.to(dev)`, and mixing devices in one
+  op is an error (2.1). Reads on the host copy back by themselves.
 - **Errors that say what to do,** in strict mode: for example, "inputs are on cuda:0 and cpu: move one with
   .to()".
 - **Printing a tensor works** on any device.
@@ -427,8 +461,8 @@ PyTorch (`observability/programs/torch/<name>.py`):
    - Mac: MPS for levels 2–3, our Metal kernels for `dot`, `scal`, `asum`, `nrm2`, `ger`, a blit for `copy`;
    - CUDA: cuBLAS for all 11;
    - Vulkan: all 11, correct and reasonably fast.
-3. **Data movement (2.1):** per-device copies with valid flags in `Storage`, automatic upload and readback
-   only for missing copies, the strict mode, and 0-d results on the device for reductions (2.3.2). Done when
+3. **Data movement (2.1):** per-device copies in `Storage`, uploads only through `to()`, readback only for
+   missing host copies, and 0-d results on the device for reductions (2.3.2). Done when
    the `a = a + b; print(a)` loop over 100 iterations shows 2 uploads in total and 1 readback per iteration
    in the transfer counters.
 4. **Tuning (layer 3):**
@@ -478,9 +512,12 @@ A BLAS kernel is finished when, on the CPU, CUDA, the Mac and Vulkan:
 - **CUDA: our kernels, or cuBLAS?** *Decided 2026-12-31:* cuBLAS, and MPS on the Mac; our own kernels only
   where the vendor library has none, and for fused kernels. See
   [What we write and what we wrap](#what-we-write-and-what-we-wrap).
-- **Automatic movement in the default mode:** this plan makes it the default, with the explicit mode
-  (throw instead of move) as an option for debugging. The opposite default would be safer for performance
-  but would make every program carry `.to()` calls.
+- **The CPU's gemm: ours, or the system BLAS?** *Decided 2026-12-31:* the system BLAS (Accelerate, OpenBLAS)
+  by default, by the same rule: ours was 8–12× slower than Accelerate, which uses the M3's matrix unit
+  ([`BENCHMARKS.md`](BENCHMARKS.md)). Our OpenMP kernel runs when a call sets `threads` or `simd`, and where the
+  build has no BLAS. `dot` keeps ours: it is memory-bound, and Accelerate's single-threaded `sdot` was slower.
+- **Explicit movement (decided 2026-12-31):** every program carries its `.to()` calls, as in PyTorch, and in
+  exchange no op moves data behind the program's back. Automatic movement was the earlier default.
 - **What a tuning entry is keyed by:** exact user parameters, or size buckets (e.g. n rounded to powers of
   two)? Exact is simpler and never wrong, but an ML program with variable batch sizes would fill the file.
   This plan starts exact; buckets can come later.

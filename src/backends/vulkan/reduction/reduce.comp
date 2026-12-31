@@ -1,0 +1,73 @@
+#version 450
+// The f32 reductions (src/backends/gpu.cpp, gpu_reduce_body, has the same algorithm for Metal and CUDA):
+// one thread per output for short runs (mode 0), else one workgroup per output or piece of one, reduced
+// as a tree in shared memory. OP: 0 sum, 1 prod, 2 max, 3 min, 4 sum of squares; NaN wins in max and min.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const int OP = 0;
+
+layout(std430, binding = 0) readonly buffer X { float x_[]; };
+layout(std430, binding = 1) buffer Out { float out_[]; };
+layout(push_constant) uniform Params {
+    uint outputs, rank, x_off, n, stride, per_group, groups_per_out, mode;
+    float scale;
+    uint shape[6], x_str[6];
+} p;
+
+shared float partial[1024];
+
+float combine(float a, float b) {
+    if (OP == 1) return a * b;
+    if (OP == 2) return isnan(a) ? a : (isnan(b) || b > a) ? b : a;
+    if (OP == 3) return isnan(a) ? a : (isnan(b) || b < a) ? b : a;
+    return a + b;
+}
+
+uint base_of(uint o) {
+    uint base = p.x_off, rest = o;
+    for (int d = int(p.rank) - 1; d >= 0; --d) {
+        base += (rest % p.shape[d]) * p.x_str[d];
+        rest /= p.shape[d];
+    }
+    return base;
+}
+
+void main() {
+    const float identity = OP == 1 ? 1.0 : OP == 2 ? uintBitsToFloat(0xff800000u) : OP == 3 ? uintBitsToFloat(0x7f800000u) : 0.0;
+    const uint lid = gl_LocalInvocationID.x, block = gl_WorkGroupSize.x;
+    if (p.mode == 0u) {
+        const uint nthreads = gl_NumWorkGroups.x * block;
+        for (uint o = gl_GlobalInvocationID.x; o < p.outputs; o += nthreads) {
+            uint at = base_of(o);
+            float acc = identity;
+            for (uint j = 0u; j < p.n; ++j, at += p.stride) {
+                const float v = x_[at];
+                acc = combine(acc, OP == 4 ? v * v : v);
+            }
+            out_[o] = acc * p.scale;
+        }
+        return;
+    }
+    const uint total = p.outputs * p.groups_per_out;
+    for (uint g = gl_WorkGroupID.x; g < total; g += gl_NumWorkGroups.x) {
+        const uint o = g / p.groups_per_out, piece = g % p.groups_per_out;
+        const uint base = base_of(o);
+        const uint first = piece * p.per_group, last = min(p.n, first + p.per_group);
+        float acc = identity;
+        for (uint j = first + lid; j < last; j += block) {
+            const float v = x_[base + j * p.stride];
+            acc = combine(acc, OP == 4 ? v * v : v);
+        }
+        partial[lid] = acc;
+        barrier();
+        for (uint s = block / 2u; s > 0u; s /= 2u) {
+            if (lid < s) {
+                partial[lid] = combine(partial[lid], partial[lid + s]);
+            }
+            barrier();
+        }
+        if (lid == 0u) {
+            out_[g] = partial[0] * p.scale;
+        }
+        barrier();
+    }
+}

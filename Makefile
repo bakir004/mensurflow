@@ -38,6 +38,7 @@ ifeq (.py,$(suffix $(RUN_FILE)))
 	@uv run client/$(PROGRAM).py $(ARGS)
 else
 	@test -f client/$(PROGRAM).cpp || { echo "no client/$(PROGRAM).cpp"; exit 1; }
+	@cmake $(BUILD) >/dev/null # picks up programs added to client/CMakeLists.txt
 	@grep -qw "$(PROGRAM)" client/CMakeLists.txt || { echo "client/$(PROGRAM).cpp is not in the build yet: it calls library functions that don't exist (see client/CMakeLists.txt)"; exit 1; }
 	@cmake --build $(BUILD) -j $(JOBS) --target client_$(PROGRAM)
 	@./$(BUILD)/client/$(PROGRAM) $(ARGS)

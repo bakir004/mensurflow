@@ -20,14 +20,14 @@ int main(int argc, char** argv) {
     // gemv computes alpha·op(A)·x + beta·y; with y = noise and beta = 1 this is X·w_true + noise.
     Tensor y = mf::gemv(x, w_true, &noise, {.beta = 1});
 
-    Tensor w = mf::zeros({d});
+    Tensor w = mf::to(mf::zeros({d}), client::device());
     for (int i = 0; i < steps; ++i) {
         Tensor r = mf::gemv(x, w, &y, {.beta = -1});                        // r = X·w − y
-        w = mf::gemv(x, r, &w, {.alpha = -step_size, .beta = 1, .trans = true}); // w −= step·Xᵀr
+        w = mf::gemv(x, r, &w, {.alpha = -step_size, .beta = 1, .trans_a = true}); // w −= step·Xᵀr
     }
 
     Tensor r = mf::gemv(x, w, &y, {.beta = -1});
-    const float loss = mf::dot(r, r).item() / float(n);
+    const float loss = mf::item(mf::dot(r, r)) / float(n);
 
     client::report("linear_regression", {
                                             {"loss", {loss}},

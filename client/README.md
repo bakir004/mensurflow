@@ -20,14 +20,22 @@ They serve three purposes:
 | `mlp_forward` | softmax(relu(X·W1 + b1)·W2 + b2) | `gemm`, plus `relu` and `softmax` |
 | `attention` | softmax(Q·Kᵀ/√d)·V over 4 heads | `gemm_strided_batched`, plus `softmax` |
 | `control` | the low layer: one call on every device, forced tiles, an invalid tile, a tuned call, work kept on the CPU, the counters | `gemm`, `dot`, `nrm2` |
+| `blas_bench` | `dot`, `matmul` and three `gemm` variants (trans_b, trans_a, alpha with a bias row) on the CPU at several sizes, over every thread count with SIMD off and on; marks the best setting. `--op`, `--sizes`, `--threads`, `--runs`. C++ only | `dot`, `matmul`, `gemm` |
+| `autotune` | auto-tuning from a program's side: `matmul_device()` says where to move the data, the program declares its tuning file (`mensurflow_tuning.txt`, or `--tuning-file`), the calls name no kernel parameters, and `--autotune` makes the first call of each size search every device and write the file; a later run reads it | `configure_tuning`, `matmul_device`, `matmul`, `--autotune` |
+| `data_movement` | moving data explicitly: a GPU op with host inputs is rejected with the fix, `to()` uploads twice, a loop of `a = a + a·w` prints `a` each step (one download per print, no upload), and `to(a, cpu())` brings it home; the transfers after each step. Also in Python | `to`, `gemm`, `dot`, `to_vector`, `device_stats` |
+| `gpu_runtime` | two programs of matmuls on every GPU, a chain and independent branches, five ways: every result copied back to the host, results kept on the GPU but each op waited for, ops streamed with one wait at the end, streamed with the scheduler, and that with buffer reuse; time, uploads, downloads, submissions, waits, barriers, new and reused buffers and peak GPU memory of each. `--n`, `--layers`, `--branches`, `--runs`, `--device`. C++ only | `matmul`, `to`, `synchronize`, `configure`, `device_stats` |
+| `schedule_bench` | the scheduler off and on, like the original library's benchmark: five programs (chain, wide, heads, attention, tree) at n = 64–512, alternating rounds; wall time, GPU time (timestamps), barriers, same result. `--sizes`, `--rounds`, `--iterations`, `--device`, `--markdown <file>`. Vulkan only. C++ only | `matmul`, `gemm`, `to`, `configure`, `synchronize`, `device_stats` |
+| `bench` + `bench.py` | ours against PyTorch: the same kernels (`dot`, `matmul`, three `gemm` forms) and programs (`linear_stack`, `attention`, `matrix_power`) on identical inputs, timed the same way (median of synchronized calls), with peak device memory and a checksum. `bench_report.py` tunes every device first, runs both sides and writes [`docs/BENCHMARKS.md`](../docs/BENCHMARKS.md) | `dot`, `matmul`, `gemm`, `to`, `synchronize`, `device_stats` |
+| `blas_errors` | `dot`, `matmul` and `gemm` called wrongly, one mistake at a time (shapes, transposes, C, beta, devices, kernel parameters), with the message each one gets. C++ only | none: every call is rejected by the checks |
 | `devices` | the devices this machine and build can run on, best first, and the default (`--device` changes it). C++ only: it has no result to compare | none |
 
 `control.py` shows how close PyTorch gets to each step, and says where it has no equivalent: there are no
 per-call tiles, and autotuning (TunableOp) is CUDA-only and process-wide. Its results still match, because
 the "how" never changes the result.
 
-`relu` and `softmax` are the only operations outside the 11 BLAS kernels. They are needed for any real
-network.
+`relu` and `softmax` are the only operations outside BLAS that the examples use. The library has the rest
+of a network too (normalization, losses, convolutions, recurrent cells, attention, optimizers): the README
+lists them.
 
 ## Running them
 
@@ -103,73 +111,36 @@ need.
 
 CMake picks up new `.cpp` files on its own.
 
-## The API these examples assume
+## The API these examples use
 
-This is the specification for `include/mensurflow.hpp`. The header gains each part when its folder in `src/`
-is written; today it has only the tensor functions (`src/tensor/`):
+The API is written: [`include/mensurflow.hpp`](../include/mensurflow.hpp) includes one header per group, and
+each header comments every function it declares. The examples use these parts:
 
-```cpp
-namespace mensurflow {
-// Setup and devices
-void        init(int argc, char** argv);          // reads --device and --mf-autotune
-Device      default_device();                     // from --device, else the best available
-std::string name(Device);                         // "cpu", "cuda:0", "metal:0", "vulkan:0"
+- **Setup and devices** (`device.hpp`): `init(argc, argv)` reads `--device`, `--autotune` and
+  `--tuning-file`; `default_device`, `list_devices`, `best_device`, `cpu()`, `gpu(n)`, `name`; `device_stats`
+  counts what the library did on a device on its own (uploads, downloads, allocations, reuses, barriers).
+- **Tensors** (`tensor.hpp`): `tensor(values, shape)` and `zeros` on the host, `to(t, device)` (the only
+  function that moves values), and the free functions `item(t)` and `to_vector(t)`, which read values back.
+- **BLAS** (`blas/*.hpp`): `dot`, `nrm2`, `asum`, `scal`, `matvec`, `gemv`, `ger`, `matmul`, `gemm`,
+  `gemm_strided_batched`. The "what" (`GemmParams`: alpha, beta, `trans_a`, `trans_b`) decides the result.
+- **Outside BLAS:** `relu` (`elementwise.hpp`) and `softmax` (`reduction.hpp`).
 
-// Tensors
-Tensor tensor(std::vector<float> data, Shape shape);   // on the host; moves to a device when used there
-Tensor zeros(Shape shape);
-float  Tensor::item() const;                           // a 0-d tensor's value, brought to the host
-std::vector<float> to_vector(const Tensor&);           // every value, brought to the host
-
-std::vector<Device> list_devices();
-Device best_device();                             // cuda, then metal, then vulkan, then cpu
-Device cpu();  Device cuda(int index);  Device metal(int index);  Device vulkan(int index);
-
-// "What": user parameters, which decide the result.
-struct GemvParams { float alpha = 1, beta = 0; bool trans = false; };
-struct GemmParams { float alpha = 1, beta = 0; bool trans_a = false, trans_b = false; };
-
-// "How": kernel parameters, which decide only the speed. 0 or empty means "the library decides":
-// the tuning file first, then the kernel's defaults. Values outside the kernel's list throw, naming the
-// allowed values.
-struct Kernel       { Device device = {}; bool autotune = false; };
-struct VectorKernel { Device device = {}; bool autotune = false; int block = 0, items = 0; };  // levels 1-2
-struct GemmTiles    { int bm = 0, bn = 0, bk = 0, tm = 0, tn = 0, threads = 0; };
-struct GemmKernel   { Device device = {}; bool autotune = false; GemmTiles tiles = {}; };     // level 3
-
-// BLAS (the 11 kernels of the final plan). The "how" is always the last argument.
-Tensor dot(const Tensor& x, const Tensor& y, VectorKernel = {});     // 0-d results stay on the device
-Tensor nrm2(const Tensor& x, VectorKernel = {});
-Tensor asum(const Tensor& x, VectorKernel = {});
-Tensor scal(float alpha, const Tensor& x, VectorKernel = {});
-Tensor copy(const Tensor& x, VectorKernel = {});
-Tensor matvec(const Tensor& a, const Tensor& x, VectorKernel = {});
-Tensor gemv(const Tensor& a, const Tensor& x, const Tensor* y = nullptr, GemvParams = {}, VectorKernel = {});
-Tensor ger(float alpha, const Tensor& x, const Tensor& y, const Tensor* a = nullptr, VectorKernel = {});
-Tensor matmul(const Tensor& a, const Tensor& b, GemmKernel = {});
-Tensor gemm(const Tensor& a, const Tensor& b, const Tensor* c = nullptr, GemmParams = {}, GemmKernel = {});  // c may be [n]
-Tensor gemm_strided_batched(const Tensor& a, const Tensor& b, const Tensor* c = nullptr, GemmParams = {},
-                            GemmKernel = {});
-
-// Outside BLAS, needed by the examples
-Tensor relu(const Tensor& x, Kernel = {});
-Tensor softmax(const Tensor& x, int axis, Kernel = {});
-
-// What the library did on its own
-struct Stats { int64_t uploads, readbacks, allocations, barriers; };
-Stats stats();
-}
-```
+The "how" is always the last argument: a struct per op with the device, `autotune` and only the parameters
+its kernel has (`DotKernel`: threads, simd, block, items; `GemmKernel`: threads, simd, tiles). Every other op
+takes a `Kernel` (device, autotune, threads and simd on the CPU, block and items on our GPU kernels), and is
+tuned under its own name like dot and gemm. 0 or empty means the library decides. A value outside the op's
+list, or one its kernels do not have, throws, naming the allowed values.
 
 **Precedence:**
-- **Device:** `kernel.device`, then the tuning file's choice, then the device holding the inputs, then
-  `best_device()`.
-- **Kernel parameters:** set fields, then the tuning file, then the defaults.
+- **Device:** `Device{}` is auto. The call's `.device`, then the default device (`--device`), then the
+  tuning file's choice, then the device holding the inputs, then `best_device()`. With kernel parameters
+  fixed by hand, auto only picks devices whose kernel has them.
+- **Kernel parameters:** set fields, then the tuning file (if the program declared one), then the defaults.
 
-`GemmTiles` means the same thing on every backend:
-- **GPU:** `bm × bn` is a workgroup's tile of C, `bk` the depth step, and `tm × tn` each thread's tile in
-  registers.
-- **CPU:** they are the packed GEMM's `mc × nc`, `kc` and the micro-kernel's `mr × nr`.
+`GemmTiles` exists only on Vulkan: `bm × bn` is a workgroup's tile of C, `bk` the depth step, and `tm × tn`
+each thread's tile in registers. The CPU kernel has no tiles (`threads` and `simd` only), and cuBLAS and MPS
+choose their own.
 
-Every operation returns a new tensor; nothing is changed in place. Inputs are moved to the device the
-operation runs on automatically, once ([`FINAL_PLAN.md`](../docs/FINAL_PLAN.md), 2.1).
+Every operation returns a new tensor; nothing is changed in place. Ops never move their inputs: a call on a
+GPU with an input on the host is rejected with the fix, so the examples put their data where they run with
+`to()` ([`FINAL_PLAN.md`](../docs/FINAL_PLAN.md), 2.1).

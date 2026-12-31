@@ -1,5 +1,7 @@
 #include "backend.hpp"
 
+#include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -14,7 +16,7 @@
 
 namespace mensurflow {
 
-std::string cpu_name() {
+static std::string read_cpu_name() {
 #if defined(__APPLE__)
     char text[256] = {};
     size_t size = sizeof(text);
@@ -43,9 +45,34 @@ std::string cpu_name() {
     return "CPU";
 }
 
-int cpu_threads() {
-    const unsigned threads = std::thread::hardware_concurrency(); // 0 when unknown
-    return threads == 0 ? 1 : int(threads);
+// Both are asked on every op (the parameter lists, the tuning file's machine name), and both ask the OS
+// (a sysctl each on macOS), so they are read once: the hardware does not change while the program runs.
+std::string cpu_name() {
+    static const std::string name = read_cpu_name();
+    return name;
 }
+
+int cpu_threads() {
+    static const int threads = [] {
+        const unsigned found = std::thread::hardware_concurrency(); // 0 when unknown
+        return found == 0 ? 1 : int(found);
+    }();
+    return threads;
+}
+
+int cpu_default_threads(int64_t work, int64_t per_thread) {
+    return int(std::clamp<int64_t>(work / per_thread, 1, cpu_threads()));
+}
+
+int threads_for(const Kernel& how, int64_t work, int64_t per_thread) {
+    if (how.threads < 0 || how.threads > cpu_threads()) {
+        throw std::invalid_argument("mensurflow: threads = " + std::to_string(how.threads) +
+                                    " is not allowed; allowed values: 1 to " + std::to_string(cpu_threads()) +
+                                    " (or 0: the library chooses)");
+    }
+    return how.threads > 0 ? how.threads : cpu_default_threads(work, per_thread);
+}
+
+bool simd_for(const Kernel& how) { return how.simd != Toggle::off; }
 
 } // namespace mensurflow

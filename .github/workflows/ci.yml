@@ -38,6 +38,17 @@ jobs:
             echo "skip_tests=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Apple's clang has no OpenMP of its own; Linux (GCC) and Windows (MSVC) ship one.
+      - name: Install OpenMP (macOS)
+        if: steps.changes.outputs.skip_tests != 'true' && runner.os == 'macOS'
+        run: brew install libomp
+
+      # The CPU's default gemm runs on the system BLAS when there is one: Accelerate on macOS, OpenBLAS here.
+      # Windows has none, so it tests our own kernel as the default.
+      - name: Install OpenBLAS (Linux)
+        if: steps.changes.outputs.skip_tests != 'true' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+
       - name: Configure
         if: steps.changes.outputs.skip_tests != 'true'
         run: >

@@ -1,0 +1,131 @@
+// The elementwise ops, one line each: a fixed code, the name, the dtypes it takes, and its value as one
+// expression. This file is included four times with different macros, so every op is written once:
+//   src/ops/elementwise/        the controllers (kinds, names, codes)
+//   src/backends/cpu/           the CPU loop, with `T` the element type
+//   src/backends/vulkan/        the GLSL shader (glslc #includes this file)
+//   src/backends/metal, cuda/   the MSL and CUDA sources, built from the expression text at run time
+// So an expression uses only what C++, GLSL, MSL and CUDA all read the same way: arithmetic, comparisons,
+// ?:, T(...) casts, float literals with f, and the mf_* functions each backend defines in its prelude.
+// x (and y) are the inputs; a and b are the op's float parameters (a slope, bounds).
+//
+// Kinds: F   f32 in, f32 out (math)              N   f32, i32 or i64 in, the same out (arithmetic)
+//        I   i32 or i64 in, the same out (bits)  P   any dtype in, bool out (comparisons, logic)
+//        FP  f32 in, bool out (isnan)           A   any dtype in, the same out (copies)
+// The GPU kernels run F, N and A ops on f32; the others are CPU only.
+
+#ifndef MF_UNARY
+#define MF_UNARY(code, name, kind, expression)
+#endif
+#ifndef MF_BINARY
+#define MF_BINARY(code, name, kind, expression)
+#endif
+
+// ---- unary: x ----
+MF_UNARY(1, neg, N, -x)
+MF_UNARY(2, abs, N, mf_abs(x))
+MF_UNARY(3, sign, N, x > T(0) ? T(1) : (x < T(0) ? T(-1) : x))
+MF_UNARY(4, square, N, x * x)
+MF_UNARY(5, relu, N, x < T(0) ? T(0) : x)
+MF_UNARY(6, clamp, N, x < T(a) ? T(a) : (x > T(b) ? T(b) : x))
+MF_UNARY(7, copy, A, x)
+MF_UNARY(8, fill, A, T(a)) // ignores x: a constant, for pad on a GPU
+MF_UNARY(9, finite_or_zero, F, mf_finite_or_zero(x)) // internal: a max of +-inf or NaN as 0 (logsumexp)
+MF_UNARY(10, reciprocal, F, 1.0f / x)
+MF_UNARY(11, sqrt, F, mf_sqrt(x))
+MF_UNARY(12, rsqrt, F, 1.0f / mf_sqrt(x))
+MF_UNARY(13, exp, F, mf_exp(x))
+MF_UNARY(14, expm1, F, mf_expm1(x))
+MF_UNARY(15, log, F, mf_log(x))
+MF_UNARY(16, log1p, F, mf_log1p(x))
+MF_UNARY(17, log2, F, mf_log2(x))
+MF_UNARY(18, log10, F, mf_log10(x))
+MF_UNARY(19, sin, F, mf_sin(x))
+MF_UNARY(20, cos, F, mf_cos(x))
+MF_UNARY(21, tan, F, mf_tan(x))
+MF_UNARY(22, asin, F, mf_asin(x))
+MF_UNARY(23, acos, F, mf_acos(x))
+MF_UNARY(24, atan, F, mf_atan(x))
+MF_UNARY(25, sinh, F, mf_sinh(x))
+MF_UNARY(26, cosh, F, mf_cosh(x))
+MF_UNARY(27, tanh, F, mf_tanh(x))
+MF_UNARY(28, asinh, F, mf_asinh(x))
+MF_UNARY(29, acosh, F, mf_acosh(x))
+MF_UNARY(30, atanh, F, mf_atanh(x))
+MF_UNARY(31, erf, F, mf_erf(x))
+MF_UNARY(32, floor, F, mf_floor(x))
+MF_UNARY(33, ceil, F, mf_ceil(x))
+MF_UNARY(34, trunc, F, mf_trunc(x))
+MF_UNARY(35, round, F, mf_rint(x))
+MF_UNARY(37, pow_scalar, F, mf_pow(x, a)) // internal: x^a (norm)
+// internal, the losses of a difference x = input - target: Huber with delta a, smooth L1 with beta a
+MF_UNARY(38, huber, F, mf_abs(x) < a ? 0.5f * x * x : a * (mf_abs(x) - 0.5f * a))
+MF_UNARY(39, smooth_l1, F, mf_abs(x) < a ? 0.5f * x * x / a : mf_abs(x) - 0.5f * a)
+MF_UNARY(36, affine, F, a * x + b)
+// activations
+MF_UNARY(40, sigmoid, F, mf_sigmoid(x))
+MF_UNARY(41, relu6, F, x < 0.0f ? 0.0f : (x > 6.0f ? 6.0f : x))
+MF_UNARY(42, leaky_relu, F, x > 0.0f ? x : a * x)
+MF_UNARY(43, elu, F, x > 0.0f ? x : a * mf_expm1(x))
+MF_UNARY(44, selu, F, 1.0507009873554805f * (x > 0.0f ? x : 1.6732632423543772f * mf_expm1(x)))
+MF_UNARY(45, celu, F, x > 0.0f ? x : a * mf_expm1(x / a))
+// gelu: a = 0 exact (erf), a = 1 the tanh approximation. Beyond +-20 the result is x or -0 in f32,
+// which also gives the limits at +-infinity instead of inf * 0.
+MF_UNARY(46, gelu, F,
+         x > 20.0f ? x
+                   : (x < -20.0f ? -0.0f
+                                 : (a != 0.0f ? 0.5f * x * (1.0f + mf_tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))
+                                              : 0.5f * x * (1.0f + mf_erf(x * 0.7071067811865476f)))))
+MF_UNARY(47, silu, F, x < -1e30f ? -0.0f : x * mf_sigmoid(x))
+MF_UNARY(48, mish, F, x < -1e30f ? -0.0f : x * mf_tanh(x > 20.0f ? x : mf_log1p(mf_exp(x))))
+MF_UNARY(49, softplus, F, a * x > b ? x : mf_log1p(mf_exp(a * x)) / a)
+MF_UNARY(50, softsign, F, x / (1.0f + mf_abs(x)))
+MF_UNARY(51, hardsigmoid, F, x <= -3.0f ? 0.0f : (x >= 3.0f ? 1.0f : x / 6.0f + 0.5f))
+MF_UNARY(52, hardswish, F, x <= -3.0f ? 0.0f : (x >= 3.0f ? x : x * (x + 3.0f) / 6.0f))
+MF_UNARY(53, hardtanh, F, x < a ? a : (x > b ? b : x))
+MF_UNARY(54, hardshrink, F, (x > a || x < -a) ? x : 0.0f)
+MF_UNARY(55, softshrink, F, x > a ? x - a : (x < -a ? x + a : 0.0f))
+MF_UNARY(56, thresholded_relu, F, x > a ? x : 0.0f)
+MF_UNARY(57, squared_relu, F, x > 0.0f ? x * x : 0.0f)
+// CPU only
+MF_UNARY(70, isnan, FP, mf_isnan(x))
+MF_UNARY(71, isinf, FP, mf_isinf(x))
+MF_UNARY(72, logical_not, P, x == T(0))
+MF_UNARY(73, bitwise_not, I, ~x)
+
+// ---- binary: x op y, broadcast ----
+MF_BINARY(101, add, N, x + y)
+MF_BINARY(102, sub, N, x - y)
+MF_BINARY(103, mul, N, x * y)
+MF_BINARY(104, div, N, mf_div(x, y))
+MF_BINARY(105, maximum, N, mf_maximum(x, y))
+MF_BINARY(106, minimum, N, mf_minimum(x, y))
+MF_BINARY(107, remainder, N, mf_remainder(x, y))
+MF_BINARY(108, fmod, N, mf_fmod(x, y))
+MF_BINARY(109, floor_div, N, mf_floor_div(x, y))
+MF_BINARY(110, pow, F, mf_pow(x, y))
+MF_BINARY(111, atan2, F, mf_atan2(x, y))
+MF_BINARY(112, axpby, F, a * x + b * y)
+MF_BINARY(113, prelu, F, x > 0.0f ? x : y * x)
+// internal, losses: binary cross-entropy of logits x against targets y (stable: no log of a rounded 0), and
+// KL divergence terms of log-probabilities x against probabilities y (0 where y is 0) or log-probabilities y
+MF_BINARY(114, bce_logits, F, mf_maximum(x, 0.0f) - x * y + mf_log1p(mf_exp(-mf_abs(x))))
+MF_BINARY(115, kl_div, F, y == 0.0f ? 0.0f : y * (mf_log(y) - x))
+MF_BINARY(116, kl_div_log, F, mf_exp(y) * (y - x))
+// CPU only
+MF_BINARY(130, eq, P, x == y)
+MF_BINARY(131, ne, P, x != y)
+MF_BINARY(132, lt, P, x < y)
+MF_BINARY(133, le, P, x <= y)
+MF_BINARY(134, gt, P, x > y)
+MF_BINARY(135, ge, P, x >= y)
+MF_BINARY(136, logical_and, P, (x != T(0)) && (y != T(0)))
+MF_BINARY(137, logical_or, P, (x != T(0)) || (y != T(0)))
+MF_BINARY(138, logical_xor, P, (x != T(0)) != (y != T(0)))
+MF_BINARY(139, bitwise_and, I, x & y)
+MF_BINARY(140, bitwise_or, I, x | y)
+MF_BINARY(141, bitwise_xor, I, x ^ y)
+MF_BINARY(142, shift_left, I, mf_shift_left(x, y))
+MF_BINARY(143, shift_right, I, mf_shift_right(x, y))
+
+#undef MF_UNARY
+#undef MF_BINARY

@@ -1,6 +1,18 @@
 # One executable per example program (client/<name>.cpp -> <bin>/client/<name>). A program is listed
 # here once every library function it calls exists; the rest are specifications until then.
 set(client_programs
+    attention
+    control
+    linear_regression
+    mlp_forward
+    power_iteration
+    bench
+    blas_bench
+    autotune
+    blas_errors
+    data_movement
+    gpu_runtime
+    schedule_bench
     devices)
 
 foreach(name IN LISTS client_programs)

@@ -5,7 +5,7 @@ nearest equivalent and says where there is none:
 
 | control.cpp                          | PyTorch                                                    |
 |--------------------------------------|------------------------------------------------------------|
-| {.device = dev} on one call          | move the inputs: the device follows the tensors            |
+| mf::to(a, dev), then the call        | a.to(dev): the same rule, ops run where their inputs are   |
 | {.tiles = {...}}                     | none for torch ops; it needs a hand-written Triton kernel  |
 | an invalid tile fails with the list  | none                                                       |
 | {.autotune = true} on one call       | TunableOp on CUDA/ROCm (a process-wide switch, not per call)|
@@ -36,7 +36,8 @@ dev = client.device()
 
 n = 512
 rng = client.Rng(5)
-# Created on the host, like client::random_tensor; each step moves them where it runs.
+# Created on the host; each step moves them where it runs. (control.cpp gets them on its device from
+# client::random_tensor and moves them on from there: the same moves, counted from a different start.)
 cpu = torch.device("cpu")
 a = client.random_tensor(rng, (n, n), cpu)
 b = client.random_tensor(rng, (n, n), cpu)

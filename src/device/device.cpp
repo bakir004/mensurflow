@@ -1,5 +1,7 @@
 #include "device.hpp"
 
+#include <mensurflow/tuning.hpp>
+
 #include "backends/cpu/backend.hpp"
 #include "backends/cuda/backend.hpp"
 #if MENSURFLOW_HAS_METAL
@@ -16,21 +18,24 @@
 #include <dlfcn.h>
 #endif
 
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 namespace mensurflow {
 
+Device auto_device() { return {}; }
 Device cpu() { return {.kind = DeviceKind::cpu, .index = 0}; }
 Device cuda(int index) { return {.kind = DeviceKind::cuda, .index = index}; }
+
 Device metal(int index) { return {.kind = DeviceKind::metal, .index = index}; }
 Device vulkan(int index) { return {.kind = DeviceKind::vulkan, .index = index}; }
 
 static const char* kind_name(DeviceKind kind) {
     switch (kind) {
-    case DeviceKind::none:
-        return "none";
+    case DeviceKind::automatic:
+        return "auto";
     case DeviceKind::cuda:
         return "cuda";
     case DeviceKind::metal:
@@ -44,10 +49,28 @@ static const char* kind_name(DeviceKind kind) {
 }
 
 std::string name(Device device) {
-    if (device.kind == DeviceKind::none || device.kind == DeviceKind::cpu) {
-        return kind_name(device.kind); // there is only one CPU device, so no index
+    if (device.kind == DeviceKind::automatic || device.kind == DeviceKind::cpu) {
+        return kind_name(device.kind); // auto and cpu have no index
     }
     return std::string(kind_name(device.kind)) + ":" + std::to_string(device.index);
+}
+
+Device gpu(int index) {
+    std::vector<Device> gpus;
+    for (Device d : list_devices()) { // best first: cuda, metal, vulkan, cpu
+        if (d.kind != DeviceKind::cpu) {
+            gpus.push_back(d);
+        }
+    }
+    if (index >= 0 && index < int(gpus.size())) {
+        return gpus[size_t(index)];
+    }
+    std::string listed;
+    for (size_t i = 0; i < gpus.size(); ++i) {
+        listed += (i ? ", " : "") + std::string("gpu(") + std::to_string(i) + ") = " + name(gpus[i]);
+    }
+    throw std::invalid_argument("mensurflow: gpu(" + std::to_string(index) + "): " +
+                                (gpus.empty() ? std::string("this machine has no GPU") : "this machine has " + listed));
 }
 
 Device parse_device(const std::string& text) {
@@ -71,8 +94,14 @@ Device parse_device(const std::string& text) {
     if (kind == "cpu" && index == 0) {
         return cpu();
     }
+    if (kind == "gpu") {
+        return gpu(index);
+    }
+    if (kind == "auto" && colon == std::string::npos) {
+        return auto_device();
+    }
     throw std::invalid_argument("mensurflow: unknown device \"" + text +
-                                "\"; expected cpu, cuda[:i], metal[:i] or vulkan[:i]");
+                                "\"; expected auto, cpu, gpu[:i], cuda[:i], metal[:i] or vulkan[:i]");
 }
 
 void* open_library(std::initializer_list<const char*> names) {
@@ -103,7 +132,7 @@ void* find_symbol(void* library, const char* name) {
 static const std::vector<std::string>& detected(DeviceKind kind) {
     static const std::vector<std::string> nothing;
     switch (kind) {
-    case DeviceKind::none:
+    case DeviceKind::automatic:
         return nothing;
     case DeviceKind::cuda: {
         static const std::vector<std::string> names = cuda_detect();
@@ -147,7 +176,7 @@ std::vector<Device> list_devices() {
 }
 
 bool is_available(Device device) {
-    return device.kind != DeviceKind::none && device.index >= 0 &&
+    return device.kind != DeviceKind::automatic && device.index >= 0 &&
            device.index < device_count(device.kind);
 }
 
@@ -164,13 +193,13 @@ std::string description(Device device) {
 
 Device best_device() { return list_devices().front(); } // the CPU is always there
 
-// Not set (kind none) until set_default_device() or init() sets it.
+// Auto until set_default_device() or init() sets it.
 static Device chosen_default = {};
 
-Device default_device() { return chosen_default.kind == DeviceKind::none ? best_device() : chosen_default; }
+Device default_device() { return chosen_default; }
 
 void set_default_device(Device device) {
-    if (!is_available(device)) {
+    if (device.kind != DeviceKind::automatic && !is_available(device)) {
         std::string available;
         for (Device d : list_devices()) {
             available += (available.empty() ? "" : ", ") + name(d);
@@ -192,6 +221,39 @@ void init(int argc, char** argv) {
             set_default_device(parse_device(argv[++i]));
         } else if (arg.rfind(flag + "=", 0) == 0) {
             set_default_device(parse_device(arg.substr(flag.size() + 1)));
+        } else if (arg == "--autotune") {
+            TuneOptions options = tuning_options();
+            options.autotune = true;
+            configure_tuning(options);
+        } else if ((arg == "--tune-method" || arg == "--tune-runs" || arg == "--tune-points" || arg == "--tune-seconds" ||
+                    arg == "--tuning-file") &&
+                   i + 1 < argc) {
+            TuneOptions options = tuning_options();
+            const std::string value = argv[++i];
+            if (arg == "--tune-method") {
+                const char* names[] = {"systematic", "random", "genetic", "annealing"};
+                int found = -1;
+                for (int m = 0; m < 4; ++m) {
+                    found = value == names[m] ? m : found;
+                }
+                if (found < 0) {
+                    throw std::invalid_argument("mensurflow: --tune-method is systematic, random, genetic or annealing, not " + value);
+                }
+                options.method = TuneMethod(found);
+            } else if (arg == "--tune-runs") {
+                options.runs_per_point = std::max(1, std::stoi(value));
+            } else if (arg == "--tune-points") {
+                options.max_points = std::stoi(value);
+            } else if (arg == "--tune-seconds") {
+                options.max_seconds = std::stod(value);
+            } else {
+                options.file = value;
+            }
+            configure_tuning(options);
+        } else if (arg == "--no-schedule" || arg == "--no-reuse") {
+            DeviceOptions options = device_options(auto_device());
+            (arg == "--no-schedule" ? options.schedule : options.reuse_buffers) = false;
+            configure(auto_device(), options);
         }
     }
 }

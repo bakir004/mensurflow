@@ -1,0 +1,193 @@
+#version 450
+// out = alpha·op(A)·op(B) + beta·C, with op() already folded into the strides by the host.
+//
+// Shared-memory tiling with a register micro-tile per thread:
+//   - A workgroup computes one BM × BN tile of out. It walks k in steps of BK, multiplying a BM × BK slice of
+//     A by a BK × BN slice of B, both in shared memory.
+//   - Double buffering: there are two copies of each slice. While the threads multiply the current one, the
+//     loads of the next one from global memory are already in flight (into registers), and are stored into
+//     the other copy afterwards. So one barrier per step, and global latency hides behind the arithmetic.
+//   - Loads go in groups of 4 consecutive elements along the slice's contiguous direction (k for A, n for
+//     B). When the host has checked that the rows are contiguous and 16-byte aligned (VEC_A, VEC_B), a group
+//     is one vec4 load; otherwise four bounds-checked scalar loads through the strides.
+//   - Each of the (BM/TM)·(BN/TN) threads keeps TM × TN results in registers. When TM and TN are multiples
+//     of 4 (BLOCKED), thread (tr, tc) owns a block: rows tr·TM .. +TM and columns tc·TN .. +TN, which it reads
+//     from shared memory as TM/4 + TN/4 vec4s per step of k. Otherwise it owns rows tr, tr + RT, ... and
+//     columns tc, tc + CT, ... (interleaved), so neighbouring threads read neighbouring words, one at a time.
+//   - The A slice is stored transposed with 4 words of padding per row (AS = BM + 4: rows stay 16-byte
+//     aligned), so the stores, where neighbouring threads walk k, do not hit one shared-memory bank repeatedly.
+// The tiles are specialization constants: one pipeline per configuration, and the driver sees them as
+// constants, so it unrolls the inner loops and keeps acc[] in registers. Every load and store is
+// bounds-checked, so any m, n, k works (k = 0 too: out = beta·C), unless ALIGNED says no tile crosses an
+// edge; the checks then fold away. BK and BN must be multiples of 4.
+layout(local_size_x_id = 0) in; // (BM/TM)·(BN/TN)
+layout(constant_id = 1) const uint BM = 64;
+layout(constant_id = 2) const uint BN = 64;
+layout(constant_id = 3) const uint BK = 16;
+layout(constant_id = 4) const uint TM = 4;
+layout(constant_id = 5) const uint TN = 4;
+layout(constant_id = 6) const bool VEC_A = false; // op(A) rows contiguous, offset, row stride and k multiples of 4
+layout(constant_id = 7) const bool VEC_B = false; // op(B) rows contiguous, offset, row stride and n multiples of 4
+layout(constant_id = 8) const bool ALIGNED = false; // m, n and k multiples of BM, BN and BK: no bounds checks
+
+// A and B are each bound once and read through two views: scalars, or vec4s when VEC_A / VEC_B.
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 1) readonly buffer B4 { vec4 b4[]; };
+layout(std430, binding = 2) writeonly buffer Out { float c[]; };
+layout(std430, binding = 3) readonly buffer C { float initial[]; };
+
+layout(push_constant) uniform Params {
+    uint m, n, k;
+    uint a_off, a_row, a_col; // element (i, j) of op(A) is a[a_off + i*a_row + j*a_col]
+    uint b_off, b_row, b_col;
+    uint c_off, c_row, c_col;
+    float alpha, beta; // beta = 0: C is not read
+} p;
+
+const uint RT = BM / TM; // threads along the tile's rows
+const uint CT = BN / TN; // threads along the tile's columns
+const uint THREADS = RT * CT;
+const uint AS = BM + 4;  // padded row length of the transposed A slice, a multiple of 4
+const bool BLOCKED = TM % 4 == 0 && TN % 4 == 0;
+const uint GROUPS_A = BM * BK / 4; // groups of 4 elements in one slice
+const uint GROUPS_B = BK * BN / 4;
+const uint LOADS_A = (GROUPS_A + THREADS - 1) / THREADS; // groups each thread loads per slice
+const uint LOADS_B = (GROUPS_B + THREADS - 1) / THREADS;
+
+// Word w is component w % 4 of vec4 w / 4, so a thread reads 4 aligned words with one load.
+shared vec4 As[2 * BK * AS / 4]; // copy s, word s·BK·AS + kk·AS + row: the A slice, transposed
+shared vec4 Bs[2 * BK * BN / 4]; // copy s, word s·BK·BN + kk·BN + col
+
+float word(uint w, bool of_a) { return of_a ? As[w / 4][w % 4] : Bs[w / 4][w % 4]; }
+
+vec4 ra4[LOADS_A]; // the next slices, on their way from global memory to shared memory
+vec4 rb4[LOADS_B];
+
+// Group g of the A slice at k0: row g / (BK/4), elements k0 + 4·(g % (BK/4)) + 0..3.
+vec4 load_a(uint g, uint k0) {
+    const uint r = gl_WorkGroupID.y * BM + g / (BK / 4);
+    const uint q = k0 + (g % (BK / 4)) * 4;
+    if (VEC_A) { // k is a multiple of 4: a group is all in or all out
+        return (ALIGNED || (r < p.m && q < p.k)) ? a4[(p.a_off + r * p.a_row + q) / 4] : vec4(0.0);
+    }
+    vec4 v;
+    for (uint t = 0; t < 4; ++t) {
+        v[t] = (ALIGNED || (r < p.m && q + t < p.k)) ? a[p.a_off + r * p.a_row + (q + t) * p.a_col] : 0.0;
+    }
+    return v;
+}
+
+// Group g of the B slice at k0: row k0 + g / (BN/4), columns 4·(g % (BN/4)) + 0..3.
+vec4 load_b(uint g, uint k0) {
+    const uint q = k0 + g / (BN / 4);
+    const uint cc = gl_WorkGroupID.x * BN + (g % (BN / 4)) * 4;
+    if (VEC_B) { // n is a multiple of 4: a group is all in or all out
+        return (ALIGNED || (q < p.k && cc < p.n)) ? b4[(p.b_off + q * p.b_row + cc) / 4] : vec4(0.0);
+    }
+    vec4 v;
+    for (uint t = 0; t < 4; ++t) {
+        v[t] = (ALIGNED || (q < p.k && cc + t < p.n)) ? b[p.b_off + q * p.b_row + (cc + t) * p.b_col] : 0.0;
+    }
+    return v;
+}
+
+void load_slices(uint tid, uint k0) {
+    for (uint i = 0; i < LOADS_A; ++i) {
+        const uint g = tid + i * THREADS;
+        ra4[i] = g < GROUPS_A ? load_a(g, k0) : vec4(0.0);
+    }
+    for (uint i = 0; i < LOADS_B; ++i) {
+        const uint g = tid + i * THREADS;
+        rb4[i] = g < GROUPS_B ? load_b(g, k0) : vec4(0.0);
+    }
+}
+
+void store_slices(uint tid, uint s) {
+    for (uint i = 0; i < LOADS_A; ++i) {
+        const uint g = tid + i * THREADS;
+        if (g < GROUPS_A) {
+            const uint row = g / (BK / 4), kk = (g % (BK / 4)) * 4;
+            for (uint t = 0; t < 4; ++t) {
+                const uint w = s * BK * AS + (kk + t) * AS + row;
+                As[w / 4][w % 4] = ra4[i][t];
+            }
+        }
+    }
+    for (uint i = 0; i < LOADS_B; ++i) {
+        const uint g = tid + i * THREADS;
+        if (g < GROUPS_B) {
+            const uint kk = g / (BN / 4), col = (g % (BN / 4)) * 4;
+            Bs[(s * BK * BN + kk * BN + col) / 4] = rb4[i]; // 4 aligned words: col is a multiple of 4
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tr = tid / CT;
+    const uint tc = tid % CT;
+
+    float acc[TM * TN];
+    for (uint i = 0; i < TM * TN; ++i) {
+        acc[i] = 0.0;
+    }
+    float ra[TM];
+    float rb[TN];
+
+    load_slices(tid, 0);
+    store_slices(tid, 0);
+    barrier();
+    for (uint k0 = 0; k0 < p.k; k0 += BK) {
+        const uint s = (k0 / BK) & 1u;
+        const bool more = k0 + BK < p.k;
+        if (more) {
+            load_slices(tid, k0 + BK); // in flight while this slice is multiplied
+        }
+
+        // TM + TN shared loads feed TM·TN fused multiply-adds per step of k.
+        for (uint kk = 0; kk < BK; ++kk) {
+            if (BLOCKED) {
+                for (uint i = 0; i < TM / 4; ++i) {
+                    const vec4 v = As[(s * BK * AS + kk * AS + tr * TM) / 4 + i];
+                    ra[4 * i] = v.x, ra[4 * i + 1] = v.y, ra[4 * i + 2] = v.z, ra[4 * i + 3] = v.w;
+                }
+                for (uint j = 0; j < TN / 4; ++j) {
+                    const vec4 v = Bs[(s * BK * BN + kk * BN + tc * TN) / 4 + j];
+                    rb[4 * j] = v.x, rb[4 * j + 1] = v.y, rb[4 * j + 2] = v.z, rb[4 * j + 3] = v.w;
+                }
+            } else {
+                for (uint i = 0; i < TM; ++i) {
+                    ra[i] = word(s * BK * AS + kk * AS + tr + i * RT, true);
+                }
+                for (uint j = 0; j < TN; ++j) {
+                    rb[j] = word(s * BK * BN + kk * BN + tc + j * CT, false);
+                }
+            }
+            for (uint i = 0; i < TM; ++i) {
+                for (uint j = 0; j < TN; ++j) {
+                    acc[i * TN + j] = fma(ra[i], rb[j], acc[i * TN + j]);
+                }
+            }
+        }
+
+        if (more) {
+            store_slices(tid, s ^ 1u); // the other copy: last read before the previous barrier
+        }
+        barrier(); // the next step reads what was just stored, and overwrites what was just read
+    }
+
+    const uint row0 = gl_WorkGroupID.y * BM;
+    const uint col0 = gl_WorkGroupID.x * BN;
+    for (uint i = 0; i < TM; ++i) {
+        const uint r = row0 + (BLOCKED ? tr * TM + i : tr + i * RT);
+        for (uint j = 0; j < TN; ++j) {
+            const uint cc = col0 + (BLOCKED ? tc * TN + j : tc + j * CT);
+            if (ALIGNED || (r < p.m && cc < p.n)) {
+                c[r * p.n + cc] = p.alpha * acc[i * TN + j] +
+                                  (p.beta == 0.0 ? 0.0 : p.beta * initial[p.c_off + r * p.c_row + cc * p.c_col]);
+            }
+        }
+    }
+}

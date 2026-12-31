@@ -20,3 +20,7 @@ mensurflow_tuning.txt
 
 # Local macOS metadata.
 .DS_Store
+
+# The tuning file client programs write when run with --autotune
+mensurflow_tuning.txt
+bench_tuning.txt

@@ -107,7 +107,7 @@ replaces.
 - **Files:** at most ~1,000 lines. A larger file is usually several modules.
 - **Variants:** delete the ones that lose. The autotuner chooses parameters (block sizes, thread counts),
   not between several implementations of the same thing. Variants are explored during development; the
-  ones that lose on every team machine are deleted, and their measurements move to `docs/benchmarks/`. Git
+  ones that lose on every team machine are deleted, and their measurements go in the commit message. Git
   keeps the code.
 
 ## What we keep from C++

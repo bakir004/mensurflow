@@ -15,17 +15,17 @@ int main(int argc, char** argv) {
     // S is symmetric and positive semi-definite, so its largest eigenvalue is real and positive.
     Tensor s = mf::gemm(a, a, nullptr, {.trans_b = true});
 
-    x = mf::scal(1.0f / mf::nrm2(x).item(), x);
+    x = mf::scal(1.0f / mf::item(mf::nrm2(x)), x);
     float eigenvalue = 0;
     for (int i = 0; i < iterations; ++i) {
         Tensor y = mf::matvec(s, x);
-        eigenvalue = mf::dot(x, y).item(); // the Rayleigh quotient, since x has length 1
-        x = mf::scal(1.0f / mf::nrm2(y).item(), y);
+        eigenvalue = mf::item(mf::dot(x, y)); // the Rayleigh quotient, since x has length 1
+        x = mf::scal(1.0f / mf::item(mf::nrm2(y)), y);
     }
 
     client::report("power_iteration", {
                                           {"eigenvalue", {eigenvalue}},
                                           {"vector_head", client::head(x, 8)},
-                                          {"vector_asum", {mf::asum(x).item()}},
+                                          {"vector_asum", {mf::item(mf::asum(x))}},
                                       });
 }
