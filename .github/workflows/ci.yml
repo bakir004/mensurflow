@@ -43,8 +43,6 @@ jobs:
         run: >
           cmake -S . -B build-ci
           -DCMAKE_BUILD_TYPE=Release
-          -DMENSURFLOW_CUDA=OFF
-          -DMENSURFLOW_METAL=OFF
 
       - name: Build
         if: steps.changes.outputs.skip_tests != 'true'

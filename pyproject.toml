@@ -1,0 +1,13 @@
+# The Python side of the client programs (client/*.py): the PyTorch twins and compare.py.
+# Run them with uv, which creates .venv/ with these dependencies on first use:
+#   uv run client/attention.py --device metal
+#   uv run client/compare.py
+[project]
+name = "mensurflow-client"
+version = "0.1.0"
+description = "PyTorch twins of the mensurflow client programs"
+requires-python = ">=3.10"
+dependencies = ["torch", "numpy"] # torch warns on import without numpy, though we never use it
+
+[tool.uv]
+package = false # scripts only, nothing to install

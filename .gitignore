@@ -1,31 +1,22 @@
-# Generated CMake build directories are not source.
+# CMake build directories (make, cmake -B build, CI's build-ci).
 build/
 build-*/
-/bench/
-# Generated Python bytecode and caches.
+
+# Python: uv's environment (created by `uv run` from pyproject.toml) and bytecode caches.
+# uv.lock is not ignored: it pins the PyTorch version everyone benchmarks against.
+.venv/
 __pycache__/
 *.py[cod]
-.venv-reference/
-activation-movement-reference-results.txt
-movement-benchmark-results.txt
-# Local macOS metadata.
-.DS_Store
-
-ForPc_run.bat
-# Dashboard run history.
-observability/results/
-observability/.venv/
-__pycache__/
-
-# Auto-tuning results are per machine (docs/AUTOTUNING.md)
-mensurflow_tuning.txt
-mensurflow_online_tuning.txt
 
 # Symlink to build/compile_commands.json for editors (clangd).
 compile_commands.json
-.neon
-.env
 
-# Local matmul agent skill and benchmark helper.
-/.agents/skills/matmul-maintainer/
-/benchmarks/run_matmul.py
+# Secrets: the Neon database URL and its local project link. Never commit these.
+.env
+.neon
+
+# Auto-tuning results are per machine (docs/FINAL_PLAN.md, layer 3).
+mensurflow_tuning.txt
+
+# Local macOS metadata.
+.DS_Store
