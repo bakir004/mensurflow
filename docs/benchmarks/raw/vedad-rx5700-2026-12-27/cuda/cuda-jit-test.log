@@ -1,4 +1,0 @@
-compute_75: 10392 bytes of PTX
-compute_86: 10392 bytes of PTX
-compute_89: 10392 bytes of PTX
-cuda_jit_test passed

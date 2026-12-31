@@ -1,2 +1,0 @@
-relu on cpu:0
-gpu_relu_test FAILED: --require-cuda: no CUDA device

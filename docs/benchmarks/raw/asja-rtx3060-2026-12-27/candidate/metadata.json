@@ -1,8 +1,0 @@
-﻿{
-    "vulkan_matmul_blob":  "713720ff61b69663167c3beebae9e62b0a1cd598",
-    "base":  "0b9e9e60222ef7d60d00912ac661d5c149f62cab",
-    "configuration":  "Release, CUDA ON, Vulkan ON, tracing ON",
-    "comparison":  "First build uses the original Vulkan backend of the base revision. Second build adds the Vulkan batch changes in the working tree. Both use the same gpu_matrix_benchmark harness.",
-    "vulkan_gemm_shader_blob":  "244849df22097de0908bd13b9787bf46796626f1",
-    "batch_harness_blob":  "d4221075fedeabb5f1575f40ff98560841459c1a"
-}
