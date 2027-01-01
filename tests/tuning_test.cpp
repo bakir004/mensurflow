@@ -10,10 +10,17 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace mf = mensurflow;
+
+// The made-up kernels' cost: a busy-wait, not a sleep, since a loaded macOS runner coalesces timers and
+// can wake a sleep 10+ ms late, which reorders the points being compared.
+static void spin(std::chrono::microseconds time) {
+    const auto until = std::chrono::steady_clock::now() + time;
+    while (std::chrono::steady_clock::now() < until) {
+    }
+}
 
 static int failures = 0;
 
@@ -54,7 +61,7 @@ static void check_search() {
             throw std::invalid_argument("rejected");
         }
         const int distance = v.empty() ? 6 : std::abs(a - 3) + (b == 20 ? 0 : 1);
-        std::this_thread::sleep_for(std::chrono::microseconds(200 * (1 + distance)));
+        spin(std::chrono::microseconds(200 * (1 + distance)));
     };
     mf::TuneOptions options;
     options.runs_per_point = 3;
@@ -91,8 +98,7 @@ static void check_heuristics() {
         if (!v.empty() && value_of(v, "a") == 0) {
             throw std::invalid_argument("rejected");
         }
-        // 1 ms a step: well above how much a sleep overshoots on a busy CI machine.
-        std::this_thread::sleep_for(std::chrono::microseconds(1000 * (1 + distance(v))));
+        spin(std::chrono::microseconds(300 * (1 + distance(v))));
     };
     for (mf::TuneMethod method : {mf::TuneMethod::genetic, mf::TuneMethod::annealing}) {
         mf::TuneOptions options;

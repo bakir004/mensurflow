@@ -62,15 +62,26 @@ T mf_abs(T x) {
     }
 }
 
+// Integer divisions go through a divisor that is never 0 or -1: selecting after dividing would still
+// divide by 0 where a vectorizer computes both sides (it crashed MSVC's optimizer outright).
+template <class T>
+T mf_divisor(T y) {
+    return y == 0 || y == -1 ? T(1) : y;
+}
+
+// -x, wrapping: -INT_MIN is INT_MIN (negating a signed INT_MIN is undefined in C++).
+template <class T>
+T mf_negate(T x) {
+    using U = std::make_unsigned_t<T>;
+    return T(U(0) - U(x));
+}
+
 template <class T>
 T mf_div(T x, T y) {
     if constexpr (is_float<T>) {
         return x / y;
     } else {
-        if (y == 0) {
-            return 0;
-        }
-        return y == -1 ? T(-x) : T(x / y); // -INT_MIN wraps to INT_MIN instead of trapping
+        return y == 0 ? T(0) : y == -1 ? mf_negate(x) : T(x / mf_divisor(y));
     }
 }
 
@@ -101,7 +112,7 @@ T mf_fmod(T x, T y) {
     if constexpr (is_float<T>) {
         return std::fmod(x, y);
     } else {
-        return y == 0 || y == -1 ? T(0) : T(x % y);
+        return y == 0 || y == -1 ? T(0) : T(x % mf_divisor(y));
     }
 }
 
