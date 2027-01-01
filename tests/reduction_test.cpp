@@ -199,6 +199,15 @@ static void check_float_reductions(mf::Device device, const mf::Kernel& how) {
     const std::vector<float> unit = mf::to_vector(mf::normalize(mf::to(mf::tensor({3, 4, 0, 0}, {2, 2}), device), 2, 1, 1e-12, how));
     CHECK(unit[0] == 0.6f && unit[1] == 0.8f && unit[2] == 0 && unit[3] == 0);
     CHECK(mf::to_vector(mf::norm(mf::to(mf::tensor({-3, 4}, {2}), device), INFINITY, {}, false, how))[0] == 4);
+    // any and all over one long run, split into chunks across threads: each chunk's result in its own slot
+    // (a std::vector<bool> of them lost writes from neighbouring threads, so all() of 1 M trues was false).
+    // A lost write needs two threads to finish at once, so the check repeats.
+    const mf::Tensor trues = mf::to(mf::bool_tensor(std::vector<bool>(size_t(1) << 22, true), {int64_t(1) << 22}), device);
+    const mf::Tensor falses = mf::logical_not(trues);
+    for (int repeat = 0; repeat < 20; ++repeat) {
+        CHECK(mf::item(mf::all(trues, {}, false, how)) == 1);
+        CHECK(mf::item(mf::any(falses, {}, false, how)) == 0);
+    }
     CHECK(std::isnan(mf::to_vector(mf::mean(mf::to(mf::tensor({}, {0}), device), {}, false, how))[0]));
     CHECK(mf::to_vector(mf::sum(mf::to(mf::tensor({}, {0, 3}), device), 0, false, how)) == std::vector<float>(3, 0));
 }

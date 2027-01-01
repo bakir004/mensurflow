@@ -294,7 +294,12 @@ void reduce_all(const ReduceLoop& loop, int threads, bool simd, const R& r, type
     }
     const int64_t chunks = int64_t(threads) * 4;
     const int64_t per_chunk = (loop.n + chunks - 1) / chunks;
-    std::vector<typename R::Acc> partial(static_cast<size_t>(chunks));
+    // One slot per chunk, each its own object: a std::vector<bool> (the logical reducers' Acc) packs them
+    // into bits, and threads writing neighbouring chunks would write the same word at once.
+    struct Slot {
+        typename R::Acc value;
+    };
+    std::vector<Slot> partial(static_cast<size_t>(chunks));
     for_segments(loop.loop, 1, [&](int64_t count, const int64_t* at, const int64_t* step) {
         const int team = threads; // a local: MSVC's OpenMP does not see a lambda's captures in clauses
         for (int64_t j = 0; j < count; ++j) {
@@ -302,12 +307,12 @@ void reduce_all(const ReduceLoop& loop, int threads, bool simd, const R& r, type
 #pragma omp parallel for num_threads(team) schedule(static)
             for (int64_t c = 0; c < chunks; ++c) {
                 const int64_t first = c * per_chunk, last = std::min(loop.n, first + per_chunk);
-                partial[size_t(c)] =
+                partial[size_t(c)].value =
                     first < last ? reduce_run(r, base + first * loop.stride, first, last - first, loop.stride, simd) : r.init();
             }
-            typename R::Acc acc = partial[0];
+            typename R::Acc acc = partial[0].value;
             for (int64_t c = 1; c < chunks; ++c) {
-                r.merge(acc, partial[size_t(c)]);
+                r.merge(acc, partial[size_t(c)].value);
             }
             out[at[0] + j * step[0]] = r.finish(acc);
         }

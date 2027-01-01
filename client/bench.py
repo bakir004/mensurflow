@@ -18,6 +18,8 @@ import time
 
 import torch
 
+from ops_cases import add_op_cases
+
 
 def pick_device(name):
     if name is None:
@@ -160,6 +162,7 @@ def cases():
     add("programs", "linear_stack", "4 layers, 1024x1024", make_linear_stack)
     add("programs", "attention", "8 heads, seq 1024, d 64", make_attention)
     add("programs", "matrix_power", "A^8, 1024x1024", make_matrix_power)
+    add_op_cases(add, make_input, DEV, tick)
     return out
 
 
@@ -175,68 +178,71 @@ def main():
     torch.set_grad_enabled(False)
 
     for suite, name, shape, make in cases():
-        if (args.suite != "all" and suite != args.suite) or (args.only and name != args.only):
+        if (args.suite != "all" and suite not in args.suite.split(",")) or (args.only and name != args.only):
             continue
         row = {"side": "torch", "suite": suite, "name": name, "shape": shape, "device": str(DEV),
                "torch": torch.__version__, "threads": torch.get_num_threads()}
-        run = make()
-        sync()
-        # Warm-up: at least 3 calls and 0.25 s, so a GPU has raised its clock before anything is timed.
-        warm_start, i = time.perf_counter_ns(), 0
-        while i < 3 or time.perf_counter_ns() - warm_start < 0.25e9:
-            result = run()
+        try:
+            run = make()
             sync()
-            i += 1
-
-        # Memory: one run on its own, from an empty cache.
-        del result
-        sync()
-        if DEV.type == "mps":
-            torch.mps.empty_cache()
-            reserved_before = torch.mps.driver_allocated_memory()
-        elif DEV.type == "cuda":
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(DEV)
-            reserved_before = torch.cuda.memory_reserved(DEV)
-        MEM.base = MEM.peak = MEM.now()
-        result = run()
-        sync()
-        MEM.tick()
-        if DEV.type == "cuda":
-            MEM.peak = torch.cuda.max_memory_allocated(DEV)
-        if DEV.type == "mps":
-            row["reserved_bytes"] = torch.mps.driver_allocated_memory() - reserved_before
-        elif DEV.type == "cuda":
-            row["reserved_bytes"] = torch.cuda.max_memory_reserved(DEV) - reserved_before
-
-        times = []
-        for _ in range(args.runs):
-            start = time.perf_counter_ns()
-            result = run()
-            sync()
-            times.append(time.perf_counter_ns() - start)
-        times.sort()
-
-        # Streamed: `batch` calls queued back to back, one wait at the end, as a program that does not read
-        # its results in between. The time per call; the median of a few batches.
-        batch, streamed = 20, []
-        for _ in range(5):
-            start = time.perf_counter_ns()
-            for _ in range(batch):
+            # Warm-up: at least 3 calls and 0.25 s, so a GPU has raised its clock before anything is timed.
+            warm_start, i = time.perf_counter_ns(), 0
+            while i < 3 or time.perf_counter_ns() - warm_start < 0.25e9:
                 result = run()
+                sync()
+                i += 1
+
+            # Memory: one run on its own, from an empty cache.
+            del result
             sync()
-            streamed.append((time.perf_counter_ns() - start) / batch)
-        streamed.sort()
-        row["streamed_us"] = streamed[len(streamed) // 2] / 1e3
-        total = sum(float(t.cpu().double().sum()) for t in result)
-        abs_total = sum(float(t.cpu().double().abs().sum()) for t in result)
-        row.update({
-            "median_us": times[len(times) // 2] / 1e3, "min_us": times[0] / 1e3,
-            "p90_us": times[len(times) * 9 // 10] / 1e3, "runs": args.runs,
-            "peak_bytes": MEM.peak - MEM.base if DEV.type != "cpu" else 0, "input_bytes": MEM.base,
-            "checksum": total, "abs_checksum": abs_total,
-        })
-        print(json.dumps(row), flush=True)
+            if DEV.type == "mps":
+                torch.mps.empty_cache()
+                reserved_before = torch.mps.driver_allocated_memory()
+            elif DEV.type == "cuda":
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(DEV)
+                reserved_before = torch.cuda.memory_reserved(DEV)
+            MEM.base = MEM.peak = MEM.now()
+            result = run()
+            sync()
+            MEM.tick()
+            if DEV.type == "cuda":
+                MEM.peak = torch.cuda.max_memory_allocated(DEV)
+            if DEV.type == "mps":
+                row["reserved_bytes"] = torch.mps.driver_allocated_memory() - reserved_before
+            elif DEV.type == "cuda":
+                row["reserved_bytes"] = torch.cuda.max_memory_reserved(DEV) - reserved_before
+
+            times = []
+            for _ in range(args.runs):
+                start = time.perf_counter_ns()
+                result = run()
+                sync()
+                times.append(time.perf_counter_ns() - start)
+            times.sort()
+
+            # Streamed: `batch` calls queued back to back, one wait at the end, as a program that does not read
+            # its results in between. The time per call; the median of a few batches.
+            batch, streamed = 20, []
+            for _ in range(5):
+                start = time.perf_counter_ns()
+                for _ in range(batch):
+                    result = run()
+                sync()
+                streamed.append((time.perf_counter_ns() - start) / batch)
+            streamed.sort()
+            row["streamed_us"] = streamed[len(streamed) // 2] / 1e3
+            total = sum(float(t.cpu().double().sum()) for t in result)
+            abs_total = sum(float(t.cpu().double().abs().sum()) for t in result)
+            row.update({
+                "median_us": times[len(times) // 2] / 1e3, "min_us": times[0] / 1e3,
+                "p90_us": times[len(times) * 9 // 10] / 1e3, "runs": args.runs,
+                "peak_bytes": MEM.peak - MEM.base if DEV.type != "cpu" else 0, "input_bytes": MEM.base,
+                "checksum": total, "abs_checksum": abs_total,
+            })
+            print(json.dumps(row), flush=True)
+        except Exception as error:  # one case failing does not stop the others (as in bench.cpp)
+            print(json.dumps({**row, "error": f"{type(error).__name__}: {str(error).splitlines()[0][:200]}"}), flush=True)
 
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     rss = rss if sys.platform == "darwin" else rss * 1024  # bytes on macOS, kilobytes on Linux

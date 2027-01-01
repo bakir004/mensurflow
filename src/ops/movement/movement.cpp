@@ -283,6 +283,9 @@ static Tensor triangle(const Tensor& x, int64_t diagonal, bool upper, const Kern
         cpu_triangle(out, x, diagonal, upper, k);
         return out;
     }
+    if (x.dtype == DType::f32) {
+        return gpu_triangle(contiguous(x, k), diagonal, upper, k.device);
+    }
     const int64_t rows = x.shape[x.shape.size() - 2], columns = x.shape.back();
     const Tensor row = reshape(arange(0, double(rows), 1, DType::i64, k.device), {rows, 1});
     const Tensor column = reshape(arange(0, double(columns), 1, DType::i64, k.device), {1, columns});

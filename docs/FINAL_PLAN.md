@@ -479,7 +479,8 @@ PyTorch (`observability/programs/torch/<name>.py`):
    this can happen in parallel with any step above.
 8. **Infrastructure ideas 2.3.1, 2.3.3, 2.3.4,** measured one at a time.
 9. **Only then:** new kernels outside the BLAS group.
-10. **Low priority, only if there is time: autograd on the GPU.** Autograd exists today for CPU f32 only
+10. **Done on 2027-01-01:** autograd on every device, in [`AUTOGRAD.md`](AUTOGRAD.md). What follows is the plan as
+    written. **Low priority, only if there is time: autograd on the GPU.** Autograd exists today for CPU f32 only
     (`src/core/autograd.cpp` throws for other devices), which is why the `mlp` demo fails on the GPU.
     Nothing in steps 1–9 needs it.
     - **Why it's cheap once the BLAS layer is done:** the backward of a BLAS kernel is BLAS.

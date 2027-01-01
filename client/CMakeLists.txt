@@ -5,6 +5,8 @@ set(client_programs
     control
     linear_regression
     mlp_forward
+    mlp_train
+    train_bench
     power_iteration
     bench
     blas_bench

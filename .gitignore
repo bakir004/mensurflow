@@ -24,3 +24,4 @@ mensurflow_tuning.txt
 # The tuning file client programs write when run with --autotune
 mensurflow_tuning.txt
 bench_tuning.txt
+ops_tuning.txt

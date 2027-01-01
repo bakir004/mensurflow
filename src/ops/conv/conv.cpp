@@ -1,6 +1,7 @@
 // Convolutions as im2col + gemm, pooling as reductions over the same patch view, upsampling as views or
 // index_select. Nothing here has a kernel of its own (see include/mensurflow/conv.hpp).
 #include <mensurflow/blas/gemm.hpp>
+#include <mensurflow/blas/level2.hpp>
 #include <mensurflow/conv.hpp>
 #include <mensurflow/indexing.hpp>
 #include <mensurflow/elementwise.hpp>
@@ -8,12 +9,14 @@
 #include <mensurflow/reduction.hpp>
 
 #include "ops/elementwise/elementwise.hpp"
+#include "backends/gpu.hpp"
 #include "ops/ops.hpp"
 #include "ops/tuned.hpp"
 #include "tensor/tensor.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 
 namespace mensurflow {
@@ -81,6 +84,21 @@ Tensor conv2d(const Tensor& x, const Tensor& weight, const Tensor* bias, Size2d 
     Kernel k = plain(how);
     k.device = op_device("conv2d", how.device, {{"x", &x}, {"weight", &weight}, {"bias", bias}});
     how.device = k.device;
+    if (k.device.kind != DeviceKind::cpu && x.dtype == DType::f32) {
+        // One kernel on the GPU: no padding copy, no patch matrix (im2col) and no gemm per group.
+        const int64_t ho = windows("conv2d", x.shape[2] + 2 * padding.h, dilation.h * (kh - 1) + 1, stride.h);
+        const int64_t wo = windows("conv2d", x.shape[3] + 2 * padding.w, dilation.w * (kw - 1) + 1, stride.w);
+        const Tensor xc = contiguous(x, k), wc = contiguous(weight, k), bc = bias ? contiguous(*bias, k) : Tensor{};
+        const ConvShape s = {kh, kw, stride.h, stride.w, padding.h, padding.w, dilation.h, dilation.w, groups, ho, wo};
+        const int64_t taps = c / groups * kh * kw, og = out_channels / groups;
+        if (taps <= 32) { // depthwise and the like: nothing for a gemm to reuse
+            return gpu_conv2d(xc, wc, bias ? &bc : nullptr, s, k.device);
+        }
+        // Many taps: an implicit gemm, W[g] [og, K] times the patches of x, the patches read into shared memory
+        // tile by tile and never written out.
+        (void)og;
+        return gpu_conv2d_tiled(xc, wc, bias ? &bc : nullptr, s, k.device);
+    }
     const Tensor xp = padded(x, padding, 0, k);
     const int64_t ho = windows("conv2d", xp.shape[2], dilation.h * (kh - 1) + 1, stride.h);
     const int64_t wo = windows("conv2d", xp.shape[3], dilation.w * (kw - 1) + 1, stride.w);
@@ -175,17 +193,38 @@ static Pooling pooling(const char* op, const Tensor& x, Size2d kernel, Size2d st
             windows(op, x.shape[3] + 2 * padding.w, kernel.w, stride.w)};
 }
 
+// The device to run x's pooling or resizing kernel on (kernels/pool.h): a GPU for f32, else none.
+static std::optional<Device> pool_device(const char* op, const Tensor& x, const Kernel& how) {
+    const Device device = op_device(op, how.device, {{"x", &x}});
+    if (device.kind == DeviceKind::cpu || x.dtype != DType::f32) {
+        return std::nullopt;
+    }
+    return device;
+}
+
+static PoolShape pool_shape(const Pooling& p, Size2d padding, bool include_pad) {
+    return {p.kernel.h, p.kernel.w, p.stride.h, p.stride.w, padding.h, padding.w, p.ho, p.wo, include_pad};
+}
+
 Tensor max_pool2d(const Tensor& x, Size2d kernel, Size2d stride, Size2d padding, Kernel how) {
     const TunedScope tuned("max_pool2d", gpu_use, how, {x}, {{"kh", kernel.h, false}, {"kw", kernel.w, false}, {"sh", stride.h, false}, {"sw", stride.w, false}},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { max_pool2d(in[0], kernel, stride, padding, k); });
     how = tuned.how;
     const Pooling p = pooling("max_pool2d", x, kernel, stride, padding);
+    if (const std::optional<Device> d = pool_device("max_pool2d", x, how)) {
+        return gpu_pool(0, contiguous(x, how), pool_shape(p, padding, false), *d);
+    }
     const Tensor xp = padded(x, padding, -INFINITY, how);
     return max(window_view(xp, p.kernel, p.stride, {1, 1}, p.ho, p.wo), {4, 5}, false, how);
 }
 
 MaxPool2dResult max_pool2d_with_indices(const Tensor& x, Size2d kernel, Size2d stride, Size2d padding, Kernel how) {
     const Pooling p = pooling("max_pool2d_with_indices", x, kernel, stride, padding);
+    if (const std::optional<Device> d = pool_device("max_pool2d_with_indices", x, how)) {
+        MaxPool2dResult r;
+        r.output = gpu_pool(2, contiguous(x, how), pool_shape(p, padding, false), *d, &r.indices);
+        return r;
+    }
     const Tensor xp = padded(x, padding, -INFINITY, how);
     const Tensor windows_flat = reshape(window_view(xp, p.kernel, p.stride, {1, 1}, p.ho, p.wo),
                                         {x.shape[0], x.shape[1], p.ho, p.wo, p.kernel.h * p.kernel.w});
@@ -210,6 +249,9 @@ Tensor avg_pool2d(const Tensor& x, Size2d kernel, Size2d stride, Size2d padding,
                            [=](const std::vector<Tensor>& in, const Kernel& k) { avg_pool2d(in[0], kernel, stride, padding, count_include_pad, k); });
     how = tuned.how;
     const Pooling p = pooling("avg_pool2d", x, kernel, stride, padding);
+    if (const std::optional<Device> d = pool_device("avg_pool2d", x, how)) {
+        return gpu_pool(1, contiguous(x, how), pool_shape(p, padding, count_include_pad), *d);
+    }
     const auto average = [&](const Tensor& t) {
         return mean(window_view(padded(t, padding, 0, how), p.kernel, p.stride, {1, 1}, p.ho, p.wo), {4, 5}, false, how);
     };
@@ -245,6 +287,13 @@ Tensor adaptive_avg_pool2d(const Tensor& x, Size2d output_size, Kernel how) {
     how = tuned.how;
     require_nchw("adaptive_avg_pool2d", x);
     require_positive("adaptive_avg_pool2d", "output_size", output_size);
+    const int64_t h = x.shape[2], w = x.shape[3];
+    if (const std::optional<Device> d = pool_device("adaptive_avg_pool2d", x, how)) {
+        if (h % output_size.h == 0 && w % output_size.w == 0) { // equal cells: an average pool of h / oh
+            const int64_t kh = h / output_size.h, kw = w / output_size.w;
+            return gpu_pool(1, contiguous(x, how), {kh, kw, kh, kw, 0, 0, output_size.h, output_size.w, true}, *d);
+        }
+    }
     return contiguous(adaptive_axis(adaptive_axis(x, 2, output_size.h, how), 3, output_size.w, how), how);
 }
 
@@ -273,6 +322,9 @@ Tensor upsample_nearest2d(const Tensor& x, Size2d output_size, Kernel how) {
     require_nchw("upsample_nearest2d", x);
     require_positive("upsample_nearest2d", "output_size", output_size);
     const int64_t h = x.shape[2], w = x.shape[3];
+    if (const std::optional<Device> d = pool_device("upsample_nearest2d", x, how)) {
+        return gpu_pool(3, contiguous(x, how), {.ho = output_size.h, .wo = output_size.w}, *d);
+    }
     if (output_size.h % h == 0 && output_size.w % w == 0) { // whole multiples: a broadcast view, one copy
         const int64_t sh = output_size.h / h, sw = output_size.w / w;
         const Tensor spread = broadcast_to(reshape(x, {x.shape[0], x.shape[1], h, 1, w, 1}), {x.shape[0], x.shape[1], h, sh, w, sw});
@@ -319,6 +371,9 @@ Tensor upsample_bilinear2d(const Tensor& x, Size2d output_size, bool align_corne
     how = tuned.how;
     require_nchw("upsample_bilinear2d", x);
     require_positive("upsample_bilinear2d", "output_size", output_size);
+    if (const std::optional<Device> d = pool_device("upsample_bilinear2d", x, how)) {
+        return gpu_pool(4, contiguous(x, how), {.ho = output_size.h, .wo = output_size.w, .include_pad = align_corners}, *d);
+    }
     return linear_axis(linear_axis(x, 2, output_size.h, align_corners, how), 3, output_size.w, align_corners, how);
 }
 

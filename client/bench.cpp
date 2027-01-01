@@ -1,7 +1,7 @@
 // Ours against PyTorch: the same kernels and programs as client/bench.py, on the same inputs, timed the same
 // way. Prints one JSON object per case; client/bench_report.py runs both sides and writes the report.
 //
-//   bench --device metal:0 [--suite kernels|programs|all] [--runs N] [--only NAME] [--tune-only]
+//   bench --device metal:0 [--suite kernels,programs,ops|all] [--runs N] [--only NAME] [--tune-only]
 //
 // Timing: the inputs are made and moved to the device first; one call is "run the case, then wait for the
 // device", so GPU work is counted to the end and nothing from the previous call overlaps. Warm-up calls are
@@ -66,6 +66,8 @@ struct Case {
     std::string suite, name, shape;
     std::function<Run()> make; // makes the inputs (only when the case runs) and returns the work on them
 };
+
+#include "ops_cases.hpp"
 
 // Every case. bench.py lists the same ones in the same order, with the same names, shapes and seeds.
 std::vector<Case> cases() {
@@ -148,6 +150,7 @@ std::vector<Case> cases() {
             return std::vector<Tensor>{p};
         };
     });
+    add_op_cases(out);
     return out;
 }
 
@@ -202,7 +205,8 @@ int main(int argc, char** argv) {
 
     const Device device = bench_device();
     for (const Case& c : cases()) {
-        if ((suite != "all" && c.suite != suite) || (!only.empty() && c.name != only)) {
+        if ((suite != "all" && ("," + suite + ",").find("," + c.suite + ",") == std::string::npos) ||
+            (!only.empty() && c.name != only)) {
             continue;
         }
         std::printf("{\"side\": \"ours\", \"suite\": \"%s\", \"name\": \"%s\", \"shape\": \"%s\", \"device\": \"%s\"",

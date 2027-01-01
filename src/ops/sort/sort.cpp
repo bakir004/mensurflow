@@ -146,6 +146,14 @@ Tensor segment_sum(const Tensor& data, const Tensor& segment_ids, Kernel how) {
         op_error("segment_sum", "segment_ids must be sorted (use unsorted_segment_sum otherwise)");
     }
     const int64_t segments = n == 0 ? 0 : to_ints(select(segment_ids, 0, -1))[0] + 1;
+    if (k.device.kind != DeviceKind::cpu && data.dtype == DType::f32 && rank(data) >= 1 && data.shape[0] == n &&
+        n > 0 && to_ints(select(segment_ids, 0, 0))[0] >= 0) {
+        // Sorted ids: segment s is the rows [start of s, start of s + 1), found by binary search; adding each
+        // range in one workgroup avoids the atomics every row of a segment would contend for.
+        const Tensor ids = contiguous(segment_ids, k);
+        const Tensor bounds = searchsorted(ids, arange(0, double(segments + 1), 1, ids.dtype, k.device), false, k);
+        return gpu_segment_sum(contiguous(data, k), bounds, segments, k);
+    }
     return segment_reduce("segment_sum", data, segment_ids, segments, ScatterReduction::sum, 0, k);
 }
 

@@ -53,7 +53,8 @@ static void set_parameter(Kernel& how, const std::string& name, int value) {
 UserParams shape_params(const std::vector<Tensor>& inputs) {
     UserParams user;
     for (size_t i = 0; i < inputs.size(); ++i) {
-        const std::string letter(1, char('a' + i));
+        // a..z, then x26_, x27_, ...: a letter past z would be a byte that is not text (concat of 64 inputs).
+        const std::string letter = i < 26 ? std::string(1, char('a' + i)) : "x" + std::to_string(i) + "_";
         const Tensor& t = inputs[i];
         if (!t.storage) {
             user.push_back({letter + "r", -1, false}); // absent: a different call from a present input

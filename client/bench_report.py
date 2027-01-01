@@ -12,6 +12,7 @@
 import argparse
 import datetime
 import json
+import math
 import os
 import platform
 import subprocess
@@ -131,9 +132,12 @@ def main():
     parser.add_argument("--tune-method", default="genetic",
                         help="systematic only finishes small spaces within --tune-seconds; it walks in index order")
     parser.add_argument("--tuning-file", default="bench_tuning.txt")
-    parser.add_argument("--out", default=os.path.join("docs", "BENCHMARKS.md"))
+    parser.add_argument("--suite", default="kernels,programs", help="kernels, programs, ops, comma separated")
+    parser.add_argument("--out", help="default: docs/BENCHMARKS.md, or docs/OPS_BENCHMARKS.md for --suite ops")
     args = parser.parse_args()
 
+    if not args.out:
+        args.out = os.path.join("docs", "OPS_BENCHMARKS.md" if args.suite == "ops" else "BENCHMARKS.md")
     devices = args.devices.split(",") if args.devices else our_devices()
     log = os.path.join(ROOT, "build", "bench_log.txt")
     open(log, "w").close()
@@ -142,19 +146,20 @@ def main():
     if not args.skip_tune:
         for d in devices:
             start = time.time()
-            run_lines([BENCH, "--device", d, "--tune-only", "--autotune", "--tune-method", args.tune_method,
+            run_lines([BENCH, "--device", d, "--suite", args.suite, "--tune-only", "--autotune", "--tune-method", args.tune_method,
                        "--tune-runs", str(args.tune_runs), "--tune-seconds", str(args.tune_seconds), "--tuning-file", args.tuning_file], log)
             tune_seconds[d] = time.time() - start
             print(f"  tuned {d} in {tune_seconds[d]:.0f} s", flush=True)
 
     results = {}  # device -> {"ours": rows, "torch": rows}
     for d in devices:
-        ours = run_lines([BENCH, "--device", d, "--runs", str(args.runs), "--tuning-file", args.tuning_file], log)
-        torch_rows = run_lines(["uv", "run", "client/bench.py", "--device", torch_device_for(d), "--runs",
-                                str(args.runs)], log)
+        ours = run_lines([BENCH, "--device", d, "--suite", args.suite, "--runs", str(args.runs), "--tuning-file",
+                          args.tuning_file], log)
+        torch_rows = run_lines(["uv", "run", "client/bench.py", "--device", torch_device_for(d), "--suite", args.suite,
+                                "--runs", str(args.runs)], log)
         results[d] = {"ours": ours, "torch": torch_rows}
     json.dump({"devices": devices, "results": results, "tune_seconds": tune_seconds},
-              open(os.path.join(ROOT, "build", "bench_results.json"), "w"), indent=1)
+              open(os.path.join(ROOT, "build", f"bench_results_{args.suite.replace(',', '_')}.json"), "w"), indent=1)
 
     write_report(args, devices, results, tune_seconds)
     print("wrote", args.out)
@@ -162,6 +167,33 @@ def main():
 
 def case_rows(rows):
     return {(r["suite"], r["name"], r["shape"]): r for r in rows if "suite" in r}
+
+
+def geomean(values):
+    values = [v for v in values if v and v > 0]
+    return math.exp(sum(math.log(v) for v in values) / len(values)) if values else None
+
+
+def summary(w, devices, results, suites):
+    """Per device: how many cases we are faster in, and the geometric mean of torch time / ours."""
+    w("## Summary")
+    w("")
+    w("Speed is PyTorch's time divided by ours (above 1: we are faster); the mean is geometric, so a case 2×")
+    w("faster and one 2× slower cancel. Cases with an error or a different result are left out of the means.")
+    w("")
+    w("| Ours | PyTorch | Cases | We are faster | Mean speed | Mean speed, streamed | Same result |")
+    w("|---|---|---|---|---|---|---|")
+    for d in devices:
+        ours = case_rows(results[d]["ours"])
+        torch_rows = case_rows(results[d]["torch"])
+        keys = [k for k in ours if k[0] in suites and k in torch_rows and "median_us" in ours[k] and "median_us" in torch_rows[k]]
+        agree = [k for k in keys if same(ours[k], torch_rows[k]) == "yes"]
+        faster = sum(1 for k in agree if ratio(ours[k], torch_rows[k]) >= 1)
+        mean = geomean([ratio(ours[k], torch_rows[k]) for k in agree])
+        streamed = geomean([ratio(ours[k], torch_rows[k], "streamed_us") for k in agree])
+        w(f"| `{d}` | `{torch_device_for(d)}` | {len(keys)} | {faster} of {len(agree)} | {ratio_text(mean)} | "
+          f"{ratio_text(streamed)} | {len(agree)} of {len(keys)} |")
+    w("")
 
 
 def write_report(args, devices, results, tune_seconds):
@@ -208,8 +240,13 @@ def write_report(args, devices, results, tune_seconds):
         w("them and recorded the fastest device too; the passes for the other devices found every size done.")
         w("")
 
-    # Per device: kernels and programs.
-    for suite, title in (("kernels", "Kernels"), ("programs", "Programs")):
+    suites = [s for s in ("kernels", "programs", "ops") if s in args.suite.split(",")]
+    summary(w, devices, results, suites)
+
+    # Per device and suite.
+    for suite, title in (("kernels", "Kernels"), ("programs", "Programs"), ("ops", "Every op")):
+        if suite not in suites:
+            continue
         w(f"## {title}")
         w("")
         if suite == "programs":
@@ -295,7 +332,13 @@ def write_report(args, devices, results, tune_seconds):
     w("")
 
     entries = tuning_lines(os.path.join(ROOT, args.tuning_file))
-    if entries:
+    if entries and len(entries) > 60:  # every op: too many to list
+        w("## What the tuning chose")
+        w("")
+        w(f"`{args.tuning_file}` holds {len(entries)} entries (op | machine | user parameters | kernel parameters |")
+        w("times: best and default); the measured runs read them.")
+        w("")
+    elif entries:
         w("## What the tuning chose")
         w("")
         w(f"The entries of `{args.tuning_file}` that the measured runs read (op | machine | user parameters | kernel")

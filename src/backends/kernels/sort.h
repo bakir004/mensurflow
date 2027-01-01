@@ -1,6 +1,8 @@
 // Sorting lines with a bitonic network (sort, argsort, unique). Line `line` of the contiguous x
 // [outer, size, inner] has its elements `inner` apart. Each line is copied into the work buffers keys_ and
-// index_ padded to `padded` (a power of two) elements, sorted there by passes over (k, j), and copied out:
+// index_ padded to `padded` (a power of two) elements, sorted there by passes over (k, j), and copied out.
+// The work indices are i32 (sizes are checked to fit): GPUs without 64-bit integer units (Apple's) would
+// emulate every compare and move of an i64; only the store widens them.
 //   OP 0 load:   keys_/index_ from x; index -1 marks padding
 //   OP 1 step:   one (k, j) pass over all lines, a thread per compared pair
 //   OP 2 chunks: every pass with k <= chunk inside shared memory, a workgroup per chunk of the work buffers
@@ -18,9 +20,9 @@ struct SortParams {
 MF_FN bool mf_less(XC a, XC b) { return a < b || (a == a && b != b); }
 
 // Element (ka, ia) before (kb, ib) in the sorted line.
-MF_FN bool mf_before(XC ka, i64 ia, XC kb, i64 ib, bool descending) {
-    if (ia < i64(0) || ib < i64(0)) {
-        return ib < i64(0) && ia >= i64(0);
+MF_FN bool mf_before(XC ka, i32 ia, XC kb, i32 ib, bool descending) {
+    if (ia < 0 || ib < 0) {
+        return ib < 0 && ia >= 0;
     }
     const bool lt = descending ? mf_less(kb, ka) : mf_less(ka, kb);
     const bool gt = descending ? mf_less(ka, kb) : mf_less(kb, ka);
@@ -30,14 +32,14 @@ MF_FN bool mf_before(XC ka, i64 ia, XC kb, i64 ib, bool descending) {
 #elif MF_PART == 2
 MF_IN(0, X_T, x_)
 MF_OUT(1, X_T, keys_)
-MF_OUT(2, i64, index_)
+MF_OUT(2, i32, index_)
 MF_OUT(3, X_T, values_)
 MF_OUT(4, i64, indices_)
 MF_PARAMS(SortParams)
 
 #elif MF_PART == 3
-MF_SHARED(XC, shared_keys, 1024)
-MF_SHARED(i64, shared_index, 1024)
+MF_SHARED(XC, shared_keys, 2048)
+MF_SHARED(i32, shared_index, 2048)
 
 #elif MF_PART == 4
 const int op = OP;
@@ -49,10 +51,10 @@ if (op == 0 || op == 4) {
         const u32 at = (line / p.inner) * p.size * p.inner + line % p.inner + j * p.inner;
         if (op == 0) {
             keys_[t] = j < p.size ? x_[at] : X_T(0);
-            index_[t] = j < p.size ? i64(j) : i64(-1);
+            index_[t] = j < p.size ? i32(j) : -1;
         } else {
             values_[at] = keys_[line * p.padded + j];
-            indices_[at] = index_[line * p.padded + j];
+            indices_[at] = i64(index_[line * p.padded + j]);
         }
     }
 } else if (op == 1) {
@@ -63,7 +65,7 @@ if (op == 0 || op == 4) {
         const u32 a = line * p.padded + i, b = a + p.j;
         const bool up = (i & p.k) == 0u;
         const XC ka = XC(keys_[a]), kb = XC(keys_[b]);
-        const i64 ia = index_[a], ib = index_[b];
+        const i32 ia = index_[a], ib = index_[b];
         if (up ? mf_before(kb, ib, ka, ia, descending) : mf_before(ka, ia, kb, ib, descending)) {
             keys_[a] = X_T(kb);
             keys_[b] = X_T(ka);
@@ -87,7 +89,7 @@ if (op == 0 || op == 4) {
                     const u32 i = ((r & ~(j - 1u)) << 1) | (r & (j - 1u));
                     const bool up = ((start % p.padded + i) & k) == 0u;
                     const XC ka = shared_keys[i], kb = shared_keys[i + j];
-                    const i64 ia = shared_index[i], ib = shared_index[i + j];
+                    const i32 ia = shared_index[i], ib = shared_index[i + j];
                     if (up ? mf_before(kb, ib, ka, ia, descending) : mf_before(ka, ia, kb, ib, descending)) {
                         shared_keys[i] = kb;
                         shared_keys[i + j] = ka;

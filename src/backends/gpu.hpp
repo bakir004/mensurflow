@@ -75,6 +75,18 @@ Tensor gpu_gemv(const Tensor& a, bool trans_a, const Tensor& x, const Tensor* y,
 // A + alpha·x·yᵀ as a new contiguous [m, n] tensor on `device`, in one pass over A (the ger kernel). f32.
 Tensor gpu_ger(float alpha, const Tensor& x, const Tensor& y, const Tensor& a, Device device);
 
+// An op over each row of the contiguous x viewed as [numel / n, n] (the rows kernel), as a new tensor of x's
+// shape on how.device. What the op is and how a norm's weight and bias are indexed is in kernels/rows.h.
+// var and std give one value per row, [numel / n] (eps is their scale 1 / (n - correction)).
+enum class RowsOp { softmax, log_softmax, layer_norm, rms_norm, var, std };
+struct RowsWeights {
+    const Tensor* weight = nullptr; // contiguous, or null
+    const Tensor* bias = nullptr;
+    int64_t groups = 1, per = 0, inner = 1; // channel of element j of row r: (r % groups)·per + j / inner
+    int64_t causal_l = 0, causal_shift = 0; // softmax with causal_l > 0: row r sees j <= r % causal_l + causal_shift
+};
+Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weights, float eps, const Kernel& how);
+
 // Running sums or products along axis of the contiguous x into out (as cpu_scan).
 void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool reverse, const Kernel& how);
 
@@ -123,6 +135,32 @@ void gpu_compact(int op, const Tensor& out, const Tensor& mask, const Tensor& po
 // Sorts the lines along axis of the contiguous x into values and indices (i64), x's shape (as cpu_sort).
 void gpu_sort(const Tensor& values, const Tensor& indices, const Tensor& x, int axis, bool descending, const Kernel& how);
 // Where each value goes in its row of sorted (as cpu_search); sorted and values contiguous.
+// Convolution (kernels/conv.h) of the contiguous f32 x [N, C, H, W] and weight [O, C / groups, kh, kw]:
+// gpu_conv2d directly into a new [N, O, Ho, Wo] (bias [O] contiguous or null), gpu_conv_patches the im2col
+// matrix [N·groups, C / groups·kh·kw, Ho·Wo] (weight only sets O).
+struct ConvShape {
+    int64_t kh, kw, sh, sw, ph, pw, dh, dw, groups, ho, wo;
+};
+Tensor gpu_conv2d(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device);
+Tensor gpu_conv_patches(const Tensor& x, const Tensor& weight, const ConvShape& s, Device device);
+// The same as gpu_conv2d, as an implicit gemm over 64 × 64 output tiles (many taps per output).
+Tensor gpu_conv2d_tiled(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device);
+
+// Pooling and resizing of the contiguous f32 x [N, C, H, W] into a new [N, C, ho, wo] (kernels/pool.h):
+// op 0 max, 1 average, 2 max with *indices (i64, ih·W + iw), 3 nearest, 4 bilinear; include_pad is the
+// average's count_include_pad, or bilinear's align_corners.
+struct PoolShape {
+    int64_t kh = 1, kw = 1, sh = 1, sw = 1, ph = 0, pw = 0, ho, wo;
+    bool include_pad = false;
+};
+Tensor gpu_pool(int op, const Tensor& x, const PoolShape& s, Device device, Tensor* indices = nullptr);
+
+// tril (upper false) or triu of the contiguous f32 x [..., rows, columns] into a new tensor (kernels/triangle.h).
+Tensor gpu_triangle(const Tensor& x, int64_t diagonal, bool upper, Device device);
+
+// out [segments, D] = the sums of the row ranges [bounds[s], bounds[s + 1]) of the contiguous f32 data
+// [N, D] (D: the product of data's other axes); bounds i64 [segments + 1], contiguous.
+Tensor gpu_segment_sum(const Tensor& data, const Tensor& bounds, int64_t segments, const Kernel& how);
 void gpu_search(const Tensor& out, const Tensor& sorted, const Tensor& values, bool right, const Kernel& how);
 
 } // namespace mensurflow

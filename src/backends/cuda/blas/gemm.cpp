@@ -182,4 +182,35 @@ Tensor cuda_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& wha
     return out;
 }
 
+Tensor cuda_gemv(const Tensor& a, bool trans_a, const Tensor& x, const Tensor* y, float alpha, float beta, Device device) {
+    const int64_t m = trans_a ? a.shape[1] : a.shape[0], n = trans_a ? a.shape[0] : a.shape[1];
+    CudaContext& ctx = cuda_context(device.index);
+    std::lock_guard<std::mutex> guard(ctx.lock);
+    cuda_check(ctx, ctx.cuda->cudaSetDevice(ctx.index), "cudaSetDevice");
+    Tensor out = device_empty({m}, device);
+    if (m == 0) {
+        return out;
+    }
+    float* dout = cuda_first(ctx, out);
+    const bool use_y = y && beta != 0;
+    if (use_y) { // cuBLAS computes out = alpha·op(A)·x + beta·out in place: out starts as y (contiguous)
+        cuda_check(ctx, ctx.cuda->cudaMemcpy(dout, cuda_first(ctx, *y), size_t(m) * sizeof(float), cuda_device_to_device),
+                   "cudaMemcpy");
+    }
+    // A (row-major, rows contiguous) read column-major is Aᵀ: op(A)·x is Aᵀᵀ·x (OP_T) and Aᵀ·x is OP_N. A view
+    // with contiguous columns is the row-major transpose of its source: the flag flips.
+    const BlasOperand op = operand("a", a, trans_a, device); // rows × cols row-major, then transposed if flagged
+    for (int64_t v : {op.rows, op.cols, op.ld, x.strides[0]}) {
+        check_int(v);
+    }
+    const float zero = 0, b = use_y ? beta : zero;
+    cublas_check(ctx,
+                 ctx.cuda->cublasSgemv(ctx.blas, op.transposed ? cublas_op_n : cublas_op_t, int(op.cols), int(op.rows),
+                                       &alpha, on_device(ctx, op), int(op.ld), cuda_first(ctx, x), int(x.strides[0]), &b,
+                                       dout, 1),
+                 "cublasSgemv");
+    count_work(device, 1, 1, 0);
+    return out;
+}
+
 } // namespace mensurflow

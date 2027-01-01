@@ -46,6 +46,10 @@ Tensor gemv(const Tensor& a, const Tensor& x, const Tensor* y, GemmParams what, 
     if (device.kind == DeviceKind::vulkan || device.kind == DeviceKind::metal) {
         return gpu_gemv(a, what.trans_a, x, y, what.alpha, what.beta, device);
     }
+    if (device.kind == DeviceKind::cuda && n > 0 && x.strides[0] > 0) { // cuBLAS; n = 0 goes through gemm
+        const Tensor yc = y ? contiguous(*y) : Tensor{};
+        return cuda_gemv(a, what.trans_a, x, y ? &yc : nullptr, what.alpha, what.beta, device);
+    }
     what.trans_b = false;
     const Tensor c = y ? column(*y) : Tensor{};
     return reshape(gemm(a, column(x), y ? &c : nullptr, what, how), {m});
@@ -58,8 +62,9 @@ Tensor ger(float alpha, const Tensor& x, const Tensor& y, const Tensor& a, GemmK
     require_vector("ger", "y", y, -1);
     require_shape("ger", "A", a, {x.shape[0], y.shape[0]});
     const Device device = op_device("ger", how.device, {{"x", &x}, {"y", &y}, {"A", &a}});
-    if (device.kind == DeviceKind::vulkan || device.kind == DeviceKind::metal) {
-        return gpu_ger(alpha, x, y, a, device); // one pass over A, not a gemm with k = 1
+    // One pass over A. (cublasSger updates A in place: a copy of A first, then a second pass.)
+    if (device.kind == DeviceKind::vulkan || device.kind == DeviceKind::metal || device.kind == DeviceKind::cuda) {
+        return gpu_ger(alpha, x, y, a, device);
     }
     return gemm(column(x), row(y), &a, {.alpha = alpha, .beta = 1}, how);
 }

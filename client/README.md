@@ -18,6 +18,7 @@ They serve three purposes:
 | `power_iteration` | the largest eigenvalue of A·Aᵀ | `gemm`, `matvec`, `dot`, `nrm2`, `scal`, `asum` |
 | `linear_regression` | gradient descent for least squares | `gemv` (plain and transposed), `dot` |
 | `mlp_forward` | softmax(relu(X·W1 + b1)·W2 + b2) | `gemm`, plus `relu` and `softmax` |
+| `mlp_train` | 60 SGD steps of a two-layer classifier with autograd | `param`, `backward`, `sgd_step`, `cross_entropy` |
 | `attention` | softmax(Q·Kᵀ/√d)·V over 4 heads | `gemm_strided_batched`, plus `softmax` |
 | `control` | the low layer: one call on every device, forced tiles, an invalid tile, a tuned call, work kept on the CPU, the counters | `gemm`, `dot`, `nrm2` |
 | `blas_bench` | `dot`, `matmul` and three `gemm` variants (trans_b, trans_a, alpha with a bias row) on the CPU at several sizes, over every thread count with SIMD off and on; marks the best setting. `--op`, `--sizes`, `--threads`, `--runs`. C++ only | `dot`, `matmul`, `gemm` |

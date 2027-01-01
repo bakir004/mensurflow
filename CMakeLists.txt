@@ -16,6 +16,12 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 add_library(mensurflow
+    src/autograd/autograd.cpp
+    src/autograd/conv.cpp
+    src/autograd/elementwise.cpp
+    src/autograd/losses.cpp
+    src/autograd/nn.cpp
+    src/autograd/shapes.cpp
     src/backends/cpu/blas/dot.cpp
     src/backends/cpu/blas/gemm.cpp
     src/backends/cpu/detect.cpp
@@ -65,7 +71,7 @@ target_link_libraries(mensurflow PRIVATE ${CMAKE_DL_LIBS}) # dlopen, for the GPU
 # Our GPU kernels (src/backends/kernels/<name>.h), each written once for all three GPU languages. Metal and
 # CUDA compile them at run time from strings: each file becomes build/generated/kernels/<name>.inc, a raw
 # string literal that src/backends/gpu.cpp includes. Vulkan compiles them here (below).
-set(mf_kernels compact dot gather gemv ger generate map offsets prelude reduce scan scatter search sort where)
+set(mf_kernels compact conv dot gather gemv ger pool rows segments triangle generate map offsets prelude reduce scan scatter search sort where)
 set(generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
 foreach(kernel ${mf_kernels})
     set(source ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/kernels/${kernel}.h)

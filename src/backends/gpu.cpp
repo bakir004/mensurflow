@@ -51,6 +51,21 @@ static const char* kernel_text(const std::string& name) {
         {"ger",
 #include "kernels/ger.inc"
         },
+        {"rows",
+#include "kernels/rows.inc"
+        },
+        {"segments",
+#include "kernels/segments.inc"
+        },
+        {"conv",
+#include "kernels/conv.inc"
+        },
+        {"pool",
+#include "kernels/pool.inc"
+        },
+        {"triangle",
+#include "kernels/triangle.inc"
+        },
         {"scan",
 #include "kernels/scan.inc"
         },
@@ -545,6 +560,57 @@ Tensor gpu_ger(float alpha, const Tensor& x, const Tensor& y, const Tensor& a, D
     return out;
 }
 
+static const char* name_of(RowsOp op) {
+    switch (op) {
+    case RowsOp::softmax: return "softmax";
+    case RowsOp::log_softmax: return "log_softmax";
+    case RowsOp::layer_norm: return "layer_norm";
+    case RowsOp::rms_norm: return "rms_norm";
+    case RowsOp::var: return "var";
+    case RowsOp::std: return "std";
+    }
+    return "rows";
+}
+
+struct GpuRowsParams { // rows.h's RowsParams
+    uint32_t rows, n, x_off, has_w, has_b, w_off, b_off, w_groups, w_per, w_inner;
+    float eps;
+    uint32_t causal, causal_l;
+    int32_t causal_shift;
+};
+
+Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weights, float eps, const Kernel& how) {
+    require_small_storage(name_of(op), x);
+    const int64_t rows = n == 0 ? 0 : numel(x) / n;
+    const bool per_row = op == RowsOp::var || op == RowsOp::std;
+    Tensor out = device_empty(per_row ? Shape{rows} : x.shape, how.device, Writer::gpu);
+    if (rows == 0 || n == 0) {
+        return out;
+    }
+    const Tensor* w = weights.weight;
+    const Tensor* b = weights.bias;
+    GpuRowsParams p = {uint32_t(rows), uint32_t(n), uint32_t(x.offset), w ? 1u : 0u, b ? 1u : 0u,
+                       w ? uint32_t(w->offset) : 0u, b ? uint32_t(b->offset) : 0u, uint32_t(weights.groups),
+                       uint32_t(weights.per), uint32_t(weights.inner), eps, weights.causal_l > 0 ? 1u : 0u,
+                       uint32_t(std::max<int64_t>(weights.causal_l, 1)), int32_t(weights.causal_shift)};
+    GpuCall call;
+    call.kernel = "rows";
+    call.variant = "x0";
+    call.op = uint32_t(op);
+    call.buffers = {{&x, false}, {w ? w : &x, false}, {b ? b : &x, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = uint32_t(std::min<int64_t>(rows, int64_t(most_groups)));
+    // About 4 elements per thread, 32 to 512 threads (a power of two): a short row in a large workgroup
+    // would spend its time in the folds' barriers.
+    uint32_t block = 32;
+    while (block < 512 && int64_t(block) * 4 < n) {
+        block *= 2;
+    }
+    call.block = uint32_t(how.block ? how.block : int(block));
+    gpu_launch(call, how.device);
+    return out;
+}
+
 struct GpuDotParams { // dot.h's DotParams
     uint32_t n, x_off, x_stride, y_off, y_stride, items;
 };
@@ -803,11 +869,12 @@ void gpu_sort(const Tensor& values, const Tensor& indices, const Tensor& x, int 
     index32("sort", int64_t(p.lines) * padded);
     p.inner = uint32_t(inner);
     p.descending = descending ? 1 : 0;
-    // Passes with j < chunk run in shared memory: 1024 elements, two per thread.
+    // Passes with j < chunk run in shared memory: up to 2048 elements, four per thread at 512 threads (24 KB
+    // at most: i64 keys and i32 indices).
     const uint32_t block = std::min<uint32_t>(map_launch(how).block, 512);
-    p.chunk = std::min<uint32_t>(2 * block, p.padded);
+    p.chunk = std::min<uint32_t>(std::min<uint32_t>(4 * block, 2048), p.padded);
     Tensor keys = device_empty({int64_t(p.lines) * padded}, how.device, Writer::gpu, x.dtype);
-    Tensor work = device_empty({int64_t(p.lines) * padded}, how.device, Writer::gpu, DType::i64);
+    Tensor work = device_empty({int64_t(p.lines) * padded}, how.device, Writer::gpu, DType::i32);
     GpuCall call;
     call.kernel = "sort";
     call.variant = id('x', x.dtype);
@@ -856,6 +923,136 @@ void gpu_search(const Tensor& out, const Tensor& sorted, const Tensor& values, b
     call.groups = map_groups(p.count, launch, most_groups);
     call.block = launch.block;
     gpu_launch(call, how.device);
+}
+
+struct GpuSegmentsParams { // segments.h's SegmentsParams
+    uint32_t segments, d, data_off;
+};
+
+Tensor gpu_segment_sum(const Tensor& data, const Tensor& bounds, int64_t segments, const Kernel& how) {
+    require_small_storage("segment_sum", data);
+    Shape shape = data.shape;
+    shape[0] = segments;
+    Tensor out = device_empty(shape, how.device, Writer::gpu);
+    const int64_t d = data.shape[0] == 0 ? 0 : numel(data) / data.shape[0];
+    if (segments == 0 || d == 0) {
+        if (numel(out) > 0) {
+            return full_on(shape, 0, DType::f32, how.device);
+        }
+        return out;
+    }
+    GpuSegmentsParams p = {index32("segment_sum", segments), index32("segment_sum", d), uint32_t(data.offset)};
+    GpuCall call;
+    call.kernel = "segments";
+    call.variant = "x0";
+    call.op = d >= 64 ? 1 : 0;
+    call.buffers = {{&data, false}, {&bounds, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = uint32_t(std::min<int64_t>(segments, int64_t(most_groups)));
+    call.block = uint32_t(how.block ? how.block : 256);
+    gpu_launch(call, how.device);
+    return out;
+}
+
+struct GpuConvParams { // conv.h's ConvParams
+    uint32_t n, c, h, w, o, ho, wo, kh, kw, sh, sw, ph, pw, dh, dw, cg, og, x_off, w_off, b_off, has_b, count;
+};
+
+static Tensor conv_launch(int op, const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Shape shape,
+                          Device device) {
+    require_small_storage("conv2d", x);
+    Tensor out = device_empty(shape, device, Writer::gpu);
+    if (numel(out) == 0) {
+        return out;
+    }
+    const int64_t c = x.shape[1], o = weight.shape[0];
+    // OP 2 runs a 64 × 128 tile per workgroup, the others an element per thread.
+    const int64_t count = op == 2 ? x.shape[0] * s.groups * ((o / s.groups + 63) / 64) * ((s.ho * s.wo + 127) / 128) : numel(out);
+    const auto u = [](int64_t v) { return index32("conv2d", v); };
+    GpuConvParams p = {u(x.shape[0]), u(c), u(x.shape[2]), u(x.shape[3]), u(o), u(s.ho), u(s.wo), u(s.kh), u(s.kw),
+                       u(s.sh), u(s.sw), u(s.ph), u(s.pw), u(s.dh), u(s.dw), u(c / s.groups), u(o / s.groups),
+                       u(x.offset), u(weight.offset), bias ? u(bias->offset) : 0u, bias ? 1u : 0u, u(count)};
+    GpuCall call;
+    call.kernel = "conv";
+    call.variant = "x0";
+    call.op = uint32_t(op);
+    call.buffers = {{&x, false}, {&weight, false}, {bias ? bias : &weight, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.block = 256;
+    call.groups = uint32_t(std::min<int64_t>(op == 2 ? count : (count + 255) / 256, int64_t(most_groups)));
+    gpu_launch(call, device);
+    return out;
+}
+
+Tensor gpu_conv2d_tiled(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device) {
+    return conv_launch(2, x, weight, bias, s, {x.shape[0], weight.shape[0], s.ho, s.wo}, device);
+}
+
+Tensor gpu_conv2d(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device) {
+    return conv_launch(0, x, weight, bias, s, {x.shape[0], weight.shape[0], s.ho, s.wo}, device);
+}
+
+Tensor gpu_conv_patches(const Tensor& x, const Tensor& weight, const ConvShape& s, Device device) {
+    const int64_t k = x.shape[1] / s.groups * s.kh * s.kw;
+    return conv_launch(1, x, weight, nullptr, s, {x.shape[0] * s.groups, k, s.ho * s.wo}, device);
+}
+
+struct GpuPoolParams { // pool.h's PoolParams
+    uint32_t planes, h, w, ho, wo, kh, kw, sh, sw, ph, pw, x_off, include_pad, count;
+};
+
+Tensor gpu_pool(int op, const Tensor& x, const PoolShape& s, Device device, Tensor* indices) {
+    require_small_storage("pooling", x);
+    const Shape shape = {x.shape[0], x.shape[1], s.ho, s.wo};
+    Tensor out = device_empty(shape, device, Writer::gpu);
+    Tensor idx = op == 2 ? device_empty(shape, device, Writer::gpu, DType::i64) : Tensor{};
+    if (indices) {
+        *indices = idx;
+    }
+    if (numel(out) == 0) {
+        return out;
+    }
+    const auto u = [](int64_t v) { return index32("pooling", v); };
+    GpuPoolParams p = {u(x.shape[0] * x.shape[1]), u(x.shape[2]), u(x.shape[3]), u(s.ho), u(s.wo), u(s.kh), u(s.kw),
+                       u(s.sh), u(s.sw), u(s.ph), u(s.pw), u(x.offset), s.include_pad ? 1u : 0u, u(numel(out))};
+    GpuCall call;
+    call.kernel = "pool";
+    call.variant = "x0";
+    call.op = uint32_t(op);
+    call.buffers = {{&x, false}, {&out, true}, {op == 2 ? &idx : &out, true}};
+    call.params = params_bytes(p);
+    call.block = 256;
+    call.groups = uint32_t(std::min<int64_t>((numel(out) + 255) / 256, int64_t(most_groups)));
+    gpu_launch(call, device);
+    return out;
+}
+
+struct GpuTriangleParams { // triangle.h's TriangleParams
+    uint32_t count, rows, columns, x_off;
+    int32_t diagonal;
+};
+
+Tensor gpu_triangle(const Tensor& x, int64_t diagonal, bool upper, Device device) {
+    require_small_storage(upper ? "triu" : "tril", x);
+    Tensor out = device_empty(x.shape, device, Writer::gpu);
+    if (numel(out) == 0) {
+        return out;
+    }
+    const int64_t rows = x.shape[x.shape.size() - 2], columns = x.shape.back();
+    // Past ±(rows + columns) every element is kept or every one is zeroed: clamp so it fits an int.
+    const int64_t d = std::clamp<int64_t>(diagonal, -(rows + columns), rows + columns);
+    GpuTriangleParams p = {index32("tril", numel(x)), index32("tril", rows), index32("tril", columns), index32("tril", x.offset),
+                           int32_t(d)};
+    GpuCall call;
+    call.kernel = "triangle";
+    call.variant = "x0";
+    call.op = upper ? 1u : 0u;
+    call.buffers = {{&x, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.block = 256;
+    call.groups = uint32_t(std::min<int64_t>((numel(out) + 255) / 256, int64_t(most_groups)));
+    gpu_launch(call, device);
+    return out;
 }
 
 } // namespace mensurflow

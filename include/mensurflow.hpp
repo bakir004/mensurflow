@@ -21,3 +21,4 @@
 #include <mensurflow/reduction.hpp>
 #include <mensurflow/sort.hpp>
 #include <mensurflow/nn.hpp>
+#include <mensurflow/autograd.hpp>

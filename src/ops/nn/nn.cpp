@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -27,6 +28,26 @@ static Tensor standardize(const Tensor& x, const Axes& axes, float eps, const Ke
     const Tensor centered = sub(x, mean(x, axes, true, how), how);
     const Tensor variance = mean(square(centered, how), axes, true, how);
     return mul(centered, rsqrt(unary(UnaryOp::affine, variance, how, 1, eps), how), how);
+}
+
+// The Kernel to normalize x with the rows kernel: on a GPU, x contiguous; else none.
+static std::optional<Kernel> rows_on_gpu(const char* op, const Tensor& x, const Tensor* weight, const Tensor* bias,
+                                         const Kernel& how) {
+    Kernel k = how;
+    k.device = op_device(op, how.device, {{"x", &x}, {"weight", weight}, {"bias", bias}});
+    if (k.device.kind == DeviceKind::cpu || !is_contiguous(x)) {
+        return std::nullopt;
+    }
+    return k;
+}
+
+// The rows kernel over rows of n with contiguous copies of weight and bias.
+static Tensor normalized_rows(RowsOp op, const Tensor& x, int64_t n, const Tensor* weight, const Tensor* bias,
+                              RowsWeights layout, float eps, const Kernel& k) {
+    const Tensor w = weight ? contiguous(*weight, k) : Tensor{}, b = bias ? contiguous(*bias, k) : Tensor{};
+    layout.weight = weight ? &w : nullptr;
+    layout.bias = bias ? &b : nullptr;
+    return gpu_rows(op, x, n, layout, eps, k);
 }
 
 // t * weight + bias, either optional; `shaped` reshapes each to broadcast against t.
@@ -77,6 +98,9 @@ Tensor layer_norm(const Tensor& x, const Shape& normalized_shape, const Tensor* 
     require_parameter("layer_norm", "weight", weight, normalized_shape);
     require_parameter("layer_norm", "bias", bias, normalized_shape);
     require_eps("layer_norm", eps);
+    if (const std::optional<Kernel> k = rows_on_gpu("layer_norm", x, weight, bias, how)) {
+        return normalized_rows(RowsOp::layer_norm, x, numel(normalized_shape), weight, bias, {}, eps, *k);
+    }
     return scale_shift(standardize(x, axes, eps, how), weight, bias, normalized_shape, how);
 }
 
@@ -87,6 +111,9 @@ Tensor rms_norm(const Tensor& x, const Shape& normalized_shape, const Tensor* we
     const Axes axes = trailing_axes("rms_norm", x, normalized_shape);
     require_parameter("rms_norm", "weight", weight, normalized_shape);
     require_eps("rms_norm", eps);
+    if (const std::optional<Kernel> k = rows_on_gpu("rms_norm", x, weight, nullptr, how)) {
+        return normalized_rows(RowsOp::rms_norm, x, numel(normalized_shape), weight, nullptr, {}, eps, *k);
+    }
     const Tensor mean_square = mean(square(x, how), axes, true, how);
     const Tensor y = mul(x, rsqrt(unary(UnaryOp::affine, mean_square, how, 1, eps), how), how);
     return scale_shift(y, weight, nullptr, normalized_shape, how);
@@ -150,6 +177,11 @@ Tensor group_norm(const Tensor& x, int64_t groups, const Tensor* weight, const T
     require_parameter("group_norm", "weight", weight, {channels});
     require_parameter("group_norm", "bias", bias, {channels});
     require_eps("group_norm", eps);
+    if (const std::optional<Kernel> k = rows_on_gpu("group_norm", x, weight, bias, how)) {
+        const int64_t spatial = channels == 0 ? 0 : numel(x) / (x.shape[0] * channels);
+        const RowsWeights layout = {.groups = groups, .per = channels / groups, .inner = std::max<int64_t>(spatial, 1)};
+        return normalized_rows(RowsOp::layer_norm, x, channels / groups * spatial, weight, bias, layout, eps, *k);
+    }
     const Tensor grouped = reshape(x, {x.shape[0], groups, -1});
     const Tensor y = reshape(standardize(grouped, 2, eps, how), x.shape);
     return scale_shift(y, weight, bias, channel_shape(channels, rank(x)), how);
@@ -404,6 +436,12 @@ Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor
         const Tensor hidden = scalar_on(-INFINITY, DType::f32, on.device);
         Tensor m = mask->dtype == DType::boolean ? where(*mask, scalar_on(0, DType::f32, on.device), hidden, on) : *mask;
         scores = add(scores, reshape(contiguous(broadcast_to(m, scores_shape), on), scores.shape), on);
+    }
+    if (causal && on.device.kind != DeviceKind::cpu) { // the mask inside the softmax kernel: no mask tensor
+        const Tensor probs = gpu_rows(RowsOp::softmax, contiguous(scores, on), s, {.causal_l = l, .causal_shift = s - l}, 0, on);
+        Shape out_shape(q.shape.begin(), q.shape.end() - 1);
+        out_shape.push_back(dv);
+        return reshape(gemm_strided_batched(probs, v3, nullptr, {}, g), out_shape);
     }
     if (causal) { // -inf where key j comes after query i (j > i + S - L), made where the scores are
         const Tensor i = reshape(arange(0, double(l), 1, DType::i64, on.device), {l, 1});

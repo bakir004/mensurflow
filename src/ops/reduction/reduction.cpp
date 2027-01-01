@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 
 namespace mensurflow {
@@ -210,6 +211,26 @@ Tensor mean(const Tensor& x, Axes axes, bool keepdim, Kernel how) {
     return reduce(ReduceOp::sum, x, axes, keepdim, n == 0 ? NAN : 1.0 / double(n), how);
 }
 
+// var or std of x over only its last axis, on a GPU with the rows kernel: x contiguous and enough rows to
+// fill the GPU (a workgroup per row). Else none.
+static std::optional<Tensor> rows_variance(RowsOp op, const Tensor& x, const std::vector<int>& reduced, double scale,
+                                           bool keepdim, const Kernel& how) {
+    Kernel k = how;
+    k.device = op_device(op == RowsOp::var ? "var" : "std", how.device, {{"x", &x}});
+    const int64_t n = rank(x) == 0 ? 0 : x.shape.back();
+    if (k.device.kind == DeviceKind::cpu || reduced.size() != 1 || reduced[0] != rank(x) - 1 || !is_contiguous(x) ||
+        n == 0 || (numel(x) / n < 64 && n > 65536)) {
+        return std::nullopt;
+    }
+    Shape shape = x.shape;
+    if (keepdim) {
+        shape.back() = 1;
+    } else {
+        shape.pop_back();
+    }
+    return reshape(gpu_rows(op, x, n, {}, float(scale), k), shape);
+}
+
 Tensor var(const Tensor& x, Axes axes, double correction, bool keepdim, Kernel how) {
     const TunedScope tuned("var", gpu_use, how, {x}, {axes_option("var", x, axes)},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { var(in[0], axes, correction, keepdim, k); });
@@ -218,15 +239,28 @@ Tensor var(const Tensor& x, Axes axes, double correction, bool keepdim, Kernel h
     if (correction < 0) {
         op_error("var", "correction must not be negative");
     }
-    const int64_t n = reduced_count(x, reduce_axes("var", x, axes));
+    const std::vector<int> reduced = reduce_axes("var", x, axes);
+    const int64_t n = reduced_count(x, reduced);
+    const double scale = 1.0 / std::max(double(n) - correction, 0.0);
+    if (const std::optional<Tensor> v = rows_variance(RowsOp::var, x, reduced, scale, keepdim, how)) {
+        return *v;
+    }
     const Tensor deviation = sub(x, mean(x, axes, true, how), how);
-    return reduce(ReduceOp::sum_squares, deviation, axes, keepdim, 1.0 / std::max(double(n) - correction, 0.0), how);
+    return reduce(ReduceOp::sum_squares, deviation, axes, keepdim, scale, how);
 }
 
 Tensor std(const Tensor& x, Axes axes, double correction, bool keepdim, Kernel how) {
     const TunedScope tuned("std", gpu_use, how, {x}, {axes_option("std", x, axes)},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { std(in[0], axes, correction, keepdim, k); });
     how = tuned.how;
+    require_dtype("std", "x", x, {DType::f32});
+    const std::vector<int> reduced = reduce_axes("std", x, axes);
+    const double scale = 1.0 / std::max(double(reduced_count(x, reduced)) - correction, 0.0);
+    if (correction >= 0) {
+        if (const std::optional<Tensor> v = rows_variance(RowsOp::std, x, reduced, scale, keepdim, how)) {
+            return *v;
+        }
+    }
     return sqrt(var(x, axes, correction, keepdim, how), how);
 }
 
@@ -324,11 +358,25 @@ static Tensor scan(const char* op, bool product, const Tensor& x, int axis, bool
 Tensor cumsum(const Tensor& x, int axis, bool reverse, Kernel how) { return scan("cumsum", false, x, axis, reverse, how); }
 Tensor cumprod(const Tensor& x, int axis, bool reverse, Kernel how) { return scan("cumprod", true, x, axis, reverse, how); }
 
+// The Kernel to run softmax over axis with the rows kernel: on a GPU, along x's last axis, x contiguous.
+static std::optional<Kernel> rows_on_gpu(const char* op, const Tensor& x, int axis, const Kernel& how) {
+    Kernel k = how;
+    k.device = op_device(op, how.device, {{"x", &x}});
+    if (k.device.kind == DeviceKind::cpu || rank(x) == 0 || !is_contiguous(x) ||
+        normalize_axis(op, axis, rank(x)) != rank(x) - 1) {
+        return std::nullopt;
+    }
+    return k;
+}
+
 Tensor softmax(const Tensor& x, int axis, Kernel how) {
     const TunedScope tuned("softmax", gpu_use, how, {x}, {axes_option("softmax", x, axis)},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { softmax(in[0], axis, k); });
     how = tuned.how;
     require_dtype("softmax", "x", x, {DType::f32});
+    if (const std::optional<Kernel> k = rows_on_gpu("softmax", x, axis, how)) {
+        return gpu_rows(RowsOp::softmax, x, x.shape.back(), {}, 0, *k);
+    }
     const Tensor e = exp(sub(x, finite_max(x, axis, how), how), how);
     return div(e, sum(e, axis, true, how), how);
 }
@@ -338,6 +386,9 @@ Tensor log_softmax(const Tensor& x, int axis, Kernel how) {
                            [=](const std::vector<Tensor>& in, const Kernel& k) { log_softmax(in[0], axis, k); });
     how = tuned.how;
     require_dtype("log_softmax", "x", x, {DType::f32});
+    if (const std::optional<Kernel> k = rows_on_gpu("log_softmax", x, axis, how)) {
+        return gpu_rows(RowsOp::log_softmax, x, x.shape.back(), {}, 0, *k);
+    }
     const Tensor shifted = sub(x, finite_max(x, axis, how), how);
     return sub(shifted, log(sum(exp(shifted, how), axis, true, how), how), how);
 }
