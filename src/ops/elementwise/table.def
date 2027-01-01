@@ -11,7 +11,7 @@
 // Kinds: F   f32 in, f32 out (math)              N   f32, i32 or i64 in, the same out (arithmetic)
 //        I   i32 or i64 in, the same out (bits)  P   any dtype in, bool out (comparisons, logic)
 //        FP  f32 in, bool out (isnan)           A   any dtype in, the same out (copies)
-// The GPU kernels run F, N and A ops on f32; the others are CPU only.
+// Every kind runs on every device (the GPU's map kernel is compiled once per input and output dtype).
 
 #ifndef MF_UNARY
 #define MF_UNARY(code, name, kind, expression)

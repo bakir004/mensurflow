@@ -174,8 +174,14 @@ target_include_directories(mensurflow
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(mensurflow PUBLIC cxx_std_20)
+if(WIN32)
+    # <windows.h> (device and CPU detection) would otherwise define min and max as macros.
+    target_compile_definitions(mensurflow PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 if(MSVC)
-    target_compile_options(mensurflow PRIVATE /W4 /openmp:llvm) # /openmp:llvm: OpenMP 3.1 plus simd; plain /openmp is 2.0
+    # /openmp:llvm: OpenMP 3.1 (plain /openmp is 2.0); `omp simd` would need /openmp:experimental, so
+    # MF_OMP_SIMD leaves it out there.
+    target_compile_options(mensurflow PRIVATE /W4 /openmp:llvm)
 else()
     target_compile_options(mensurflow PRIVATE -Wall -Wextra -Wpedantic)
     # `omp simd` asks for vectorization; clang notes each loop it could not vectorize (those calling libm).

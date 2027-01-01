@@ -120,7 +120,8 @@ void cpu_reverse_sequence(const Tensor& out, const Tensor& x, const Tensor& leng
         using T = decltype(zero);
         const T* in = data<const T>(packed);
         T* o = data<T>(out);
-#pragma omp parallel for num_threads(threads) schedule(static)
+        const int team = threads; // a local: MSVC's OpenMP does not see a generic lambda's captures in clauses
+#pragma omp parallel for num_threads(team) schedule(static)
         for (int64_t i = 0; i < count; ++i) {
             const int64_t t = (i / strides[size_t(seq_axis)]) % shape[size_t(seq_axis)];
             const int64_t b = (i / strides[size_t(batch_axis)]) % shape[size_t(batch_axis)];
