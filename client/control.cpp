@@ -6,6 +6,8 @@
 // the speed, never the result, so every variant below must print the same numbers.
 #include "client.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 

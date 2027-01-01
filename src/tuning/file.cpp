@@ -10,6 +10,7 @@
 // fastest device), and the times. A file copied to another machine has no matching entries.
 #include "tuning.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

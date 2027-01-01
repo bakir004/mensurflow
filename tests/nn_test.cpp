@@ -2,6 +2,7 @@
 // losses on the CPU). Public header only.
 #include <mensurflow.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

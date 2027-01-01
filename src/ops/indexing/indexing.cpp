@@ -17,6 +17,7 @@
 #include "ops/tuned.hpp"
 #include "tensor/tensor.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 

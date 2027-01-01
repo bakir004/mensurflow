@@ -7,6 +7,7 @@
 #include "runtime/memory.hpp"
 #include "runtime/stream.hpp"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 

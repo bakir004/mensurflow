@@ -1,6 +1,7 @@
 // Sorting, search, segment reductions and the random tensors. CPU. Public header only.
 #include <mensurflow.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

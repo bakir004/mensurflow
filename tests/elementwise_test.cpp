@@ -3,6 +3,7 @@
 // cast, and the argument errors. Through the public header only.
 #include <mensurflow.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

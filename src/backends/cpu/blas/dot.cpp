@@ -18,7 +18,11 @@ static float dot_scalar(const float* x, int64_t x_stride, const float* y, int64_
 static float dot_simd(const float* x, int64_t x_stride, const float* y, int64_t y_stride, int64_t n,
                       int threads) {
     float sum = 0;
+#ifdef _MSC_VER // MSVC's OpenMP takes simd only on its own loop, not combined: it vectorizes this itself
+#pragma omp parallel for num_threads(threads) reduction(+ : sum)
+#else
 #pragma omp parallel for simd num_threads(threads) reduction(+ : sum)
+#endif
     for (int64_t i = 0; i < n; ++i) {
         sum += x[i * x_stride] * y[i * y_stride];
     }

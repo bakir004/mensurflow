@@ -1,5 +1,6 @@
 #include "backends/cpu/loop.hpp"
 
+#include <algorithm>
 #include <numeric>
 
 namespace mensurflow {

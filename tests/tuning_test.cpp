@@ -91,7 +91,8 @@ static void check_heuristics() {
         if (!v.empty() && value_of(v, "a") == 0) {
             throw std::invalid_argument("rejected");
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(150 * (1 + distance(v))));
+        // 1 ms a step: well above how much a sleep overshoots on a busy CI machine.
+        std::this_thread::sleep_for(std::chrono::microseconds(1000 * (1 + distance(v))));
     };
     for (mf::TuneMethod method : {mf::TuneMethod::genetic, mf::TuneMethod::annealing}) {
         mf::TuneOptions options;

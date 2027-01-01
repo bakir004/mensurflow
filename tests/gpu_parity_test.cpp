@@ -4,6 +4,7 @@
 // header only. The CPU kernels themselves are checked against references in the other tests.
 #include <mensurflow.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

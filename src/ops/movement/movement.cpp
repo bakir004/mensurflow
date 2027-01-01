@@ -13,6 +13,7 @@
 #include "ops/tuned.hpp"
 #include "tensor/tensor.hpp"
 
+#include <algorithm>
 #include <string>
 
 namespace mensurflow {
