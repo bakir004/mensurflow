@@ -256,13 +256,16 @@ MF_FN float mf_floor_div(float x, float y) { return floor(x / y); }
 
 // Integers: as the CPU's (C semantics written out, since GLSL leaves % of negatives undefined): division
 // truncates and by 0 gives 0, the remainder has the dividend's sign, shifts outside [0, width) give 0 to
-// the left and the sign to the right.
+// the left and the sign to the right. Every division goes through mf_divisor, which is never 0 or -1:
+// selecting after dividing would still divide by 0 where a vectorizer computes both sides (and crashed
+// MSVC's optimizer outright).
 #define MF_INTEGER_FUNCTIONS(T, WIDTH)                                                                     \
     MF_FN T mf_abs(T x) { return x < T(0) ? T(-x) : x; }                                                  \
-    MF_FN T mf_div(T x, T y) { return y == T(0) ? T(0) : (y == T(-1) ? T(-x) : T(x / y)); }               \
+    MF_FN T mf_divisor(T y) { return (y == T(0) || y == T(-1)) ? T(1) : y; }                              \
+    MF_FN T mf_div(T x, T y) { return y == T(0) ? T(0) : (y == T(-1) ? T(-x) : T(x / mf_divisor(y))); }   \
     MF_FN T mf_maximum(T x, T y) { return x > y ? x : y; }                                                \
     MF_FN T mf_minimum(T x, T y) { return x < y ? x : y; }                                                \
-    MF_FN T mf_fmod(T x, T y) { return (y == T(0) || y == T(-1)) ? T(0) : T(x - (x / y) * y); }          \
+    MF_FN T mf_fmod(T x, T y) { return (y == T(0) || y == T(-1)) ? T(0) : T(x - (x / mf_divisor(y)) * y); } \
     MF_FN T mf_remainder(T x, T y) {                                                                      \
         const T r = mf_fmod(x, y);                                                                        \
         return (r != T(0) && ((r < T(0)) != (y < T(0)))) ? T(r + y) : r;                                  \
