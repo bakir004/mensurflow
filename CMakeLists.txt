@@ -176,7 +176,8 @@ target_include_directories(mensurflow
 target_compile_features(mensurflow PUBLIC cxx_std_20)
 if(WIN32)
     # <windows.h> (device and CPU detection) would otherwise define min and max as macros.
-    target_compile_definitions(mensurflow PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    # _CRT_SECURE_NO_WARNINGS: getenv and sscanf are standard C++, not the deprecated functions MSVC calls them.
+    target_compile_definitions(mensurflow PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 endif()
 if(MSVC)
     # /openmp:llvm: OpenMP 3.1 (plain /openmp is 2.0); `omp simd` would need /openmp:experimental, so

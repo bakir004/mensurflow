@@ -16,8 +16,15 @@
 #include <cstdio>
 #include <functional>
 #include <string>
-#include <sys/resource.h>
 #include <vector>
+
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
 
 namespace mf = mensurflow;
 using mf::Device;
@@ -152,6 +159,23 @@ double now_ns() {
 
 } // namespace
 
+// The process's peak resident memory, in bytes.
+static long long peak_rss_bytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
+    return (long long)counters.PeakWorkingSetSize;
+#else
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return (long long)usage.ru_maxrss; // bytes on macOS
+#else
+    return (long long)usage.ru_maxrss * 1024; // kilobytes on Linux
+#endif
+#endif
+}
+
 int main(int argc, char** argv) {
     mf::TuneOptions tuning = mf::tuning_options();
     if (tuning.file.empty()) {
@@ -252,13 +276,6 @@ int main(int argc, char** argv) {
         }
         std::fflush(stdout);
     }
-    rusage usage{};
-    getrusage(RUSAGE_SELF, &usage);
-#ifdef __APPLE__
-    const long long rss = (long long)usage.ru_maxrss; // bytes on macOS
-#else
-    const long long rss = (long long)usage.ru_maxrss * 1024; // kilobytes on Linux
-#endif
-    std::printf("{\"side\": \"ours\", \"process_max_rss_bytes\": %lld}\n", rss);
+    std::printf("{\"side\": \"ours\", \"process_max_rss_bytes\": %lld}\n", peak_rss_bytes());
     return 0;
 }

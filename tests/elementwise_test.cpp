@@ -113,7 +113,7 @@ static const std::vector<UnaryCase>& unary_cases() {
         {"celu", [](auto& x, auto h) { return mf::celu(x, 2.0f, h); }, [](double x) { return x > 0 ? x : 2 * std::expm1(x / 2); }, -3, 3},
         {"gelu", [](auto& x, auto h) { return mf::gelu(x, false, h); }, [](double x) { return 0.5 * x * (1 + std::erf(x / std::sqrt(2.0))); }, -5, 5},
         {"gelu_tanh", [](auto& x, auto h) { return mf::gelu(x, true, h); },
-         [](double x) { return 0.5 * x * (1 + std::tanh(std::sqrt(2 / M_PI) * (x + 0.044715 * x * x * x))); }, -5, 5},
+         [](double x) { return 0.5 * x * (1 + std::tanh(std::sqrt(2 / 3.14159265358979323846) * (x + 0.044715 * x * x * x))); }, -5, 5},
         {"silu", [](auto& x, auto h) { return mf::silu(x, h); }, [](double x) { return x * sigmoid_ref(x); }, -9, 9},
         {"mish", [](auto& x, auto h) { return mf::mish(x, h); }, [](double x) { return x * std::tanh(softplus_ref(x)); }, -9, 9},
         {"softplus", [](auto& x, auto h) { return mf::softplus(x, 1.0f, 20.0f, h); }, softplus_ref, -9, 30},
