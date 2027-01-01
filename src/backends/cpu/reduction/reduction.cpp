@@ -164,7 +164,7 @@ void cpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool r
         const T* in = data<const T>(packed);
         Out* o = data<Out>(out);
         // One line per (outer, inner) pair: its elements are `inner` apart.
-        const int team = threads; // a local: MSVC's OpenMP does not see a generic lambda's captures in clauses
+        const int team = threads; // a local: MSVC's OpenMP does not see a lambda's captures in clauses
 #pragma omp parallel for num_threads(team) schedule(static)
         for (int64_t line = 0; line < outer * inner; ++line) {
             const int64_t base = (line / inner) * size * inner + line % inner;

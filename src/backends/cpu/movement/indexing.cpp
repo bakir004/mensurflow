@@ -45,7 +45,8 @@ void cpu_triangle(const Tensor& out, const Tensor& x, int64_t diagonal, bool upp
         using T = decltype(zero);
         const T* in = data<const T>(packed);
         T* o = data<T>(out);
-#pragma omp parallel for num_threads(threads) schedule(static)
+        const int team = threads; // a local: MSVC's OpenMP does not see a lambda's captures in clauses
+#pragma omp parallel for num_threads(team) schedule(static)
         for (int64_t i = 0; i < count; ++i) {
             const int64_t col = i % cols, row = (i / cols) % rows;
             const bool keep = upper ? col >= row + diagonal : col <= row + diagonal;
@@ -65,7 +66,8 @@ void cpu_gather(const Tensor& out, const Tensor& x, const Tensor& indices, int a
         using T = decltype(zero);
         const T* in = data<const T>(packed);
         T* o = data<T>(out);
-#pragma omp parallel for num_threads(threads) schedule(static)
+        const int team = threads; // a local: MSVC's OpenMP does not see a lambda's captures in clauses
+#pragma omp parallel for num_threads(team) schedule(static)
         for (int64_t i = 0; i < count; ++i) {
             int64_t rest = i, at = 0;
             for (int d = int(shape.size()) - 1; d >= 0; --d) {
@@ -89,7 +91,8 @@ void cpu_index_select(const Tensor& out, const Tensor& x, const Tensor& indices,
         const T* in = data<const T>(packed);
         T* o = data<T>(out);
         // One row is the `inner` elements of one picked slice; rows are copied whole.
-#pragma omp parallel for num_threads(threads) schedule(static)
+        const int team = threads; // a local: MSVC's OpenMP does not see a lambda's captures in clauses
+#pragma omp parallel for num_threads(team) schedule(static)
         for (int64_t r = 0; r < rows; ++r) {
             const int64_t outer = r / picks, pick = r % picks;
             const T* source = in + (outer * in_split.size + index[size_t(pick)]) * in_split.inner;
@@ -120,7 +123,7 @@ void cpu_reverse_sequence(const Tensor& out, const Tensor& x, const Tensor& leng
         using T = decltype(zero);
         const T* in = data<const T>(packed);
         T* o = data<T>(out);
-        const int team = threads; // a local: MSVC's OpenMP does not see a generic lambda's captures in clauses
+        const int team = threads; // a local: MSVC's OpenMP does not see a lambda's captures in clauses
 #pragma omp parallel for num_threads(team) schedule(static)
         for (int64_t i = 0; i < count; ++i) {
             const int64_t t = (i / strides[size_t(seq_axis)]) % shape[size_t(seq_axis)];

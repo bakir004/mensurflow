@@ -219,6 +219,17 @@ void cpu_map(const Tensor& out, int threads, bool simd, F f, const Tensor& x, co
     }
 }
 
+// Writes `value` to every element of `out` (a host tensor or a view into one), reading nothing.
+template <class T>
+void cpu_fill(const Tensor& out, int threads, T value) {
+    T* o = data<T>(out) - out.offset;
+    for_segments(map_loop(out, {}), threads, [&](int64_t count, const int64_t* at, const int64_t* step) {
+        for (int64_t j = 0; j < count; ++j) {
+            o[at[0] + j * step[0]] = value;
+        }
+    });
+}
+
 // ---- reductions ----
 
 // A reduction of x over some axes: each output element (row-major over the kept axes) reads `n` input
@@ -285,9 +296,10 @@ void reduce_all(const ReduceLoop& loop, int threads, bool simd, const R& r, type
     const int64_t per_chunk = (loop.n + chunks - 1) / chunks;
     std::vector<typename R::Acc> partial(static_cast<size_t>(chunks));
     for_segments(loop.loop, 1, [&](int64_t count, const int64_t* at, const int64_t* step) {
+        const int team = threads; // a local: MSVC's OpenMP does not see a lambda's captures in clauses
         for (int64_t j = 0; j < count; ++j) {
             const T* base = x + at[1] + j * step[1];
-#pragma omp parallel for num_threads(threads) schedule(static)
+#pragma omp parallel for num_threads(team) schedule(static)
             for (int64_t c = 0; c < chunks; ++c) {
                 const int64_t first = c * per_chunk, last = std::min(loop.n, first + per_chunk);
                 partial[size_t(c)] =

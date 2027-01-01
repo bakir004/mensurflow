@@ -15,13 +15,17 @@ namespace {
 
 // One map per dtype the kind allows; the kind is a template parameter, so an expression is compiled only
 // for its own dtypes (~x for integers only). The controller has checked the dtypes and made `out`.
-template <OpKind Kind, class F>
+// fill writes `a` without reading x: as a map that ignores its input it crashed MSVC's optimizer, and
+// `if constexpr` in a template never instantiates the discarded map.
+template <UnaryOp Op, OpKind Kind, class F>
 void run_unary(const Tensor& out, const Tensor& x, int threads, bool simd, F f) {
     const auto same = [&](auto zero) {
         using T = decltype(zero);
         cpu_map<T, T>(out, threads, simd, f, x);
     };
-    if constexpr (Kind == OpKind::F) {
+    if constexpr (Op == UnaryOp::fill) {
+        with_dtype(x.dtype, [&](auto zero) { cpu_fill(out, threads, f(zero)); });
+    } else if constexpr (Kind == OpKind::F) {
         same(float{});
     } else if constexpr (Kind == OpKind::FP) {
         cpu_map<uint8_t, float>(out, threads, simd, f, x);
@@ -76,7 +80,7 @@ void cpu_unary(UnaryOp op, const Tensor& out, const Tensor& x, float a, float b,
     switch (op) {
 #define MF_UNARY(code, name, kind, expression)                                                               \
     case UnaryOp::name:                                                                                      \
-        return run_unary<OpKind::kind>(out, x, threads, simd, [=](auto x) {                                       \
+        return run_unary<UnaryOp::name, OpKind::kind>(out, x, threads, simd, [=](auto x) {                \
             using T [[maybe_unused]] = decltype(x);                                                          \
             return expression;                                                                               \
         });
