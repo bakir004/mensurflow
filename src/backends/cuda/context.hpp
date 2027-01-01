@@ -30,6 +30,10 @@ struct CudaFunctions {
     int (*cublasCreate)(void** handle) = nullptr;
     int (*cublasSgemm)(void* handle, int trans_a, int trans_b, int m, int n, int k, const float* alpha, const float* a,
                        int lda, const float* b, int ldb, const float* beta, float* c, int ldc) = nullptr;
+    int (*cublasSgemmStridedBatched)(void* handle, int trans_a, int trans_b, int m, int n, int k, const float* alpha,
+                                     const float* a, int lda, long long stride_a, const float* b, int ldb,
+                                     long long stride_b, const float* beta, float* c, int ldc, long long stride_c,
+                                     int batch) = nullptr;
     int (*cublasSgemv)(void* handle, int trans, int m, int n, const float* alpha, const float* a, int lda,
                        const float* x, int incx, const float* beta, float* y, int incy) = nullptr;
     int (*cublasSgeam)(void* handle, int trans_a, int trans_b, int m, int n, const float* alpha, const float* a,

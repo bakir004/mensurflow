@@ -1,5 +1,5 @@
 // Reductions over one strided run per output (ReduceOp, src/ops/reduction/reduction.hpp): OP 0 sum, 1 prod,
-// 2 max, 3 min, 4 sum of squares, 5 any, 6 all, 7 argmax, 8 argmin. X_ID is x's dtype, O_ID the result's:
+// 2 max, 3 min, 4 sum of squares, 5 any, 6 all, 7 argmax, 8 argmin, 9 sum of |x|. X_ID is x's dtype, O_ID the result's:
 // x's for max and min, bool for any and all, i64 for the arg ops and integer sums and products. Values are
 // combined in f32 for f32 and in i64 otherwise; NaN wins in max, min and the arg ops, and an arg op's ties
 // go to the first index, as on the CPU.
@@ -34,9 +34,9 @@ MF_FN ACC mf_identity(int op) {
     return (op == 1 || op == 6) ? ACC(1) : op == 2 ? mf_lowest() : op == 3 ? mf_highest() : ACC(0);
 }
 
-// A value as the op adds it up: squared for sum of squares, 0 or 1 for any and all.
+// A value as the op adds it up: squared for sum of squares, |v| for sum of |x|, 0 or 1 for any and all.
 MF_FN ACC mf_prepare(int op, ACC v) {
-    return op == 4 ? v * v : (op == 5 || op == 6) ? (v != ACC(0) ? ACC(1) : ACC(0)) : v;
+    return op == 4 ? v * v : op == 9 ? (v < ACC(0) ? -v : v) : (op == 5 || op == 6) ? (v != ACC(0) ? ACC(1) : ACC(0)) : v;
 }
 
 MF_FN ACC mf_combine(int op, ACC a, ACC b) {
@@ -82,15 +82,15 @@ MF_SHARED(u32, partial_index, 1024)
 
 #elif MF_PART == 4
 const int op = OP;
-const bool arg = op >= 7;
+const bool arg = op == 7 || op == 8;
 if (p.mode == 0u) { // one thread per output
     for (u32 o = GID; o < p.outputs; o += NTHREADS) {
         u32 at;
         MF_OFFSET(at, p.x_off, o, p.rank, p.shape, p.x_str)
         ACC acc = mf_identity(op);
         u32 best = MF_NONE;
-        for (u32 j = 0u; j < p.n; ++j, at += p.stride) {
-            const ACC v = ACC(XC(x_[at]));
+        for (u32 j = 0u; j < p.n; ++j) { // x_[at + j * stride], not a running offset: see gemv.h
+            const ACC v = ACC(XC(x_[at + j * p.stride]));
             if (arg) {
                 if (mf_beats(op, acc, best, v, j)) {
                     acc = v;

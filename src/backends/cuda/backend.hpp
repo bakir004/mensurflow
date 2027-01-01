@@ -33,6 +33,8 @@ void cuda_flush(int index);
 // One entry function per op, called by the op's controller (src/ops/) after its checks.
 Tensor cuda_dot(const Tensor& x, const Tensor& y, const DotKernel& how);
 Tensor cuda_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, const GemmKernel& how);
+// alpha·op(A[i])·op(B[i]) for each i, as [batch, m, n]: A and B contiguous [batch, ., .] (gemm_strided_batched).
+Tensor cuda_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& what, const GemmKernel& how);
 
 // The ops outside BLAS run our own kernels (src/backends/kernels/), compiled with NVRTC: src/backends/gpu.cpp
 // builds each dispatch, this runs it (launch.cpp).

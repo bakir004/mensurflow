@@ -37,10 +37,13 @@ Device metal(int index = 0);
 Device vulkan(int index = 0);
 
 std::string name(Device device);              // "auto", "cpu", "cuda:0", "metal:0", "vulkan:0"
+std::string to_string(Device device);         // the same as name()
+const char* kind_name(DeviceKind kind);       // "auto", "cuda", "metal", "vulkan", "cpu"
 Device parse_device(const std::string& text); // the inverse of name(); "cuda" means "cuda:0", "gpu:1" gpu(1)
 
 std::vector<Device> list_devices(); // every device this machine and build can run on, best first
 bool is_available(Device device);
+bool device_available(Device device); // the same as is_available()
 std::string description(Device device); // the hardware's name, e.g. "Apple M3 Pro"; throws if not available
 Device best_device(); // the first of list_devices(): cuda, then metal, then vulkan, then cpu
 
@@ -62,8 +65,10 @@ struct DeviceOptions {
     bool schedule = true;
     // Reusing buffers: a buffer freed when its last tensor dies goes to a free list, by size, and the next
     // tensor of that size on the device takes it instead of allocating; a GPU op may take it even while
-    // earlier commands still read it, ordered by a barrier. Off: every tensor gets a new buffer, and a freed
-    // one is destroyed once the GPU has finished with it. Used on Vulkan, Metal and CUDA.
+    // earlier commands still read it, ordered by a barrier (on Vulkan only a buffer over 256 KiB: for a
+    // small op the barrier costs more than a new buffer, which the pool then keeps). Off: every tensor gets
+    // a new buffer, and a freed one is destroyed once the GPU has finished with it. Used on Vulkan, Metal
+    // and CUDA.
     bool reuse_buffers = true;
 };
 void configure(Device device, DeviceOptions options); // auto: every device

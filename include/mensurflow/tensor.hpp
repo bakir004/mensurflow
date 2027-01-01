@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace mensurflow {
@@ -24,6 +25,7 @@ enum class DType : uint8_t {
 };
 size_t dtype_size(DType dtype);      // bytes per element: 4, 4, 8, 1
 const char* dtype_name(DType dtype); // "f32", "i32", "i64", "bool"
+bool is_floating_point(DType dtype); // f32
 
 struct Storage; // the memory behind one or more tensors; defined in src/tensor/tensor.hpp
 
@@ -61,6 +63,15 @@ Tensor zeros(Shape shape, DType dtype = DType::f32);
 Tensor ones(Shape shape, DType dtype = DType::f32);
 Tensor full(Shape shape, double value, DType dtype = DType::f32); // value converted as by cast()
 Tensor scalar(double value, DType dtype = DType::f32);           // a 0-d tensor, which broadcasts to any shape
+Tensor empty(Shape shape, DType dtype = DType::f32); // for values written next; zero today (std::vector initializes)
+Tensor eye(int64_t n, int64_t m = -1, DType dtype = DType::f32); // n x m (m = -1: n x n), 1 on the diagonal
+// `numel(shape) * dtype_size(dtype)` bytes copied from `data` (row-major), e.g. a buffer of uint8_t for bool.
+Tensor from_host(const void* data, Shape shape, DType dtype);
+
+// The same shape and dtype as x, on x's device (made there: nothing is uploaded).
+Tensor zeros_like(const Tensor& x);
+Tensor ones_like(const Tensor& x);
+Tensor full_like(const Tensor& x, double value);
 
 // Reading
 int64_t numel(const Shape& shape); // 1 for a 0-d shape
@@ -70,6 +81,16 @@ bool is_contiguous(const Tensor& t); // row-major with no gaps
 std::vector<float> to_vector(const Tensor& t);  // every value in row-major order, as floats (a GPU tensor: downloaded once)
 std::vector<int64_t> to_ints(const Tensor& t);  // the same as integers (floats truncated toward zero)
 float item(const Tensor& t);                    // the value of a tensor with exactly one element, as a float (likewise)
+// numel(t) elements in row-major order, in t's dtype (dtype_size bytes each), into dst (downloaded once).
+void copy_to_host(const Tensor& t, void* dst);
+size_t itemsize(const Tensor& t);                  // dtype_size(t.dtype)
+size_t nbytes(const Tensor& t);                    // numel(t) * itemsize(t)
+bool shares_storage(const Tensor& a, const Tensor& b); // views of the same storage (maybe different parts)
+
+// Shapes
+Strides contiguous_strides(const Shape& shape);           // row-major: the last axis has stride 1
+Shape broadcast_shapes(const Shape& a, const Shape& b);   // NumPy's rule; throws if they do not broadcast
+std::string to_string(const Shape& shape);                // "[2, 3]"
 
 // Where the values are
 Device device_of(const Tensor& t);            // where t was made or moved to: cpu or a GPU

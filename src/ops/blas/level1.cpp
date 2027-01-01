@@ -5,6 +5,7 @@
 
 #include "ops/elementwise/elementwise.hpp"
 #include "ops/ops.hpp"
+#include "ops/reduction/reduction.hpp"
 #include "ops/tuned.hpp"
 #include "tensor/tensor.hpp"
 
@@ -23,7 +24,7 @@ Tensor asum(const Tensor& x, Kernel how) {
                            [=](const std::vector<Tensor>& in, const Kernel& k) { asum(in[0], k); });
     how = tuned.how;
     require_dtype("asum", "x", x, {DType::f32});
-    return sum(abs(x, how), {}, false, how);
+    return sum_of_abs(x, {}, false, how);
 }
 
 Tensor nrm2(const Tensor& x, Kernel how) {

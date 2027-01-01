@@ -73,18 +73,19 @@ Tensor contiguous(const Tensor& x, Kernel how) {
     return out;
 }
 
-Tensor reshape(const Tensor& x, Shape shape) {
-    require_defined("reshape", "x", x);
+// shape with its -1 inferred, checked to hold x's elements.
+static Shape resolved_shape(const char* op, const Tensor& x, Shape shape) {
+    require_defined(op, "x", x);
     int infer = -1;
     int64_t known = 1;
     for (size_t d = 0; d < shape.size(); ++d) {
         if (shape[d] == -1) {
             if (infer >= 0) {
-                op_error("reshape", "only one size may be -1 in " + shape_text(shape));
+                op_error(op, "only one size may be -1 in " + shape_text(shape));
             }
             infer = int(d);
         } else if (shape[d] < 0) {
-            op_error("reshape", "negative size in " + shape_text(shape));
+            op_error(op, "negative size in " + shape_text(shape));
         } else {
             known *= shape[d];
         }
@@ -92,19 +93,63 @@ Tensor reshape(const Tensor& x, Shape shape) {
     const int64_t count = numel(x);
     if (infer >= 0) {
         if (known == 0 || count % known != 0) {
-            op_error("reshape", "cannot infer the -1 in " + shape_text(shape) + " for " + std::to_string(count) + " elements");
+            op_error(op, "cannot infer the -1 in " + shape_text(shape) + " for " + std::to_string(count) + " elements");
         }
         shape[size_t(infer)] = count / known;
     }
     if (numel(shape) != count) {
-        op_error("reshape", shape_text(x.shape) + " has " + std::to_string(count) + " elements, " + shape_text(shape) +
-                                " has " + std::to_string(numel(shape)));
+        op_error(op, shape_text(x.shape) + " has " + std::to_string(count) + " elements, " + shape_text(shape) +
+                         " has " + std::to_string(numel(shape)));
     }
+    return shape;
+}
+
+Tensor reshape(const Tensor& x, Shape shape) {
+    shape = resolved_shape("reshape", x, std::move(shape));
     if (std::optional<Strides> strides = view_strides(x.shape, x.strides, shape)) {
         return view_of(x, std::move(shape), std::move(*strides), x.offset);
     }
     const Tensor packed = contiguous(x);
     return view_of(packed, shape, contiguous_strides(shape), packed.offset);
+}
+
+Tensor view(const Tensor& x, Shape shape) {
+    shape = resolved_shape("view", x, std::move(shape));
+    std::optional<Strides> strides = view_strides(x.shape, x.strides, shape);
+    if (!strides) {
+        op_error("view", "the strides of " + shape_text(x.shape) + " cannot read it as " + shape_text(shape) +
+                             " without a copy; call reshape(), or contiguous() first");
+    }
+    return view_of(x, std::move(shape), std::move(*strides), x.offset);
+}
+
+Tensor expand(const Tensor& x, const Shape& shape) { return broadcast_to(x, shape); }
+
+Tensor as_strided(const Tensor& x, Shape shape, Strides strides, int64_t offset) {
+    require_defined("as_strided", "x", x);
+    if (shape.size() != strides.size()) {
+        op_error("as_strided", shape_text(shape) + " and strides " + shape_text(strides) + " differ in rank");
+    }
+    if (offset < 0) {
+        offset = x.offset;
+    }
+    const int64_t elements = x.storage->bytes / int64_t(dtype_size(x.dtype));
+    int64_t last = offset;
+    for (size_t d = 0; d < shape.size(); ++d) {
+        if (shape[d] < 0 || strides[d] < 0) {
+            op_error("as_strided", "negative size or stride in " + shape_text(shape) + ", " + shape_text(strides));
+        }
+        if (shape[d] == 0) {
+            last = -1;
+            break;
+        }
+        last += (shape[d] - 1) * strides[d];
+    }
+    if (last >= elements) {
+        op_error("as_strided", "the view reaches element " + std::to_string(last) + " of a storage of " +
+                                   std::to_string(elements));
+    }
+    return view_of(x, std::move(shape), std::move(strides), offset);
 }
 
 Tensor flatten(const Tensor& x, int start_axis, int end_axis) {

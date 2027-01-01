@@ -1,10 +1,8 @@
 #include "blas.hpp"
 
-#include <mensurflow/elementwise.hpp>
-#include <mensurflow/reduction.hpp>
-
 #include "backends/cpu/backend.hpp"
 #include "backends/cuda/backend.hpp"
+#include "backends/gpu.hpp"
 #if MENSURFLOW_HAS_METAL
 #include "backends/metal/backend.hpp"
 #endif
@@ -25,8 +23,8 @@ static std::array<KernelParameter, 4> dot_parameters(const DotKernel& how) {
     return {{
         {"threads", how.threads, &threads, on_cpu, "cpu"},
         {"simd", int(how.simd), &toggle, on_cpu, "cpu"},
-        {"block", how.block, &block, on_vulkan, "vulkan"},
-        {"items", how.items, &items, on_vulkan, "vulkan"},
+        {"block", how.block, &block, on_metal_or_vulkan, "metal and vulkan"},
+        {"items", how.items, &items, on_metal_or_vulkan, "metal and vulkan"},
     }};
 }
 
@@ -89,18 +87,15 @@ Tensor dot(const Tensor& x, const Tensor& y, DotKernel how) {
     switch (device.kind) {
     case DeviceKind::cpu:
         return cpu_dot(x, y, how);
-    case DeviceKind::metal:
+    case DeviceKind::metal:  // MPS has no dot, and as a [1, n]·[n, 1] product it ran 2000x slower than the CPU
+    case DeviceKind::vulkan:
     {
-        // MPS has no reduction, and dot as a [1, n]·[n, 1] matrix product ran about 2000x slower than the
-        // CPU, so Metal runs our own kernels: the products, then the tree reduction of sum.
         Kernel k;
         k.device = device;
-        return sum(mul(x, y, k), {}, false, k);
+        k.block = how.block;
+        k.items = how.items;
+        return gpu_dot(x, y, k);
     }
-    case DeviceKind::vulkan:
-#if MENSURFLOW_HAS_VULKAN
-        return vulkan_dot(x, y, how);
-#endif
     case DeviceKind::cuda:
         return cuda_dot(x, y, how);
     case DeviceKind::automatic: // choose_device never returns auto

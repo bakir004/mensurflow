@@ -30,6 +30,7 @@ const char* name_of(ReduceOp op) {
     case ReduceOp::all: return "all";
     case ReduceOp::argmax: return "argmax";
     case ReduceOp::argmin: return "argmin";
+    case ReduceOp::sum_abs: return "sum_of_abs";
     }
     return "reduce";
 }
@@ -100,6 +101,7 @@ static void require_reduce_dtype(ReduceOp op, const Tensor& x) {
     case ReduceOp::prod:
         return require_defined(name_of(op), "x", x);
     case ReduceOp::sum_squares:
+    case ReduceOp::sum_abs:
         return require_dtype(name_of(op), "x", x, {DType::f32});
     default:
         return require_dtype(name_of(op), "x", x, {DType::f32, DType::i32, DType::i64});
@@ -169,6 +171,36 @@ Tensor sum_of_squares(const Tensor& x, Axes axes, bool keepdim, Kernel how) {
     return reduce(ReduceOp::sum_squares, x, axes, keepdim, 1, how);
 }
 
+Tensor sum_of_abs(const Tensor& x, Axes axes, bool keepdim, const Kernel& how) {
+    return reduce(ReduceOp::sum_abs, x, axes, keepdim, 1, how);
+}
+
+Tensor sum_to_shape(const Tensor& x, const Shape& shape, Kernel how) {
+    require_defined("sum_to_shape", "x", x);
+    if (shape.size() > x.shape.size()) {
+        op_error("sum_to_shape", shape_text(x.shape) + " has fewer axes than " + shape_text(shape));
+    }
+    const size_t skip = x.shape.size() - shape.size();
+    std::vector<int> axes;
+    for (size_t d = 0; d < x.shape.size(); ++d) {
+        const int64_t want = d < skip ? 1 : shape[d - skip];
+        if (d >= skip && want == x.shape[d]) {
+            continue;
+        }
+        if (want != 1) {
+            op_error("sum_to_shape", shape_text(x.shape) + " does not sum to " + shape_text(shape) + ": axis " +
+                                         std::to_string(d) + " is " + std::to_string(x.shape[d]) + ", not 1");
+        }
+        axes.push_back(int(d));
+    }
+    if (axes.empty()) {
+        return x;
+    }
+    const TunedScope tuned("sum_to_shape", gpu_use, how, {x}, {axes_option("sum_to_shape", x, Axes(axes))},
+                           [=](const std::vector<Tensor>& in, const Kernel& k) { sum_to_shape(in[0], shape, k); });
+    return reshape(sum(x, Axes(axes), true, tuned.how), shape);
+}
+
 Tensor mean(const Tensor& x, Axes axes, bool keepdim, Kernel how) {
     const TunedScope tuned("mean", gpu_use, how, {x}, {axes_option("mean", x, axes)},
                            [=](const std::vector<Tensor>& in, const Kernel& k) { mean(in[0], axes, keepdim, k); });
@@ -234,15 +266,15 @@ Tensor norm(const Tensor& x, double p, Axes axes, bool keepdim, Kernel how) {
     if (p == 2) {
         return sqrt(sum_of_squares(x, axes, keepdim, how), how);
     }
+    if (p == 1) {
+        return sum_of_abs(x, axes, keepdim, how);
+    }
     const Tensor a = abs(x, how);
     if (p == INFINITY) {
         return max(a, axes, keepdim, how);
     }
     if (p == -INFINITY) {
         return min(a, axes, keepdim, how);
-    }
-    if (p == 1) {
-        return sum(a, axes, keepdim, how);
     }
     const Tensor powered = sum(unary(UnaryOp::pow_scalar, a, how, float(p)), axes, keepdim, how);
     return unary(UnaryOp::pow_scalar, powered, how, float(1.0 / p));

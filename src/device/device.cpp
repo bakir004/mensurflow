@@ -31,7 +31,7 @@ Device cuda(int index) { return {.kind = DeviceKind::cuda, .index = index}; }
 Device metal(int index) { return {.kind = DeviceKind::metal, .index = index}; }
 Device vulkan(int index) { return {.kind = DeviceKind::vulkan, .index = index}; }
 
-static const char* kind_name(DeviceKind kind) {
+const char* kind_name(DeviceKind kind) {
     switch (kind) {
     case DeviceKind::automatic:
         return "auto";
@@ -46,6 +46,9 @@ static const char* kind_name(DeviceKind kind) {
     }
     return "unknown";
 }
+
+std::string to_string(Device device) { return name(device); }
+bool device_available(Device device) { return is_available(device); }
 
 std::string name(Device device) {
     if (device.kind == DeviceKind::automatic || device.kind == DeviceKind::cpu) {

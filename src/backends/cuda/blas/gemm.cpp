@@ -152,4 +152,34 @@ Tensor cuda_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmPa
     return out;
 }
 
+Tensor cuda_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& what, const GemmKernel& how) {
+    const int64_t batch = a.shape[0], ra = a.shape[1], ca = a.shape[2], rb = b.shape[1], cb = b.shape[2];
+    const int64_t m = what.trans_a ? ca : ra, k = what.trans_a ? ra : ca, n = what.trans_b ? rb : cb;
+    const Device device = how.device;
+    CudaContext& ctx = cuda_context(device.index);
+    std::lock_guard<std::mutex> guard(ctx.lock);
+    cuda_check(ctx, ctx.cuda->cudaSetDevice(ctx.index), "cudaSetDevice");
+    Tensor out = device_empty({batch, m, n}, device);
+    if (batch == 0 || m == 0 || n == 0) {
+        return out;
+    }
+    if (k == 0) { // no product: alpha·0
+        return gpu_zeros(ctx, device, {batch, m, n});
+    }
+    for (int64_t v : {m, n, k, batch, ca, cb}) {
+        check_int(v);
+    }
+    const float alpha = what.alpha, beta = 0;
+    // Each outᵀ (n × m, column-major) = op(B)ᵀ · op(A)ᵀ, as in cuda_gemm; matrix i is i·(rows·cols) elements on.
+    cublas_check(ctx,
+                 ctx.cuda->cublasSgemmStridedBatched(
+                     ctx.blas, what.trans_b ? cublas_op_t : cublas_op_n, what.trans_a ? cublas_op_t : cublas_op_n,
+                     int(n), int(m), int(k), &alpha, cuda_first(ctx, b), int(cb), (long long)(rb * cb),
+                     cuda_first(ctx, a), int(ca), (long long)(ra * ca), &beta, cuda_first(ctx, out), int(n),
+                     (long long)(m * n), int(batch)),
+                 "cublasSgemmStridedBatched");
+    count_work(device, 1, 1, 0);
+    return out;
+}
+
 } // namespace mensurflow

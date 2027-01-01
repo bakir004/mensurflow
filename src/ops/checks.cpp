@@ -82,6 +82,13 @@ Tensor full_on(Shape shape, double value, DType dtype, Device device) {
 
 Tensor scalar_on(double value, DType dtype, Device device) { return full_on({}, value, dtype, device); }
 
+Tensor full_like(const Tensor& x, double value) {
+    require_defined("full_like", "x", x);
+    return full_on(x.shape, value, x.dtype, device_of(x));
+}
+Tensor zeros_like(const Tensor& x) { return full_like(x, 0); }
+Tensor ones_like(const Tensor& x) { return full_like(x, 1); }
+
 Device op_device(const char* op, Device requested, std::initializer_list<NamedInput> inputs) {
     const Device device = choose_device(op, requested, inputs);
     require_inputs_on(op, device, inputs);
@@ -154,6 +161,8 @@ Shape broadcast_shapes(const char* op, const Shape& a, const Shape& b) {
     }
     return out;
 }
+
+Shape broadcast_shapes(const Shape& a, const Shape& b) { return broadcast_shapes("broadcast_shapes", a, b); }
 
 std::string dims_text(const std::vector<int64_t>& values) { return shape_text(values); }
 

@@ -1,4 +1,5 @@
-// dot: x·y. Its controller is src/ops/blas/dot.cpp; its kernels are src/backends/<backend>/blas/dot.*.
+// dot: x·y. Its controller is src/ops/blas/dot.cpp; its kernels are src/backends/{cpu,cuda}/blas/dot.cpp and, on
+// Metal and Vulkan, src/backends/kernels/dot.h.
 //
 // Like every op, it takes its tensors and then its "how" (kernel parameters, which decide only the speed).
 // Every field left at 0 or unset is chosen by the library: the tuning file first, then the kernel's
@@ -20,7 +21,7 @@ struct DotKernel {
     // CPU. The four CPU modes: threads = 1 (single-threaded) or more, each with simd off or on.
     int threads = 0;             // worker threads: 1 to the hardware threads; unset: more for more work
     Toggle simd = Toggle::unset; // vector instructions (NEON, SSE)
-    // Our Vulkan kernel. (cuBLAS and MPS choose their own.)
+    // Our Metal and Vulkan kernel (src/backends/kernels/dot.h). (cuBLAS chooses its own.)
     int block = 0; // threads per workgroup: 1, 2, 4, ..., 64, 96, ..., 1024
     int items = 0; // elements each GPU thread adds before the partial sums are combined: 1, 2, 4, ..., 256
 };

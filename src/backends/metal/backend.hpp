@@ -33,6 +33,8 @@ void metal_flush(int index);
 // MPSMatrixMultiplication on how.device. Tensors live on the host for now, so the inputs are copied into
 // Metal buffers and the result back; per-device copies in Storage remove that (docs/FINAL_PLAN.md, 2.1).
 Tensor metal_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, const GemmKernel& how);
+// alpha·op(A[i])·op(B[i]) for each i, as [batch, m, n]: A and B contiguous [batch, ., .] (gemm_strided_batched).
+Tensor metal_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& what, const GemmKernel& how);
 
 // The ops outside BLAS run our own kernels (src/backends/kernels/): src/backends/gpu.cpp builds each
 // dispatch, this runs it (launch.mm).

@@ -13,7 +13,7 @@ namespace mensurflow {
 static const uint32_t gemm_spirv[] = {
 #include "backends/vulkan/blas/gemm.spv.inc"
 };
-static const VulkanShader gemm_shader = {"gemm", gemm_spirv, sizeof(gemm_spirv), 4, 14 * sizeof(uint32_t)};
+static const VulkanShader gemm_shader = {"gemm", gemm_spirv, sizeof(gemm_spirv), 4, 16 * sizeof(uint32_t)};
 
 struct GemmPush { // gemm.comp's push constants
     uint32_t m, n, k;
@@ -21,6 +21,7 @@ struct GemmPush { // gemm.comp's push constants
     uint32_t b_off, b_row, b_col;
     uint32_t c_off, c_row, c_col;
     float alpha, beta;
+    uint32_t a_batch, b_batch;
 };
 
 // The tiles a call runs with: its own, else the defaults. 64 × 64 tiles of 8 × 4 per thread are 128
@@ -58,20 +59,24 @@ static void check_tiles(const VulkanContext& ctx, const GemmTiles& t) {
 }
 
 Tensor vulkan_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, const GemmKernel& how) {
-    const int64_t m = what.trans_a ? a.shape[1] : a.shape[0];
-    const int64_t k = what.trans_a ? a.shape[0] : a.shape[1];
-    const int64_t n = what.trans_b ? b.shape[0] : b.shape[1];
+    const size_t r = a.shape.size(); // 2, or 3 for a batch (vulkan_gemm_batched)
+    const int64_t batch = r == 3 ? a.shape[0] : 1;
+    const int64_t m = what.trans_a ? a.shape[r - 1] : a.shape[r - 2];
+    const int64_t k = what.trans_a ? a.shape[r - 2] : a.shape[r - 1];
+    const int64_t n = what.trans_b ? b.shape[r - 2] : b.shape[r - 1];
     VulkanContext& ctx = vulkan_context(how.device.index);
     const GemmTiles t = tiles_for(how.tiles);
     check_tiles(ctx, t);
 
-    Tensor out = device_empty({m, n}, how.device); // stays on this GPU until something reads it
-    if (m == 0 || n == 0) {
+    // stays on this GPU until something reads it
+    Tensor out = device_empty(r == 3 ? Shape{batch, m, n} : Shape{m, n}, how.device);
+    if (m == 0 || n == 0 || batch == 0) {
         return out;
     }
     const uint32_t groups_x = uint32_t((n + t.bn - 1) / t.bn), groups_y = uint32_t((m + t.bm - 1) / t.bm);
     if (groups_x > ctx.properties.limits.maxComputeWorkGroupCount[0] ||
-        groups_y > ctx.properties.limits.maxComputeWorkGroupCount[1]) {
+        groups_y > ctx.properties.limits.maxComputeWorkGroupCount[1] ||
+        uint64_t(batch) > ctx.properties.limits.maxComputeWorkGroupCount[2]) {
         throw std::invalid_argument("mensurflow: gemm: a " + std::to_string(m) + " × " + std::to_string(n) +
                                     " result needs more workgroups than " + ctx.name + " has; use larger bm and bn");
     }
@@ -87,10 +92,12 @@ Tensor vulkan_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const Gemm
     push.m = uint32_t(m), push.n = uint32_t(n), push.k = uint32_t(k);
     push.a_off = va.offset, push.b_off = vb.offset, push.c_off = use_c ? vc.offset : 0;
     // op(X)[i][j] is X[j][i] when transposed: swap the strides.
-    push.a_row = what.trans_a ? va.strides[1] : va.strides[0];
-    push.a_col = what.trans_a ? va.strides[0] : va.strides[1];
-    push.b_row = what.trans_b ? vb.strides[1] : vb.strides[0];
-    push.b_col = what.trans_b ? vb.strides[0] : vb.strides[1];
+    push.a_row = what.trans_a ? va.strides[r - 1] : va.strides[r - 2];
+    push.a_col = what.trans_a ? va.strides[r - 2] : va.strides[r - 1];
+    push.b_row = what.trans_b ? vb.strides[r - 1] : vb.strides[r - 2];
+    push.b_col = what.trans_b ? vb.strides[r - 2] : vb.strides[r - 1];
+    push.a_batch = r == 3 ? va.strides[0] : 0;
+    push.b_batch = r == 3 ? vb.strides[0] : 0;
     if (use_c) { // a [n] C is one row, repeated for every row of out
         push.c_row = rank(*c) == 2 ? vc.strides[0] : 0;
         push.c_col = rank(*c) == 2 ? vc.strides[1] : vc.strides[0];
@@ -100,8 +107,8 @@ Tensor vulkan_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const Gemm
 
     // vec4 loads where a row of the slice is 4 aligned, contiguous floats: rows contiguous, and the offset,
     // the row stride and the row length all multiples of 4.
-    const bool vec_a = push.a_col == 1 && push.a_off % 4 == 0 && push.a_row % 4 == 0 && k % 4 == 0;
-    const bool vec_b = push.b_col == 1 && push.b_off % 4 == 0 && push.b_row % 4 == 0 && n % 4 == 0;
+    const bool vec_a = push.a_col == 1 && push.a_off % 4 == 0 && push.a_row % 4 == 0 && push.a_batch % 4 == 0 && k % 4 == 0;
+    const bool vec_b = push.b_col == 1 && push.b_off % 4 == 0 && push.b_row % 4 == 0 && push.b_batch % 4 == 0 && n % 4 == 0;
     const bool aligned = m % t.bm == 0 && n % t.bn == 0 && k % t.bk == 0 && k > 0; // no tile crosses an edge
     const std::vector<uint32_t> constants = {uint32_t((t.bm / t.tm) * (t.bn / t.tn)), uint32_t(t.bm), uint32_t(t.bn),
                                              uint32_t(t.bk), uint32_t(t.tm), uint32_t(t.tn), vec_a, vec_b, aligned};
@@ -111,7 +118,7 @@ Tensor vulkan_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const Gemm
                          {va.buffer, vb.buffer, &result, vc.buffer},
                          1u << 2, // writes out
                          push_bytes(push),
-                         {groups_x, groups_y, 1}});
+                         {groups_x, groups_y, uint32_t(batch)}});
     return out; // the GPU has not run it yet: reading out on the host waits for it
 }
 

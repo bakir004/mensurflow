@@ -180,12 +180,13 @@ static void check_stream(mf::Device gpu) {
 }
 
 // Buffer reuse (2.4): the same chain takes the buffers of the xs it drops instead of allocating, also
-// while their ops are still queued, and gets the same values.
+// while their ops are still queued (on Vulkan for buffers over 256 KiB), and gets the same values.
 static void check_reuse(mf::Device gpu) {
-    const mf::Tensor a = counting({32, 32}, 0.125f);
+    const int64_t n = 384; // above 256 KiB, the size Vulkan reuses while its ops are queued
+    const mf::Tensor a = counting({n, n}, 0.125f * 32 / n);
     std::vector<float> want = mf::to_vector(a);
     for (int i = 0; i < 10; ++i) {
-        want = mf::to_vector(mf::matmul(mf::tensor(want, {32, 32}), a, {.device = mf::cpu()}));
+        want = mf::to_vector(mf::matmul(mf::tensor(want, {n, n}), a, {.device = mf::cpu()}));
     }
     mf::configure(gpu, {.reuse_buffers = true});
     mf::synchronize(gpu);
@@ -204,11 +205,11 @@ static void check_reuse(mf::Device gpu) {
         CHECK(s.allocations <= 3); // the first outputs; then each op takes a dropped x's buffer
     }
     CHECK(s.reuses >= 7);
-    CHECK(s.held_bytes <= 4 * 32 * 32 * 4 + mf::device_stats(gpu).pooled_bytes);
+    CHECK(s.held_bytes <= 4 * n * n * 4 + mf::device_stats(gpu).pooled_bytes);
 
     // A reused buffer holds old values. Fill one with NaN, drop it, and check that gemm with beta = 0
     // (which must not read its output) still writes clean values into it.
-    const mf::Tensor nan = mf::tensor(std::vector<float>(32 * 32, std::nanf("")), {32, 32});
+    const mf::Tensor nan = mf::tensor(std::vector<float>(size_t(n * n), std::nanf("")), {n, n});
     mf::Tensor poisoned = mf::matmul(mf::to(nan, gpu), on_gpu); // a NaN output buffer
     mf::synchronize(gpu);
     poisoned = {};

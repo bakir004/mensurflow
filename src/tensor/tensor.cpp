@@ -104,6 +104,19 @@ static Tensor host_tensor(Shape shape, DType dtype) {
 
 Tensor empty(Shape shape, DType dtype) { return host_tensor(std::move(shape), dtype); }
 
+bool is_floating_point(DType dtype) { return dtype == DType::f32; }
+
+Tensor from_host(const void* data, Shape shape, DType dtype) {
+    Tensor t = host_tensor(std::move(shape), dtype);
+    if (t.storage->bytes > 0) {
+        if (!data) {
+            throw std::invalid_argument("mensurflow: from_host() with null data for shape " + shape_text(t.shape));
+        }
+        std::memcpy(t.storage->host.data(), data, size_t(t.storage->bytes));
+    }
+    return t;
+}
+
 Tensor device_empty(Shape shape, Device device, Writer writer, DType dtype) {
     const int64_t count = numel(shape);
     Tensor t;
@@ -187,6 +200,22 @@ Tensor full(Shape shape, double value, DType dtype) {
 Tensor zeros(Shape shape, DType dtype) { return host_tensor(std::move(shape), dtype); }
 Tensor ones(Shape shape, DType dtype) { return full(std::move(shape), 1, dtype); }
 Tensor scalar(double value, DType dtype) { return full({}, value, dtype); }
+
+Tensor eye(int64_t n, int64_t m, DType dtype) {
+    if (m < 0) {
+        m = n;
+    }
+    if (n < 0) {
+        throw std::invalid_argument("mensurflow: eye(" + std::to_string(n) + ") needs n >= 0");
+    }
+    Tensor t = host_tensor({n, m}, dtype);
+    Tensor one = full({}, 1, dtype);
+    const size_t size = dtype_size(dtype);
+    for (int64_t i = 0; i < std::min(n, m); ++i) {
+        std::memcpy(t.storage->host.data() + size_t(i * m + i) * size, one.storage->host.data(), size);
+    }
+    return t;
+}
 
 template <class T, class From>
 static Tensor from_values(const std::vector<From>& values, Shape shape, DType dtype) {
@@ -311,6 +340,19 @@ float item(const Tensor& t) {
 }
 
 float Tensor::item() const { return mensurflow::item(*this); }
+
+void copy_to_host(const Tensor& t, void* dst) {
+    require_storage(t, "copy_to_host");
+    const Tensor packed = host_contiguous(t);
+    if (numel(packed) > 0) {
+        std::memcpy(dst, raw_data(packed), nbytes(packed));
+    }
+}
+
+size_t itemsize(const Tensor& t) { return dtype_size(t.dtype); }
+size_t nbytes(const Tensor& t) { return size_t(numel(t)) * itemsize(t); }
+bool shares_storage(const Tensor& a, const Tensor& b) { return a.storage && a.storage == b.storage; }
+std::string to_string(const Shape& shape) { return shape_text(shape); }
 
 Tensor transpose(const Tensor& t, int dim0, int dim1) {
     const int dims = rank(t);

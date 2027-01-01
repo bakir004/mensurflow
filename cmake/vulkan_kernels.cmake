@@ -17,7 +17,7 @@ foreach(x 0 1 2 3)
     endforeach()
 endforeach()
 list(APPEND mf_vulkan_variants scan:x0o0 scan:x1o2 scan:x2o2 scan:x3o2 generate:o0 generate:o1 generate:o2 generate:o3
-                               offsets:i1 offsets:i2 search:x0 search:x1 search:x2)
+                               offsets:i1 offsets:i2 search:x0 search:x1 search:x2 dot:x0 gemv:x0 ger:x0)
 # Kernels that use 64-bit integers or bytes whatever their variant.
 set(mf_always_int64 compact generate offsets search sort)
 set(mf_always_int8 compact where)

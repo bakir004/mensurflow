@@ -44,6 +44,13 @@ struct SumSquares : Sum<T> {
 };
 
 template <class T>
+struct SumAbs : Sum<T> {
+    using Acc = typename Sum<T>::Acc;
+    Acc term(T v) const { return Acc(v) < 0 ? -Acc(v) : Acc(v); }
+    void add(Acc& a, T v, int64_t) const { a += term(v); }
+};
+
+template <class T>
 struct Prod {
     using Acc = Wide<T>;
     using Out = SumOut<T>;
@@ -131,6 +138,8 @@ void cpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vect
             return run(Sum<T>{scale});
         case ReduceOp::sum_squares:
             return run(SumSquares<T>{{scale}});
+        case ReduceOp::sum_abs:
+            return run(SumAbs<T>{{scale}});
         case ReduceOp::prod:
             return run(Prod<T>{});
         case ReduceOp::max:

@@ -44,6 +44,7 @@ layout(push_constant) uniform Params {
     uint b_off, b_row, b_col;
     uint c_off, c_row, c_col;
     float alpha, beta; // beta = 0: C is not read
+    uint a_batch, b_batch; // a batch of matrices: workgroup z multiplies A and B that many elements on (0: one)
 } p;
 
 const uint RT = BM / TM; // threads along the tile's rows
@@ -62,6 +63,8 @@ shared vec4 Bs[2 * BK * BN / 4]; // copy s, word s·BK·BN + kk·BN + col
 
 float word(uint w, bool of_a) { return of_a ? As[w / 4][w % 4] : Bs[w / 4][w % 4]; }
 
+uint a_base, b_base; // where this workgroup's A and B start: a_off (b_off) plus its batch's offset
+
 vec4 ra4[LOADS_A]; // the next slices, on their way from global memory to shared memory
 vec4 rb4[LOADS_B];
 
@@ -70,11 +73,11 @@ vec4 load_a(uint g, uint k0) {
     const uint r = gl_WorkGroupID.y * BM + g / (BK / 4);
     const uint q = k0 + (g % (BK / 4)) * 4;
     if (VEC_A) { // k is a multiple of 4: a group is all in or all out
-        return (ALIGNED || (r < p.m && q < p.k)) ? a4[(p.a_off + r * p.a_row + q) / 4] : vec4(0.0);
+        return (ALIGNED || (r < p.m && q < p.k)) ? a4[(a_base + r * p.a_row + q) / 4] : vec4(0.0);
     }
     vec4 v;
     for (uint t = 0; t < 4; ++t) {
-        v[t] = (ALIGNED || (r < p.m && q + t < p.k)) ? a[p.a_off + r * p.a_row + (q + t) * p.a_col] : 0.0;
+        v[t] = (ALIGNED || (r < p.m && q + t < p.k)) ? a[a_base + r * p.a_row + (q + t) * p.a_col] : 0.0;
     }
     return v;
 }
@@ -84,11 +87,11 @@ vec4 load_b(uint g, uint k0) {
     const uint q = k0 + g / (BN / 4);
     const uint cc = gl_WorkGroupID.x * BN + (g % (BN / 4)) * 4;
     if (VEC_B) { // n is a multiple of 4: a group is all in or all out
-        return (ALIGNED || (q < p.k && cc < p.n)) ? b4[(p.b_off + q * p.b_row + cc) / 4] : vec4(0.0);
+        return (ALIGNED || (q < p.k && cc < p.n)) ? b4[(b_base + q * p.b_row + cc) / 4] : vec4(0.0);
     }
     vec4 v;
     for (uint t = 0; t < 4; ++t) {
-        v[t] = (ALIGNED || (q < p.k && cc + t < p.n)) ? b[p.b_off + q * p.b_row + (cc + t) * p.b_col] : 0.0;
+        v[t] = (ALIGNED || (q < p.k && cc + t < p.n)) ? b[b_base + q * p.b_row + (cc + t) * p.b_col] : 0.0;
     }
     return v;
 }
@@ -125,6 +128,9 @@ void store_slices(uint tid, uint s) {
 }
 
 void main() {
+    a_base = p.a_off + gl_WorkGroupID.z * p.a_batch;
+    b_base = p.b_off + gl_WorkGroupID.z * p.b_batch;
+    const uint out_base = gl_WorkGroupID.z * p.m * p.n;
     const uint tid = gl_LocalInvocationID.x;
     const uint tr = tid / CT;
     const uint tc = tid % CT;
@@ -185,7 +191,7 @@ void main() {
         for (uint j = 0; j < TN; ++j) {
             const uint cc = col0 + (BLOCKED ? tc * TN + j : tc + j * CT);
             if (ALIGNED || (r < p.m && cc < p.n)) {
-                c[r * p.n + cc] = p.alpha * acc[i * TN + j] +
+                c[out_base + r * p.n + cc] = p.alpha * acc[i * TN + j] +
                                   (p.beta == 0.0 ? 0.0 : p.beta * initial[p.c_off + r * p.c_row + cc * p.c_col]);
             }
         }

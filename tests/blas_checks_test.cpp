@@ -144,13 +144,13 @@ int main() {
     CHECK(accepts([&] { mf::dot(v3, v3, {.device = mf::cpu(), .threads = 1, .simd = mf::Toggle::off}); }));
     CHECK(rejects([&] { mf::dot(v3, v3, {.device = mf::cpu(), .threads = 2048}); },
                   "dot: threads = 2048 is not allowed; allowed values: 1"));
-    CHECK(rejects([&] { mf::dot(v3, v3, {.device = mf::cpu(), .block = 64}); }, "block exists on vulkan, not on cpu"));
+    CHECK(rejects([&] { mf::dot(v3, v3, {.device = mf::cpu(), .block = 64}); }, "block exists on metal and vulkan, not on cpu"));
     CHECK(rejects([&] { mf::dot(v3, v3, {.device = mf::cpu(), .autotune = true, .simd = mf::Toggle::off}); },
                   "cannot be combined with fixed simd"));
     for (mf::Device device : mf::list_devices()) {
-        if (device.kind == mf::DeviceKind::cuda || device.kind == mf::DeviceKind::metal) { // cuBLAS, MPS
+        if (device.kind == mf::DeviceKind::cuda) { // cuBLAS
             CHECK(rejects([&] { mf::dot(v3, v3, {.device = device, .block = 256}); }, "chooses its own"));
-        } else if (device.kind == mf::DeviceKind::vulkan) { // our kernel
+        } else if (device.kind == mf::DeviceKind::vulkan || device.kind == mf::DeviceKind::metal) { // our kernel
             const mf::Tensor there = mf::to(v3, device);
             CHECK(accepts([&] { mf::dot(there, there, {.device = device, .block = 256}); }));
             CHECK(rejects([&] { mf::dot(v3, v3, {.device = device, .threads = 1}); }, "threads exists on cpu"));
@@ -161,7 +161,7 @@ int main() {
     CHECK(accepts([&] { mf::matmul(m23, m34, {.threads = 1}); })); // host inputs: the cpu
     CHECK(accepts([&] { mf::dot(v3, v3, {.threads = 1}); }));
     CHECK(rejects([&] { mf::gemm(m23, m34, nullptr, {}, {.tiles = tiles}); }, "bm exists on vulkan, not on cpu"));
-    CHECK(rejects([&] { mf::dot(v3, v3, {.threads = 1, .block = 64}); }, "block exists on vulkan, not on cpu"));
+    CHECK(rejects([&] { mf::dot(v3, v3, {.threads = 1, .block = 64}); }, "block exists on metal and vulkan, not on cpu"));
     for (mf::Device device : mf::list_devices()) {
         if (device.kind == mf::DeviceKind::vulkan) { // inputs on Vulkan: its tiles apply
             const mf::Tensor a = mf::to(m23, device), b = mf::to(m34, device);

@@ -36,6 +36,11 @@ Tensor prod(const Tensor& x, Axes axes = {}, bool keepdim = false, Kernel how = 
 Tensor max(const Tensor& x, Axes axes = {}, bool keepdim = false, Kernel how = {}); // throws for no elements
 Tensor min(const Tensor& x, Axes axes = {}, bool keepdim = false, Kernel how = {});
 Tensor sum_of_squares(const Tensor& x, Axes axes = {}, bool keepdim = false, Kernel how = {});
+// The sum of x over the axes broadcast_to(y, x.shape) would repeat, down to `shape`: the reverse of
+// broadcast_to, which brings a gradient back to the shape of a broadcast input. `shape` lines up with x's
+// last axes (missing leading axes are summed away); each of its sizes is x's size or 1 (summed over).
+// x itself when the shapes are equal. Same dtypes as sum.
+Tensor sum_to_shape(const Tensor& x, const Shape& shape, Kernel how = {});
 Tensor any(const Tensor& x, Axes axes = {}, bool keepdim = false, Kernel how = {});
 Tensor all(const Tensor& x, Axes axes = {}, bool keepdim = false, Kernel how = {});
 

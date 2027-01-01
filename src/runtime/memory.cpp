@@ -186,8 +186,8 @@ static void destroy(const std::vector<DeviceCopy>& copies) {
     }
 }
 
-// May a free buffer last used in batch `last_use` be written again now? See memory.hpp.
-static bool reusable(Device device, const DevicePool& p, uint64_t last_use, Writer writer) {
+// May a free buffer of `bytes` last used in batch `last_use` be written again now? See memory.hpp.
+static bool reusable(Device device, const DevicePool& p, size_t bytes, uint64_t last_use, Writer writer) {
     if (last_use <= p.finished) {
         return true; // the GPU is done with it
     }
@@ -196,7 +196,11 @@ static bool reusable(Device device, const DevicePool& p, uint64_t last_use, Writ
     }
     switch (device.kind) {
     case DeviceKind::vulkan:
-        return true; // a barrier orders the write after every earlier use
+        // A barrier orders the write after every earlier use. It costs about 10 µs of GPU time through
+        // MoltenVK, more than a small op's kernel, and would chain independent small ops one after another: a
+        // buffer of up to 256 KiB gets a new one instead, which the pool keeps, so a loop soon rotates through
+        // enough (at most a submission's worth, about 125 ops).
+        return bytes > (size_t(256) << 10);
     case DeviceKind::metal:
         return last_use == p.next; // the open command buffer: Metal's hazard tracking orders it
     case DeviceKind::cuda:       // never marked: one stream orders everything
@@ -224,7 +228,7 @@ DeviceCopy take_buffer(Device device, size_t bytes, Writer writer) {
                     pick = i;
                     break;
                 }
-                if (pick == list.size() && reusable(device, p, list[i].last_use, writer)) {
+                if (pick == list.size() && reusable(device, p, bytes, list[i].last_use, writer)) {
                     pick = i;
                 }
             }

@@ -30,8 +30,11 @@ void vulkan_flush(int index);
 
 // One entry function per op, called by the op's controller (src/ops/) after its checks. Each one also
 // checks the limits only its GPU knows (workgroup size, shared memory) and throws std::invalid_argument.
-Tensor vulkan_dot(const Tensor& x, const Tensor& y, const DotKernel& how);
 Tensor vulkan_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, const GemmKernel& how);
+// The same for a batch: A and B [batch, ., .] with strided matrices, no C; workgroup z takes matrix z.
+inline Tensor vulkan_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& what, const GemmKernel& how) {
+    return vulkan_gemm(a, b, nullptr, what, how);
+}
 
 // The ops outside BLAS run our own kernels (src/backends/kernels/): src/backends/gpu.cpp builds each
 // dispatch, this runs it (launch.cpp).

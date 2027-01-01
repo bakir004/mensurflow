@@ -64,6 +64,17 @@ void gpu_random(int kind, const Tensor& out, uint64_t seed, float a, float b, co
 // outputs over long runs take two passes: the runs are cut into pieces, then the pieces are reduced.
 void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vector<int>& axes, float scale, const Kernel& how);
 
+// x·y of two f32 vectors as a 0-d tensor on how.device (Metal or Vulkan): the dot kernel's partial sums, one
+// per workgroup of how.block threads adding how.items elements each, then the reduce kernel adds them up.
+Tensor gpu_dot(const Tensor& x, const Tensor& y, const Kernel& how);
+
+// alpha·op(A)·x + beta·y (y optional) as a new [m] tensor on `device`, with the gemv kernel: a workgroup per
+// output when op(A)'s rows are contiguous, 32 outputs per workgroup when its columns are. f32; A any 2-d view.
+Tensor gpu_gemv(const Tensor& a, bool trans_a, const Tensor& x, const Tensor* y, float alpha, float beta, Device device);
+
+// A + alpha·x·yᵀ as a new contiguous [m, n] tensor on `device`, in one pass over A (the ger kernel). f32.
+Tensor gpu_ger(float alpha, const Tensor& x, const Tensor& y, const Tensor& a, Device device);
+
 // Running sums or products along axis of the contiguous x into out (as cpu_scan).
 void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool reverse, const Kernel& how);
 

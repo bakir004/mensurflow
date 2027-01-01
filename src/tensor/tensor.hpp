@@ -49,13 +49,6 @@ struct Storage {
 // A shape as text for error messages: "[2, 3]".
 std::string shape_text(const Shape& shape);
 
-// Row-major strides for a shape: the last dimension has stride 1.
-Strides contiguous_strides(const Shape& shape);
-
-// A contiguous tensor of the given shape, on the host. Values are zero, since std::vector always
-// initializes; kernels that write every element may still use this instead of zeros() to say so.
-Tensor empty(Shape shape, DType dtype = DType::f32);
-
 // A contiguous tensor whose only copy is a buffer on `device` (a GPU) with no values yet (new, or reused
 // with old values in it): for the output of a GPU op, which writes every element, or with Writer::host
 // for values the host fills (upload_into).

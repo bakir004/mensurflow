@@ -42,6 +42,15 @@ static const char* kernel_text(const std::string& name) {
         {"reduce",
 #include "kernels/reduce.inc"
         },
+        {"dot",
+#include "kernels/dot.inc"
+        },
+        {"gemv",
+#include "kernels/gemv.inc"
+        },
+        {"ger",
+#include "kernels/ger.inc"
+        },
         {"scan",
 #include "kernels/scan.inc"
         },
@@ -398,7 +407,8 @@ void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vect
     q.scale = scale;
     q.shape[0] = p.outputs;
     q.x_str[0] = uint32_t(pieces);
-    launch_reduce(op == ReduceOp::sum_squares ? ReduceOp::sum : op, out, partial, q, launch, device); // squares are summed once
+    const bool summed = op == ReduceOp::sum_squares || op == ReduceOp::sum_abs; // squares (|x|) are taken once
+    launch_reduce(summed ? ReduceOp::sum : op, out, partial, q, launch, device);
 }
 
 struct ScanParams {
@@ -463,6 +473,120 @@ void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool r
     gpu_scan(product, carries, totals, 1, reverse, how);
     p.has_carry = 1;
     launch_scan(product, out, x, carries, p, launch, how.device);
+}
+
+struct GpuGemvParams { // gemv.h's GemvParams
+    uint32_t m, n, a_off, a_row, a_col, x_off, x_str, y_off, y_str, has_y, mode;
+    float alpha, beta;
+};
+
+// The kernels index a storage with 32-bit element offsets.
+static void require_small_storage(const char* op, const Tensor& t) {
+    if (t.storage->bytes / int64_t(dtype_size(t.dtype)) > int64_t(UINT32_MAX)) {
+        throw std::invalid_argument(std::string("mensurflow: ") + op +
+                                    ": the GPU kernel takes tensors whose storage has fewer than 2^32 elements");
+    }
+}
+
+Tensor gpu_gemv(const Tensor& a, bool trans_a, const Tensor& x, const Tensor* y, float alpha, float beta, Device device) {
+    require_small_storage("gemv", a);
+    require_small_storage("gemv", x);
+    const int64_t m = trans_a ? a.shape[1] : a.shape[0], n = trans_a ? a.shape[0] : a.shape[1];
+    const int64_t a_row = trans_a ? a.strides[1] : a.strides[0], a_col = trans_a ? a.strides[0] : a.strides[1];
+    Tensor out = device_empty({m}, device, Writer::gpu);
+    if (m == 0) {
+        return out;
+    }
+    const bool thread_per_output = a_col != 1 && a_row == 1; // 32 outputs per workgroup
+    const uint32_t block = 256;
+    GpuGemvParams p = {uint32_t(m), uint32_t(n), uint32_t(a.offset), uint32_t(a_row), uint32_t(a_col),
+                       uint32_t(x.offset), uint32_t(x.strides[0]), 0, 0, 0, thread_per_output ? 1u : 0u, alpha, beta};
+    if (y) {
+        require_small_storage("gemv", *y);
+        p.y_off = uint32_t(y->offset);
+        p.y_str = uint32_t(y->strides[0]);
+        p.has_y = 1;
+    }
+    GpuCall call;
+    call.kernel = "gemv";
+    call.variant = "x0";
+    call.buffers = {{&a, false}, {&x, false}, {y ? y : &x, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.groups = uint32_t(std::clamp<int64_t>(thread_per_output ? (m + 31) / 32 : m, 1, int64_t(most_groups)));
+    call.block = block;
+    gpu_launch(call, device);
+    return out;
+}
+
+struct GpuGerParams { // ger.h's GerParams
+    uint32_t m, n, a_off, a_row, a_col, x_off, x_str, y_off, y_str;
+    float alpha;
+};
+
+Tensor gpu_ger(float alpha, const Tensor& x, const Tensor& y, const Tensor& a, Device device) {
+    for (const Tensor* t : {&x, &y, &a}) {
+        require_small_storage("ger", *t);
+    }
+    const int64_t m = a.shape[0], n = a.shape[1];
+    Tensor out = device_empty({m, n}, device, Writer::gpu);
+    if (m * n == 0) {
+        return out;
+    }
+    GpuCall call;
+    call.kernel = "ger";
+    call.variant = "x0";
+    call.buffers = {{&a, false}, {&x, false}, {&y, false}, {&out, true}};
+    call.params = params_bytes(GpuGerParams{uint32_t(m), uint32_t(n), uint32_t(a.offset), uint32_t(a.strides[0]),
+                                            uint32_t(a.strides[1]), uint32_t(x.offset), uint32_t(x.strides[0]),
+                                            uint32_t(y.offset), uint32_t(y.strides[0]), alpha});
+    call.groups = uint32_t(std::clamp<int64_t>((m * n + 255) / 256, 1, int64_t(most_groups)));
+    call.block = 256;
+    gpu_launch(call, device);
+    return out;
+}
+
+struct GpuDotParams { // dot.h's DotParams
+    uint32_t n, x_off, x_stride, y_off, y_stride, items;
+};
+
+Tensor gpu_dot(const Tensor& x, const Tensor& y, const Kernel& how) {
+    const Device device = how.device;
+    const uint32_t block = uint32_t(how.block ? how.block : 256), items = uint32_t(how.items ? how.items : 8);
+    const int64_t n = x.shape[0];
+    require_small_storage("dot", x);
+    require_small_storage("dot", y);
+    // At most 1024 workgroups (the grid walks the rest), so their partial sums are one more dispatch.
+    const int64_t span = int64_t(block) * items;
+    const uint32_t groups = uint32_t(std::clamp<int64_t>((n + span - 1) / span, 1, 1024));
+    Tensor partial = device_empty({int64_t(groups)}, device, Writer::gpu);
+    GpuCall call;
+    call.kernel = "dot";
+    call.variant = "x0";
+    call.buffers = {{&x, false}, {&y, false}, {&partial, true}};
+    call.params = params_bytes(GpuDotParams{uint32_t(n), uint32_t(x.offset), uint32_t(x.strides[0]), uint32_t(y.offset),
+                                            uint32_t(y.strides[0]), items});
+    call.groups = groups;
+    call.block = block;
+    gpu_launch(call, device);
+    if (groups == 1) { // one workgroup wrote the whole sum
+        partial.shape = {};
+        partial.strides = {};
+        return partial;
+    }
+    Tensor out = device_empty({}, device, Writer::gpu);
+    GpuReduceParams q = {};
+    q.outputs = 1;
+    q.rank = 1;
+    q.n = groups;
+    q.stride = 1;
+    q.per_group = groups;
+    q.groups_per_out = 1;
+    q.mode = groups <= 64 ? 0 : 1; // a thread adds up to 64 sums, a workgroup more
+    q.scale = 1;
+    q.shape[0] = 1;
+    q.x_str[0] = groups;
+    launch_reduce(ReduceOp::sum, out, partial, q, {256, 1}, device);
+    return out;
 }
 
 // ---- indexing ----

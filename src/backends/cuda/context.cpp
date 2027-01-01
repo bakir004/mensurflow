@@ -40,6 +40,7 @@ static CudaFunctions load_functions(bool& ok) {
     load(f.cublasCreate, blas, "cublasCreate_v2");
     load(f.cublasSgemm, blas, "cublasSgemm_v2");
     load(f.cublasSgeam, blas, "cublasSgeam");
+    load(f.cublasSgemmStridedBatched, blas, "cublasSgemmStridedBatched");
     load(f.cublasSgemv, blas, "cublasSgemv_v2");
     return f;
 }

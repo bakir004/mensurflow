@@ -180,4 +180,53 @@ Tensor metal_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmP
     return out; // the GPU has not run it yet: reading out on the host waits for it
 }
 
+Tensor metal_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& what, const GemmKernel& how) {
+    const int64_t batch = a.shape[0], ra = a.shape[1], ca = a.shape[2], rb = b.shape[1], cb = b.shape[2];
+    const int64_t m = what.trans_a ? ca : ra, k = what.trans_a ? ra : ca, n = what.trans_b ? rb : cb;
+    const Device device = how.device;
+    @autoreleasepool {
+        MetalContext& metal = metal_context(device.index);
+        std::lock_guard<std::mutex> guard(metal.lock);
+        Tensor out = device_empty({batch, m, n}, device);
+        if (batch == 0 || m == 0 || n == 0) {
+            return out;
+        }
+        if (k == 0) { // no product: alpha·0 (MPS takes no empty dimension)
+            Tensor zeros = gpu_zeros(metal, device, {batch, m, n});
+            mark_used(device, {&zeros});
+            metal_encoded(metal);
+            return zeros;
+        }
+        // `batch` row-major rows × cols matrices, one after the other from t's first element.
+        const auto matrices = [&](const Tensor& t, int64_t rows, int64_t cols) {
+            MPSMatrixDescriptor* d = [MPSMatrixDescriptor matrixDescriptorWithRows:NSUInteger(rows)
+                                                                           columns:NSUInteger(cols)
+                                                                          matrices:NSUInteger(batch)
+                                                                          rowBytes:NSUInteger(cols) * sizeof(float)
+                                                                       matrixBytes:NSUInteger(rows * cols) * sizeof(float)
+                                                                          dataType:MPSDataTypeFloat32];
+            return [[MPSMatrix alloc] initWithBuffer:buffer_of(t, device)
+                                              offset:NSUInteger(t.offset) * sizeof(float)
+                                          descriptor:d];
+        };
+        MPSMatrixMultiplication* kernel = [[MPSMatrixMultiplication alloc] initWithDevice:metal.device
+                                                                            transposeLeft:what.trans_a ? YES : NO
+                                                                           transposeRight:what.trans_b ? YES : NO
+                                                                               resultRows:NSUInteger(m)
+                                                                            resultColumns:NSUInteger(n)
+                                                                          interiorColumns:NSUInteger(k)
+                                                                                    alpha:double(what.alpha)
+                                                                                     beta:0.0];
+        kernel.batchStart = 0;
+        kernel.batchSize = NSUInteger(batch);
+        [kernel encodeToCommandBuffer:metal_commands(metal)
+                           leftMatrix:matrices(a, ra, ca)
+                          rightMatrix:matrices(b, rb, cb)
+                         resultMatrix:matrices(out, m, n)];
+        mark_used(device, {&a, &b, &out});
+        metal_encoded(metal);
+        return out;
+    }
+}
+
 } // namespace mensurflow

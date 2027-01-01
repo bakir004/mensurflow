@@ -65,7 +65,7 @@ target_link_libraries(mensurflow PRIVATE ${CMAKE_DL_LIBS}) # dlopen, for the GPU
 # Our GPU kernels (src/backends/kernels/<name>.h), each written once for all three GPU languages. Metal and
 # CUDA compile them at run time from strings: each file becomes build/generated/kernels/<name>.inc, a raw
 # string literal that src/backends/gpu.cpp includes. Vulkan compiles them here (below).
-set(mf_kernels compact gather generate map offsets prelude reduce scan scatter search sort where)
+set(mf_kernels compact dot gather gemv ger generate map offsets prelude reduce scan scatter search sort where)
 set(generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
 foreach(kernel ${mf_kernels})
     set(source ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/kernels/${kernel}.h)
@@ -142,7 +142,7 @@ find_program(MENSURFLOW_GLSLC glslc HINTS $ENV{VULKAN_SDK}/bin)
 if(MENSURFLOW_VULKAN_INCLUDE AND MENSURFLOW_GLSLC)
     # Our Vulkan kernels: each is backends/vulkan/<group>/<kernel>.comp, a compute shader, and the .cpp next to
     # it that runs it.
-    set(vulkan_kernels blas/dot blas/gemm)
+    set(vulkan_kernels blas/gemm)
     target_sources(mensurflow PRIVATE src/backends/vulkan/context.cpp src/backends/vulkan/detect.cpp
                                       src/backends/vulkan/launch.cpp src/backends/vulkan/stream.cpp)
     target_include_directories(mensurflow PRIVATE ${MENSURFLOW_VULKAN_INCLUDE})

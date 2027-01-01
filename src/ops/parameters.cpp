@@ -26,6 +26,7 @@ std::vector<int> range_values(int min, int max) {
 
 bool on_cpu(DeviceKind kind) { return kind == DeviceKind::cpu; }
 bool on_vulkan(DeviceKind kind) { return kind == DeviceKind::vulkan; }
+bool on_metal_or_vulkan(DeviceKind kind) { return kind == DeviceKind::metal || kind == DeviceKind::vulkan; }
 bool on_our_gpu(DeviceKind kind) {
     return kind == DeviceKind::metal || kind == DeviceKind::vulkan || kind == DeviceKind::cuda;
 }

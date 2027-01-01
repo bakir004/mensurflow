@@ -21,12 +21,19 @@ namespace mensurflow {
 // The same values in a new shape with as many elements; one size may be -1 (inferred). A view when x's
 // strides allow it (always for a contiguous x), else a contiguous copy on x's device first.
 Tensor reshape(const Tensor& x, Shape shape);
+// The same, but never a copy: throws when x's strides cannot read the new shape (a transposed x, say).
+Tensor view(const Tensor& x, Shape shape);
 Tensor flatten(const Tensor& x, int start_axis = 0, int end_axis = -1); // those axes merged into one
 Tensor permute(const Tensor& x, const std::vector<int>& order);          // axis i of the result is order[i] of x
 Tensor squeeze(const Tensor& x, int axis);                              // drops axis, which must have size 1
 Tensor squeeze(const Tensor& x);                                        // drops every axis of size 1
 Tensor unsqueeze(const Tensor& x, int axis);                            // a new axis of size 1 at axis (-1: last)
 Tensor broadcast_to(const Tensor& x, const Shape& shape);               // sizes of 1 repeated, with stride 0
+Tensor expand(const Tensor& x, const Shape& shape);                     // PyTorch's name for broadcast_to
+// Any shape and strides (in elements, >= 0) over x's storage, from element `offset` of it (-1: where x
+// starts), as torch.as_strided. Elements may repeat (stride 0, overlapping windows); every element the view
+// reaches must be inside the storage.
+Tensor as_strided(const Tensor& x, Shape shape, Strides strides, int64_t offset = -1);
 // Elements start, start + step, ... before end along axis. start and end may be negative (from the end)
 // and are clamped to the axis, as in Python; step >= 1.
 Tensor slice(const Tensor& x, int axis, int64_t start, int64_t end, int64_t step = 1);

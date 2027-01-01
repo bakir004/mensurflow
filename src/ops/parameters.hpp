@@ -30,6 +30,7 @@ struct KernelParameter {
 
 bool on_cpu(DeviceKind kind);
 bool on_vulkan(DeviceKind kind);
+bool on_metal_or_vulkan(DeviceKind kind); // our own BLAS kernels (dot), where there is no vendor one
 bool on_our_gpu(DeviceKind kind); // Metal, Vulkan, CUDA: where the map and reduce kernels are ours
 
 using KernelParameters = std::span<const KernelParameter>; // an op's parameters, e.g. a std::array of them
