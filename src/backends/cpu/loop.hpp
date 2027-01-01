@@ -122,7 +122,7 @@ void map_run(const MapLoop& loop, int threads, Out* out, const X* x, F f) {
         const X* a = x + at[1];
         const int64_t so = step[0], sa = step[1];
         if constexpr (Simd) {
-#pragma omp simd
+MF_OMP_SIMD()
             for (int64_t j = 0; j < n; ++j) {
                 o[j * so] = f(a[j * sa]);
             }
@@ -144,7 +144,7 @@ void map_run(const MapLoop& loop, int threads, Out* out, const X* x, const Y* y,
         const Y* b = y + at[2];
         const int64_t so = step[0], sa = step[1], sb = step[2];
         if constexpr (Simd) {
-#pragma omp simd
+MF_OMP_SIMD()
             for (int64_t j = 0; j < n; ++j) {
                 o[j * so] = f(a[j * sa], b[j * sb]);
             }
@@ -167,7 +167,7 @@ void map_run(const MapLoop& loop, int threads, Out* out, const X* x, const Y* y,
         const Z* c = z + at[3];
         const int64_t so = step[0], sa = step[1], sb = step[2], sc = step[3];
         if constexpr (Simd) {
-#pragma omp simd
+MF_OMP_SIMD()
             for (int64_t j = 0; j < n; ++j) {
                 o[j * so] = f(a[j * sa], b[j * sb], c[j * sc]);
             }
@@ -250,7 +250,7 @@ typename R::Acc reduce_run(const R& r, const T* p, int64_t first, int64_t n, int
     typename R::Acc acc = r.init();
     if constexpr (R::sum_like) {
         if (simd) {
-#pragma omp simd reduction(+ : acc)
+MF_OMP_SIMD(reduction(+ : acc))
             for (int64_t j = 0; j < n; ++j) {
                 acc += r.term(p[j * stride]);
             }

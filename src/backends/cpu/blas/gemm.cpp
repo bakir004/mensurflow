@@ -72,7 +72,7 @@ static void micro_kernel(const float* ap, const float* bp, int64_t kc, float* ou
         const float* b = bp + p * NR;
         for (int64_t r = 0; r < MR; ++r) {
             if constexpr (simd) {
-#pragma omp simd
+MF_OMP_SIMD()
                 for (int64_t c = 0; c < NR; ++c) {
                     acc[r][c] += a[r] * b[c];
                 }

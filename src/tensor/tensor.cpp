@@ -120,7 +120,8 @@ Tensor device_empty(Shape shape, Device device, Writer writer, DType dtype) {
 }
 
 // One value converted to and from double, which holds every i32, every f32 and the i64 values a program
-// writes by hand exactly. Float to integer truncates toward zero; NaN and out-of-range values give 0.
+// writes by hand exactly. Float to integer truncates toward zero; NaN gives 0 and out-of-range values the
+// nearest end (so full(..., INT64_MAX) is INT64_MAX everywhere, not whatever the CPU's conversion does).
 template <class T>
 static T from_double(double v) {
     if constexpr (std::is_same_v<T, float>) {
@@ -128,10 +129,12 @@ static T from_double(double v) {
     } else if constexpr (std::is_same_v<T, uint8_t>) {
         return v != 0 ? 1 : 0;
     } else {
-        if (!(v >= double(std::numeric_limits<T>::min()) && v <= double(std::numeric_limits<T>::max()))) {
+        // Saturating: double(max) rounds up to 2^31 or 2^63, past the largest value, so compare with that bound.
+        constexpr double low = double(std::numeric_limits<T>::min()), past_high = -low;
+        if (v != v) {
             return 0;
         }
-        return T(v);
+        return v <= low ? std::numeric_limits<T>::min() : v >= past_high ? std::numeric_limits<T>::max() : T(v);
     }
 }
 

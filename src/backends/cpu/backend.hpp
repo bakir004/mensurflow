@@ -31,6 +31,15 @@ namespace mensurflow {
 // ---- Detection ----
 
 std::string cpu_name(); // e.g. "Apple M3 Pro", "AMD Ryzen 9 5900X 12-Core Processor"; "CPU" if unknown
+// `#pragma omp simd ...`, except on MSVC, whose OpenMP takes simd only with /openmp:experimental (which
+// drops the rest of /openmp:llvm); its own vectorizer handles these loops there.
+#define MF_PRAGMA(text) _Pragma(#text)
+#ifdef _MSC_VER
+#define MF_OMP_SIMD(...)
+#else
+#define MF_OMP_SIMD(...) MF_PRAGMA(omp simd __VA_ARGS__)
+#endif
+
 int cpu_threads();      // hardware threads, the most a kernel uses
 // The threads a kernel uses when the call does not set them: one per `per_thread` units of work, from 1 to
 // cpu_threads(). Starting and joining a thread costs microseconds, so small work runs on fewer threads.
