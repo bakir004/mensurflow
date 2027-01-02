@@ -7,6 +7,7 @@
 #include <mensurflow/indexing.hpp>
 #include <mensurflow/movement.hpp>
 #include <mensurflow/reduction.hpp>
+#include <stdexcept>
 
 namespace mensurflow {
 

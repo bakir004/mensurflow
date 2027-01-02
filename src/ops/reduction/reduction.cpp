@@ -146,7 +146,23 @@ static Tensor reduce(ReduceOp op, const Tensor& x, const Axes& axes_in, bool kee
         gpu_reduce(op, out, x, axes, float(scale), k);
         return out;
     }
-    // The reduced axes last, copied on the GPU into one contiguous run.
+    // Several runs (batch_norm's N and H·W): the last axes first while they form one run, then the rest over
+    // that smaller result, which the same reduction combines (the squares and |x| taken in the first step
+    // only), so x is never copied. The arg ops take one axis, so never come here.
+    std::vector<int> tail = {axes.back()};
+    while (tail.size() < axes.size() && axes[axes.size() - tail.size() - 1] == tail.front() - 1 &&
+           reduced_run(x, {axes[axes.size() - tail.size() - 1], tail.front()}, n, stride)) {
+        tail.insert(tail.begin(), tail.front() - 1);
+    }
+    if (reduced_run(x, tail, n, stride)) {
+        Tensor first = output_on(result_shape(x, tail, true), out.dtype, k.device);
+        gpu_reduce(op, first, x, tail, 1, k);
+        const std::vector<int> rest(axes.begin(), axes.end() - std::ptrdiff_t(tail.size()));
+        const bool summed = op == ReduceOp::sum_squares || op == ReduceOp::sum_abs;
+        Tensor folded = reduce(summed ? ReduceOp::sum : op, first, Axes(rest), true, scale, k);
+        return reshape(folded, shape);
+    }
+    // Otherwise the reduced axes last, copied on the GPU into one contiguous run.
     std::vector<int> order, last;
     for (int d = 0; d < rank(x); ++d) {
         if (std::find(axes.begin(), axes.end(), d) == axes.end()) {
@@ -359,14 +375,20 @@ Tensor cumsum(const Tensor& x, int axis, bool reverse, Kernel how) { return scan
 Tensor cumprod(const Tensor& x, int axis, bool reverse, Kernel how) { return scan("cumprod", true, x, axis, reverse, how); }
 
 // The Kernel to run softmax over axis with the rows kernel: on a GPU, along x's last axis, x contiguous.
-static std::optional<Kernel> rows_on_gpu(const char* op, const Tensor& x, int axis, const Kernel& how) {
+// softmax and log_softmax along any axis of a contiguous x on a GPU: the rows kernel, with the rows across
+// memory when the axis is not the last.
+static std::optional<Tensor> softmax_rows(const char* name, RowsOp op, const Tensor& x, int axis, const Kernel& how) {
     Kernel k = how;
-    k.device = op_device(op, how.device, {{"x", &x}});
-    if (k.device.kind == DeviceKind::cpu || rank(x) == 0 || !is_contiguous(x) ||
-        normalize_axis(op, axis, rank(x)) != rank(x) - 1) {
+    k.device = op_device(name, how.device, {{"x", &x}});
+    if (k.device.kind == DeviceKind::cpu || rank(x) == 0 || !is_contiguous(x)) {
         return std::nullopt;
     }
-    return k;
+    const int a = normalize_axis(name, axis, rank(x));
+    int64_t step = 1;
+    for (int d = a + 1; d < rank(x); ++d) {
+        step *= x.shape[size_t(d)];
+    }
+    return gpu_rows(op, x, x.shape[size_t(a)], {}, 0, k, step);
 }
 
 Tensor softmax(const Tensor& x, int axis, Kernel how) {
@@ -374,8 +396,8 @@ Tensor softmax(const Tensor& x, int axis, Kernel how) {
                            [=](const std::vector<Tensor>& in, const Kernel& k) { softmax(in[0], axis, k); });
     how = tuned.how;
     require_dtype("softmax", "x", x, {DType::f32});
-    if (const std::optional<Kernel> k = rows_on_gpu("softmax", x, axis, how)) {
-        return gpu_rows(RowsOp::softmax, x, x.shape.back(), {}, 0, *k);
+    if (const std::optional<Tensor> y = softmax_rows("softmax", RowsOp::softmax, x, axis, how)) {
+        return *y;
     }
     const Tensor e = exp(sub(x, finite_max(x, axis, how), how), how);
     return div(e, sum(e, axis, true, how), how);
@@ -386,8 +408,8 @@ Tensor log_softmax(const Tensor& x, int axis, Kernel how) {
                            [=](const std::vector<Tensor>& in, const Kernel& k) { log_softmax(in[0], axis, k); });
     how = tuned.how;
     require_dtype("log_softmax", "x", x, {DType::f32});
-    if (const std::optional<Kernel> k = rows_on_gpu("log_softmax", x, axis, how)) {
-        return gpu_rows(RowsOp::log_softmax, x, x.shape.back(), {}, 0, *k);
+    if (const std::optional<Tensor> y = softmax_rows("log_softmax", RowsOp::log_softmax, x, axis, how)) {
+        return *y;
     }
     const Tensor shifted = sub(x, finite_max(x, axis, how), how);
     return sub(shifted, log(sum(exp(shifted, how), axis, true, how), how), how);

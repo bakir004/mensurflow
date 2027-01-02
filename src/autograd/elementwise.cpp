@@ -7,6 +7,7 @@
 #include <mensurflow/reduction.hpp>
 
 #include <cmath>
+#include <stdexcept>
 
 namespace mensurflow {
 

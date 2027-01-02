@@ -99,7 +99,10 @@ struct RowsWeights {
     int64_t groups = 1, per = 0, inner = 1; // channel of element j of row r: (r % groups)·per + j / inner
     int64_t causal_l = 0, causal_shift = 0; // softmax with causal_l > 0: row r sees j <= r % causal_l + causal_shift
 };
-Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weights, float eps, const Kernel& how);
+// step > 1: the rows run across memory, element j of row r at (r / step)·n·step + r % step + j·step (softmax
+// and log_softmax along an axis with `step` elements after it).
+Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weights, float eps, const Kernel& how,
+                int64_t step = 1);
 
 // Running sums or products along axis of the contiguous x into out (as cpu_scan).
 void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool reverse, const Kernel& how);

@@ -375,7 +375,8 @@ void gpu_random(int kind, const Tensor& out, uint64_t seed, float a, float b, co
 
 static void launch_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const GpuReduceParams& p, GpuLaunch launch,
                           Device device) {
-    const uint64_t work = p.mode == 0 ? (p.outputs + launch.block - 1) / launch.block : uint64_t(p.outputs) * p.groups_per_out;
+    const uint64_t threads = uint64_t(p.outputs) * p.groups_per_out;
+    const uint64_t work = p.mode == 0 ? (threads + launch.block - 1) / launch.block : threads;
     GpuCall call;
     call.kernel = "reduce";
     call.variant = id('x', x.dtype) + id('o', out.dtype);
@@ -385,6 +386,30 @@ static void launch_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const
     call.groups = uint32_t(std::clamp<uint64_t>(work, 1, most_groups));
     call.block = launch.block;
     gpu_launch(call, device);
+}
+
+// Reduces each run in `pieces` pieces into a [outputs, pieces] partial, then the pieces into out (in the
+// mode p has: 0 or 1).
+static void reduce_in_pieces(ReduceOp op, const Tensor& out, const Tensor& x, GpuReduceParams p, int64_t pieces, float scale,
+                             GpuLaunch launch, Device device) {
+    Tensor partial = device_empty({int64_t(p.outputs) * pieces}, device, Writer::gpu, out.dtype);
+    p.groups_per_out = uint32_t(pieces);
+    p.per_group = (p.n + uint32_t(pieces) - 1) / uint32_t(pieces);
+    p.scale = 1;
+    launch_reduce(op, partial, x, p, launch, device);
+    GpuReduceParams q = {};
+    q.outputs = p.outputs;
+    q.rank = 1;
+    q.n = uint32_t(pieces);
+    q.stride = 1;
+    q.per_group = uint32_t(pieces);
+    q.groups_per_out = 1;
+    q.mode = pieces <= 64 ? 0 : 1;
+    q.scale = scale;
+    q.shape[0] = p.outputs;
+    q.x_str[0] = uint32_t(pieces);
+    const bool summed = op == ReduceOp::sum_squares || op == ReduceOp::sum_abs; // squares (|x|) are taken once
+    launch_reduce(summed ? ReduceOp::sum : op, out, partial, q, launch, device);
 }
 
 void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vector<int>& axes, float scale, const Kernel& how) {
@@ -407,6 +432,18 @@ void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vect
         p.mode = 0; // short runs: a workgroup per output would leave most of it idle
         return launch_reduce(op, out, x, p, launch, device);
     }
+    // Runs down columns (the reduced axis is not the innermost, and neighbouring outputs are neighbours in
+    // memory): a workgroup per output would read one element per memory line. Instead a thread per output,
+    // so a warp reads consecutive elements, with each run cut into pieces of at least 32 elements until
+    // there are about 64K threads to keep the GPU busy.
+    if (stride != 1 && p.outputs >= 32 && p.rank > 0 && p.x_str[p.rank - 1] == 1) {
+        p.mode = 0;
+        const int64_t pieces = arg ? 1 : std::clamp<int64_t>(65536 / p.outputs, 1, std::max<int64_t>(n / 32, 1));
+        if (pieces == 1) {
+            return launch_reduce(op, out, x, p, launch, device);
+        }
+        return reduce_in_pieces(op, out, x, p, pieces, scale, launch, device);
+    }
     // Aim for about 1024 workgroups: few outputs over long runs are cut into pieces of at least block · items
     // elements (4096 by default), so each thread adds up `items` of them before the workgroup combines. The
     // arg ops keep one piece: their partial results would need their indices too.
@@ -415,39 +452,23 @@ void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vect
     if (pieces == 1) {
         return launch_reduce(op, out, x, p, launch, device);
     }
-    Tensor partial = device_empty({int64_t(p.outputs) * pieces}, device, Writer::gpu, out.dtype);
-    p.groups_per_out = uint32_t(pieces);
-    p.per_group = uint32_t((n + pieces - 1) / pieces);
-    p.scale = 1;
-    launch_reduce(op, partial, x, p, launch, device);
-    GpuReduceParams q = {};
-    q.outputs = p.outputs;
-    q.rank = 1;
-    q.n = uint32_t(pieces);
-    q.stride = 1;
-    q.per_group = uint32_t(pieces);
-    q.groups_per_out = 1;
-    q.mode = pieces <= 64 ? 0 : 1;
-    q.scale = scale;
-    q.shape[0] = p.outputs;
-    q.x_str[0] = uint32_t(pieces);
-    const bool summed = op == ReduceOp::sum_squares || op == ReduceOp::sum_abs; // squares (|x|) are taken once
-    launch_reduce(summed ? ReduceOp::sum : op, out, partial, q, launch, device);
+    return reduce_in_pieces(op, out, x, p, pieces, scale, launch, device);
 }
 
 struct ScanParams {
-    uint32_t lines, size, inner, piece, pieces, reverse, has_carry;
+    uint32_t lines, size, inner, piece, pieces, reverse, has_carry, mode;
 };
 
 static void launch_scan(bool product, const Tensor& out, const Tensor& x, const Tensor& carry, const ScanParams& p,
                         GpuLaunch launch, Device device) {
+    const uint64_t work = uint64_t(p.lines) * p.pieces;
     GpuCall call;
     call.kernel = "scan";
     call.variant = id('x', x.dtype) + id('o', out.dtype);
     call.op = product ? 1 : 0;
     call.buffers = {{&x, false}, {&carry, false}, {&out, true}};
     call.params = params_bytes(p);
-    call.groups = std::min(p.lines * p.pieces, most_groups);
+    call.groups = uint32_t(std::clamp<uint64_t>(p.mode == 1 ? (work + launch.block - 1) / launch.block : work, 1, most_groups));
     call.block = launch.block;
     gpu_launch(call, device);
 }
@@ -460,20 +481,26 @@ void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool r
         }
     }
     const GpuLaunch launch = reduce_launch(how);
+    if (launch.block > 1024) {
+        block_too_large("cumsum", launch.block, 1024, how.device); // the kernel's shared arrays
+    }
     ScanParams p = {};
     p.lines = index32("cumsum", outer * inner);
     p.size = index32("cumsum", size);
     p.inner = index32("cumsum", inner);
     p.reverse = reverse ? 1 : 0;
+    p.mode = inner > 1 ? 1 : 0; // see scan.h: a workgroup per line along memory, a thread per line across it
     index32("cumsum", numel(x));
-    // Many lines, or short ones: a workgroup per line. Few long lines are cut into pieces, whose totals
-    // (a first reduce) are scanned, so each piece starts from the total of the pieces before it.
-    if (p.lines >= 64 || size <= 4 * int64_t(launch.block)) {
+    // Enough lines: one piece each. Otherwise the lines are cut into pieces, whose totals (a first reduce)
+    // are scanned, so each piece starts from the total of the pieces before it: up to about 1024
+    // workgroups of at least a tile each (mode 0), or 16K threads of at least 32 elements each (mode 1).
+    const int64_t pieces = p.mode == 1 ? std::clamp<int64_t>(4096 / p.lines, 1, std::max<int64_t>(size / 32, 1))
+                                       : std::clamp<int64_t>(1024 / p.lines, 1, (size + 1023) / 1024);
+    if (pieces == 1) {
         p.piece = p.size;
         p.pieces = 1;
         return launch_scan(product, out, x, x, p, launch, how.device);
     }
-    const int64_t pieces = std::clamp<int64_t>(1024 / p.lines, 1, (size + launch.block - 1) / launch.block);
     p.piece = uint32_t((size + pieces - 1) / pieces);
     p.pieces = uint32_t((size + p.piece - 1) / p.piece);
     Tensor totals = device_empty({int64_t(p.lines) * p.pieces}, how.device, Writer::gpu, out.dtype);
@@ -484,7 +511,7 @@ void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool r
     r.stride = p.inner;
     r.per_group = p.piece;
     r.groups_per_out = p.pieces;
-    r.mode = 1;
+    r.mode = p.mode == 1 ? 0 : 1; // the reduce's coalesced mode for either layout (reduce.h)
     r.scale = 1;
     r.shape[0] = uint32_t(outer);
     r.shape[1] = p.inner;
@@ -587,9 +614,11 @@ struct GpuRowsParams { // rows.h's RowsParams
     float eps;
     uint32_t causal, causal_l;
     int32_t causal_shift;
+    uint32_t step;
 };
 
-Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weights, float eps, const Kernel& how) {
+Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weights, float eps, const Kernel& how,
+                int64_t step) {
     require_small_storage(name_of(op), x);
     const int64_t rows = n == 0 ? 0 : numel(x) / n;
     const bool per_row = op == RowsOp::var || op == RowsOp::std;
@@ -602,7 +631,7 @@ Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weight
     GpuRowsParams p = {uint32_t(rows), uint32_t(n), uint32_t(x.offset), w ? 1u : 0u, b ? 1u : 0u,
                        w ? uint32_t(w->offset) : 0u, b ? uint32_t(b->offset) : 0u, uint32_t(weights.groups),
                        uint32_t(weights.per), uint32_t(weights.inner), eps, weights.causal_l > 0 ? 1u : 0u,
-                       uint32_t(std::max<int64_t>(weights.causal_l, 1)), int32_t(weights.causal_shift)};
+                       uint32_t(std::max<int64_t>(weights.causal_l, 1)), int32_t(weights.causal_shift), uint32_t(step)};
     GpuCall call;
     call.kernel = "rows";
     call.variant = "x0";
@@ -621,8 +650,15 @@ Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weight
             block *= 2;
         }
     }
+    if (step > 1) { // rows across memory: 32 rows a workgroup, each in block / 32 slices
+        block = 1024;
+    }
     block = uint32_t(how.block ? how.block : int(block));
-    const int64_t per_group = n <= short_row ? std::max<int64_t>(block / 32, 1) : 1;
+    if (step > 1 && (block < 32 || block % 32 != 0)) {
+        throw std::invalid_argument("mensurflow: " + std::string(name_of(op)) + ": block must be a multiple of 32 here, got " +
+                                    std::to_string(block));
+    }
+    const int64_t per_group = step > 1 ? 32 : n <= short_row ? std::max<int64_t>(block / 32, 1) : 1;
     call.groups = uint32_t(std::min<int64_t>((rows + per_group - 1) / per_group, int64_t(most_groups)));
     call.block = block;
     gpu_launch(call, how.device);

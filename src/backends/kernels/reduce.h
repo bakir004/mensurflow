@@ -5,9 +5,11 @@
 // go to the first index, as on the CPU.
 //
 // Output o reduces the n elements `stride` apart from x_off + sum of index[d] * x_str[d] over its kept
-// index. Mode 0: one thread per output (short runs). Mode 1: one workgroup per output, or per piece of
-// one: each run is cut into groups_per_out pieces of per_group elements, written to consecutive outputs,
-// which the caller reduces again (not for the arg ops). A workgroup folds its threads' values by subgroup
+// index. Either mode can cut each run into groups_per_out pieces of per_group elements, written to
+// consecutive outputs (o · groups_per_out + piece), which the caller reduces again (not for the arg ops).
+// Mode 0: one thread per output or piece, the threads of a piece side by side over consecutive outputs:
+// for runs down columns (a sum over rows), neighbouring threads read neighbouring elements, so every read
+// is coalesced. Mode 1: one workgroup per output or piece, its threads side by side along the run. A workgroup folds its threads' values by subgroup
 // shuffles for f32 (MF_WORKGROUP_FOLD), and by a tree in shared memory for the integers (which GLSL cannot
 // shuffle as 64-bit) and the arg ops (value and index pairs). Sums of f32 are multiplied by scale (mean).
 #if MF_PART == 1
@@ -85,13 +87,15 @@ MF_SHARED(u32, partial_index, 1024)
 #elif MF_PART == 4
 const int op = OP;
 const bool arg = op == 7 || op == 8;
-if (p.mode == 0u) { // one thread per output
-    for (u32 o = GID; o < p.outputs; o += NTHREADS) {
+if (p.mode == 0u) { // one thread per output (or piece of one)
+    for (u32 g = GID; g < p.outputs * p.groups_per_out; g += NTHREADS) {
+        const u32 o = g % p.outputs, piece = g / p.outputs;
         u32 at;
         MF_OFFSET(at, p.x_off, o, p.rank, p.shape, p.x_str)
         ACC acc = mf_identity(op);
         u32 best = MF_NONE;
-        for (u32 j = 0u; j < p.n; ++j) { // x_[at + j * stride], not a running offset: see gemv.h
+        const u32 last = min(p.n, (piece + 1u) * p.per_group);
+        for (u32 j = piece * p.per_group; j < last; ++j) { // x_[at + j * stride], not a running offset: see gemv.h
             const ACC v = ACC(XC(x_[at + j * p.stride]));
             if (arg) {
                 if (mf_beats(op, acc, best, v, j)) {
@@ -105,7 +109,7 @@ if (p.mode == 0u) { // one thread per output
 #if X_ID == 0 && O_ID == 0
         acc = acc * p.scale;
 #endif
-        out_[o] = arg ? O_T(best) : O_T(OC(acc));
+        out_[o * p.groups_per_out + piece] = arg ? O_T(best) : O_T(OC(acc));
     }
 } else {
     const u32 total = p.outputs * p.groups_per_out;
