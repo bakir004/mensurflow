@@ -25,6 +25,7 @@ struct MetalContext {
     int index = 0;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue; // one per device, created once
+    bool simdgroup_matrix;     // Apple7 or later: 8 × 8 matrix multiply per SIMD-group
     std::mutex lock;           // one op or flush at a time per device
 
     // The stream (stream.mm): ops encode into `open`, which is committed after `window` ops (without

@@ -101,6 +101,26 @@ void vulkan_check(VkResult result, const VulkanContext& ctx, const char* what) {
     }
 }
 
+// The kernels fold across threads with subgroup shuffles (kernels/prelude.h): Vulkan 1.1 has them on every
+// desktop driver and on MoltenVK, but a device may leave them out.
+static void require_subgroups(const VulkanContext& ctx) {
+    if (!ctx.vk->vkGetPhysicalDeviceProperties2) {
+        return; // a 1.0 loader: the shaders' own check (pipeline creation) reports it
+    }
+    VkPhysicalDeviceSubgroupProperties subgroups = {};
+    subgroups.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &subgroups;
+    ctx.vk->vkGetPhysicalDeviceProperties2(ctx.gpu, &properties);
+    const VkSubgroupFeatureFlags needed =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+    if ((subgroups.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0 || (subgroups.supportedOperations & needed) != needed) {
+        throw std::runtime_error("mensurflow: " + ctx.name + " (" + ctx.properties.deviceName +
+                                 ") has no subgroup shuffles in compute shaders, which the Vulkan kernels need");
+    }
+}
+
 static void open_device(VulkanContext& ctx, int index) {
     const VulkanInstance& instance = vulkan_instance();
     const VulkanFunctions& vk = instance.vk;
@@ -110,6 +130,7 @@ static void open_device(VulkanContext& ctx, int index) {
     ctx.name = "vulkan:" + std::to_string(index);
     vk.vkGetPhysicalDeviceProperties(ctx.gpu, &ctx.properties);
     vk.vkGetPhysicalDeviceMemoryProperties(ctx.gpu, &ctx.memory);
+    require_subgroups(ctx);
 
     // The first queue family with compute.
     uint32_t family_count = 0;

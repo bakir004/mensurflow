@@ -74,16 +74,19 @@ static void check_device(mf::Device device) {
             }
         }
     }
-    // Transposed views instead of flags, and a strided view: Vulkan reads any view, MPS and cuBLAS only
-    // views with contiguous rows or columns, and reject the others instead of copying them through the host.
+    // Transposed views instead of flags, and a strided view: Vulkan and our Metal kernel (Apple GPUs of the
+    // M1 on) read any view; MPS (other Metal GPUs) and cuBLAS only views with contiguous rows or columns, and
+    // reject the others instead of copying them through the host.
     const mf::Tensor a = random_tensor({40, 30});
     const mf::Tensor b = random_tensor({50, 40});
     same_as_cpu(device, "views", mf::transpose(a, 0, 1), mf::transpose(b, 0, 1), nullptr, {});
     mf::Tensor every_other_column = random_tensor({30, 80}); // [30, 40] with column stride 2
     every_other_column.shape = {30, 40};
     every_other_column.strides = {80, 2};
-    if (device.kind == mf::DeviceKind::vulkan) {
-        same_as_cpu(device, "strided view", every_other_column, random_tensor({40, 50}), nullptr, {});
+    const mf::Tensor right = random_tensor({40, 50});
+    const bool read = !throws([&] { mf::gemm(mf::to(every_other_column, device), mf::to(right, device), nullptr, {}); });
+    if (device.kind == mf::DeviceKind::vulkan || (device.kind == mf::DeviceKind::metal && read)) {
+        same_as_cpu(device, "strided view", every_other_column, right, nullptr, {});
     } else {
         CHECK(throws([&] { same_as_cpu(device, "strided view", every_other_column, random_tensor({40, 50}), nullptr, {}); }));
     }

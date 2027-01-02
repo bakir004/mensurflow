@@ -1,7 +1,8 @@
 // out = alpha·op(A)·x + beta·y for an m × n op(A), whose element (i, j) is a[a_off + i·a_row + j·a_col] (a
 // transposed A swaps the two strides); x[x_off + j·x_str], y[y_off + i·y_str], has_y 0 for no y. f32.
-// Mode 0, for rows of op(A) contiguous: a workgroup per output, its threads walking the row `items` at a time
-// and folding their sums in shared memory. Mode 1, for columns contiguous (a transposed A): 32 outputs per
+// Mode 0, for rows of op(A) contiguous: a subgroup per output, several per workgroup, its lanes walking the
+// row (neighbouring lanes, neighbouring addresses) and folding their sums by shuffles, with no shared memory
+// or barrier. Mode 1, for columns contiguous (a transposed A): 32 outputs per
 // workgroup (BLOCK a multiple of 32), a thread for each part of each
 // output, its column walked by BLOCK / 32 threads; neighbouring threads read neighbouring addresses of a row.
 #if MF_PART == 1
@@ -23,27 +24,18 @@ MF_SHARED(f32, sums, 1024)
 
 #elif MF_PART == 4
 if (p.mode == 0u) {
-    for (u32 i = WG; i < p.m; i += GROUPS) {
+    const u32 width = MF_SG_WIDTH;
+    for (u32 i = WG * MF_SUBGROUPS + MF_SG_ID; i < p.m; i += GROUPS * MF_SUBGROUPS) {
         const u32 row = p.a_off + i * p.a_row;
         f32 sum = 0.0f;
-        for (u32 j = LID; j < p.n; j += BLOCK) {
+        for (u32 j = MF_LANE; j < p.n; j += width) {
             sum += a_[row + j * p.a_col] * x_[p.x_off + j * p.x_str];
         }
-        sums[LID] = sum;
-        BARRIER;
-        for (u32 count = BLOCK; count > 1u;) {
-            const u32 lower = (count + 1u) / 2u;
-            if (LID < count - lower) {
-                sums[LID] += sums[LID + lower];
-            }
-            BARRIER;
-            count = lower;
-        }
-        if (LID == 0u) {
+        MF_SUBGROUP_FOLD(f32, sum, MF_ADD, width)
+        if (MF_LANE == 0u) {
             const f32 start = p.has_y != 0u ? p.beta * y_[p.y_off + i * p.y_str] : 0.0f;
-            out_[i] = p.alpha * sums[0] + start;
+            out_[i] = p.alpha * sum + start;
         }
-        BARRIER;
     }
 } else {
     // 32 outputs per workgroup: thread t takes output t % 32 of the group's and every slices-th step of its

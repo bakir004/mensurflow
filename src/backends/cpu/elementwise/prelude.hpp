@@ -53,6 +53,20 @@ inline float mf_sigmoid(float x) {
     return z / (1.0f + z);
 }
 
+// The slopes of gelu and silu at x, for their backward passes (table.def's gelu_grad, silu_grad). gelu's
+// exact slope is Φ(x) + x φ(x); with approximate != 0, that of its tanh form. Both tend to 1 and 0 at ±∞.
+inline float mf_gelu_slope(float x, float approximate) {
+    if (approximate != 0.0f) {
+        const float c = 0.7978845608028654f, t = std::tanh(c * (x + 0.044715f * x * x * x));
+        return 0.5f * (1.0f + t) + 0.5f * c * x * (1.0f - t * t) * (1.0f + 3.0f * 0.044715f * x * x);
+    }
+    return 0.5f * (1.0f + std::erf(x * 0.7071067811865476f)) + x * 0.3989422804014327f * std::exp(-0.5f * x * x);
+}
+inline float mf_silu_slope(float x) {
+    const float s = mf_sigmoid(x);
+    return s * (1.0f + x * (1.0f - s));
+}
+
 template <class T>
 T mf_abs(T x) {
     if constexpr (is_float<T>) {

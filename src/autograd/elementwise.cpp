@@ -1,14 +1,12 @@
 // Elementwise ops on Vars and their gradients. A binary op's inputs may broadcast: the gradient of each is
 // summed back to its own shape (sum_to_shape).
 #include "autograd/autograd.hpp"
+#include "ops/elementwise/elementwise.hpp"
 
 #include <mensurflow/elementwise.hpp>
 #include <mensurflow/reduction.hpp>
 
 #include <cmath>
-
-constexpr double pi = 3.14159265358979323846;
-constexpr double sqrt1_2 = 0.70710678118654752440; // 1 / sqrt(2)
 
 namespace mensurflow {
 
@@ -76,20 +74,9 @@ Var clamp(const Var& x, float lower, float upper) {
 
 // d gelu / dx. Exact: Φ(x) + x φ(x). Tanh form: with u = c (x + 0.044715 x³) and t = tanh(u),
 // 0.5 (1 + t) + 0.5 x (1 - t²) c (1 + 3·0.044715 x²), c = sqrt(2 / π).
-static Tensor gelu_slope(const Tensor& x, bool approximate) {
-    auto k = [&](double v) { return constant_like(x, v); };
-    if (!approximate) {
-        const Tensor cdf = mul(k(0.5), add(k(1), erf(mul(x, k(sqrt1_2)))));
-        const Tensor pdf = mul(k(1 / std::sqrt(2 * pi)), exp(mul(k(-0.5), square(x))));
-        return add(cdf, mul(x, pdf));
-    }
-    const double c = std::sqrt(2.0 / pi);
-    const Tensor x2 = square(x);
-    const Tensor t = tanh(mul(k(c), mul(x, add(k(1), mul(k(0.044715), x2)))));
-    const Tensor left = mul(k(0.5), add(k(1), t));
-    const Tensor right = mul(mul(k(0.5 * c), x), mul(sub(k(1), square(t)), add(k(1), mul(k(3 * 0.044715), x2))));
-    return add(left, right);
-}
+// An activation's backward pass as one fused elementwise op (table.def's *_grad): from x (the forward's input
+// or output) and g, in one pass over memory instead of one per term of the formula.
+static Tensor fused(BinaryOp op, const Tensor& x, const Tensor& g, float a = 0) { return binary(op, x, g, Kernel{}, a); }
 
 std::vector<Tensor> elementwise_grads(const Node& n, const Tensor& g) {
     const Tensor& x = n.inputs[0]->value; // a
@@ -141,19 +128,17 @@ std::vector<Tensor> elementwise_grads(const Node& n, const Tensor& g) {
     case GradOp::cos:
         return {neg(mul(g, sin(x)))};
     case GradOp::tanh:
-        return {mul(g, sub(k(1), square(y)))};
+        return {fused(BinaryOp::tanh_grad, y, g)};
     case GradOp::sigmoid:
-        return {mul(g, mul(y, sub(k(1), y)))};
+        return {fused(BinaryOp::sigmoid_grad, y, g)};
     case GradOp::relu:
-        return {where(gt(x, k(0)), g, k(0))};
+        return {fused(BinaryOp::relu_grad, x, g)};
     case GradOp::leaky_relu:
-        return {where(gt(x, k(0)), g, mul(g, k(n.f0)))};
+        return {fused(BinaryOp::leaky_relu_grad, x, g, n.f0)};
     case GradOp::gelu:
-        return {mul(g, gelu_slope(x, n.flag))};
-    case GradOp::silu: {
-        const Tensor s = sigmoid(x);
-        return {mul(g, mul(s, add(k(1), mul(x, sub(k(1), s)))))};
-    }
+        return {fused(BinaryOp::gelu_grad, x, g, n.flag ? 1.0f : 0.0f)};
+    case GradOp::silu:
+        return {fused(BinaryOp::silu_grad, x, g)};
     case GradOp::softplus: {
         const Tensor bx = mul(x, k(n.f0));
         return {where(gt(bx, k(n.f1)), g, mul(g, sigmoid(bx)))};

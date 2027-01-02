@@ -27,6 +27,7 @@ MetalContext& metal_context(int index) {
             ctx.index = int(all->size()) - 1;
             ctx.device = device;
             ctx.queue = [device newCommandQueue];
+            ctx.simdgroup_matrix = [device supportsFamily:MTLGPUFamilyApple7];
         }
         return all;
     }();

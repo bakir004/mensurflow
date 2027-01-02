@@ -1,8 +1,8 @@
 // x·y, the first pass: one partial sum per workgroup, which the reduce kernel then adds up. Thread t of a
 // workgroup adds `items` elements BLOCK apart, so neighbouring threads read neighbouring addresses; the
 // workgroups walk the vector in steps of the whole grid, so any n works with a capped number of them. The
-// workgroup then folds its BLOCK sums in shared memory, halving (rounding up), so BLOCK need not be a power
-// of two. f32 only; element i of x is x[x_off + i * x_stride], likewise y.
+// workgroup then folds its BLOCK sums (MF_WORKGROUP_FOLD: by subgroup shuffles). f32 only; element i of x
+// is x[x_off + i * x_stride], likewise y.
 #if MF_PART == 1
 
 struct DotParams {
@@ -16,7 +16,7 @@ MF_OUT(2, f32, partial_)
 MF_PARAMS(DotParams)
 
 #elif MF_PART == 3
-MF_SHARED(f32, sums, 1024)
+MF_SHARED(f32, sums, 128)
 
 #elif MF_PART == 4
 const u32 span = BLOCK * p.items;
@@ -29,17 +29,9 @@ for (u32 base = WG * span; base < p.n; base += GROUPS * span) {
         }
     }
 }
-sums[LID] = sum;
-BARRIER;
-for (u32 count = BLOCK; count > 1u;) {
-    const u32 lower = (count + 1u) / 2u;
-    if (LID < count - lower) {
-        sums[LID] += sums[LID + lower];
-    }
-    BARRIER;
-    count = lower;
-}
+f32 total;
+MF_WORKGROUP_FOLD(f32, total, sum, MF_ADD, sums)
 if (LID == 0u) {
-    partial_[WG] = sums[0];
+    partial_[WG] = total;
 }
 #endif

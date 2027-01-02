@@ -7,7 +7,9 @@
 // Output o reduces the n elements `stride` apart from x_off + sum of index[d] * x_str[d] over its kept
 // index. Mode 0: one thread per output (short runs). Mode 1: one workgroup per output, or per piece of
 // one: each run is cut into groups_per_out pieces of per_group elements, written to consecutive outputs,
-// which the caller reduces again (not for the arg ops). Sums of f32 are multiplied by scale (mean).
+// which the caller reduces again (not for the arg ops). A workgroup folds its threads' values by subgroup
+// shuffles for f32 (MF_WORKGROUP_FOLD), and by a tree in shared memory for the integers (which GLSL cannot
+// shuffle as 64-bit) and the arg ops (value and index pairs). Sums of f32 are multiplied by scale (mean).
 #if MF_PART == 1
 
 struct ReduceParams {
@@ -126,6 +128,21 @@ if (p.mode == 0u) { // one thread per output
                 acc = mf_combine(op, acc, mf_prepare(op, v));
             }
         }
+#if X_ID == 0
+        if (!arg) {
+#define MF_REDUCE_COMBINE(a, b) mf_combine(op, a, b)
+            ACC r;
+            MF_WORKGROUP_FOLD(ACC, r, acc, MF_REDUCE_COMBINE, partial)
+#undef MF_REDUCE_COMBINE
+            if (LID == 0u) {
+#if O_ID == 0
+                r = r * p.scale;
+#endif
+                out_[g] = O_T(OC(r));
+            }
+            continue;
+        }
+#endif
         partial[LID] = acc;
         partial_index[LID] = best;
         BARRIER;

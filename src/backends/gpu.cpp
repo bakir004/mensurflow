@@ -90,6 +90,9 @@ static const char* kernel_text(const std::string& name) {
         {"search",
 #include "kernels/search.inc"
         },
+        {"gemm",
+#include "kernels/gemm.inc"
+        },
     };
     for (const Text& t : texts) {
         if (name == t.name) {
@@ -100,8 +103,11 @@ static const char* kernel_text(const std::string& name) {
 }
 
 // The kernel file in its four parts around the language's entry point (prelude.h explains the parts).
-static std::string build_source(const GpuCall& call, bool cuda) {
+static std::string build_source(const GpuCall& call, bool cuda, bool simdgroup_matrix) {
     std::string defines = cuda ? "#define MF_CUDA 1\n" : "#define MF_MSL 1\n";
+    if (simdgroup_matrix) {
+        defines += "#define MF_SIMDGROUP_MATRIX 1\n";
+    }
     for (size_t i = 0; i + 1 < call.variant.size(); i += 2) { // "x1o3": X_ID 1, O_ID 3
         defines += std::string("#define ") + char(call.variant[i] - 'a' + 'A') + "_ID " + call.variant[i + 1] + "\n";
     }
@@ -115,17 +121,20 @@ static std::string build_source(const GpuCall& call, bool cuda) {
            "kernel void mf_kernel(\n" + part(2) +
            "    uint mf_lid [[thread_position_in_threadgroup]], uint mf_block [[threads_per_threadgroup]],\n"
            "    uint mf_wg [[threadgroup_position_in_grid]], uint mf_groups [[threadgroups_per_grid]],\n"
-           "    uint mf_gid [[thread_position_in_grid]], uint mf_nthreads [[threads_per_grid]]) {\n" +
+           "    uint mf_gid [[thread_position_in_grid]], uint mf_nthreads [[threads_per_grid]],\n"
+           "    uint mf_lane [[thread_index_in_simdgroup]], uint mf_sg [[simdgroup_index_in_threadgroup]],\n"
+           "    uint mf_sg_size [[threads_per_simdgroup]], uint mf_subgroups [[simdgroups_per_threadgroup]]) {\n" +
            part(3) + part(4) + "}\n";
 }
 
-const std::string& gpu_kernel_source(const GpuCall& call, bool cuda) {
+const std::string& gpu_kernel_source(const GpuCall& call, bool cuda, bool simdgroup_matrix) {
     static std::mutex lock;
     static std::map<std::string, std::string>& sources = *new std::map<std::string, std::string>;
     std::lock_guard<std::mutex> guard(lock);
-    std::string& s = sources[std::string(cuda ? "cuda/" : "msl/") + call.kernel + "_" + call.variant];
+    std::string& s = sources[std::string(cuda ? "cuda/" : simdgroup_matrix ? "msl-matrix/" : "msl/") + call.kernel + "_" +
+                             call.variant];
     if (s.empty()) {
-        s = build_source(call, cuda);
+        s = build_source(call, cuda, simdgroup_matrix);
     }
     return s;
 }
@@ -527,7 +536,8 @@ Tensor gpu_gemv(const Tensor& a, bool trans_a, const Tensor& x, const Tensor* y,
     call.variant = "x0";
     call.buffers = {{&a, false}, {&x, false}, {y ? y : &x, false}, {&out, true}};
     call.params = params_bytes(p);
-    call.groups = uint32_t(std::clamp<int64_t>(thread_per_output ? (m + 31) / 32 : m, 1, int64_t(most_groups)));
+    // Mode 1 has 32 outputs per workgroup (a column each), mode 0 8 (a row per subgroup of 32 threads).
+    call.groups = uint32_t(std::clamp<int64_t>(thread_per_output ? (m + 31) / 32 : (m + 7) / 8, 1, int64_t(most_groups)));
     call.block = block;
     gpu_launch(call, device);
     return out;
@@ -599,15 +609,106 @@ Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weight
     call.op = uint32_t(op);
     call.buffers = {{&x, false}, {w ? w : &x, false}, {b ? b : &x, false}, {&out, true}};
     call.params = params_bytes(p);
-    call.groups = uint32_t(std::min<int64_t>(rows, int64_t(most_groups)));
-    // About 4 elements per thread, 32 to 512 threads (a power of two): a short row in a large workgroup
-    // would spend its time in the folds' barriers.
-    uint32_t block = 32;
-    while (block < 512 && int64_t(block) * 4 < n) {
-        block *= 2;
+    // A row of up to 32 · 16 elements is one subgroup's (32 threads on Apple and NVIDIA GPUs), 8 of them in
+    // a workgroup of 256; a longer one has a workgroup of at least n / 16 threads, so that its row fits in
+    // their registers (kernels/rows.h). Groups are counted for subgroups of 32: with other sizes the kernel
+    // walks the rows the same way, only with more or fewer of them at a time.
+    const int64_t cache = 16, short_row = 32 * cache;
+    uint32_t block = 256;
+    if (n > short_row) {
+        block = 64;
+        while (block < 1024 && int64_t(block) * cache < n) {
+            block *= 2;
+        }
     }
-    call.block = uint32_t(how.block ? how.block : int(block));
+    block = uint32_t(how.block ? how.block : int(block));
+    const int64_t per_group = n <= short_row ? std::max<int64_t>(block / 32, 1) : 1;
+    call.groups = uint32_t(std::min<int64_t>((rows + per_group - 1) / per_group, int64_t(most_groups)));
+    call.block = block;
     gpu_launch(call, how.device);
+    return out;
+}
+
+int64_t gemm_k_split(int64_t tiles, int64_t k, int64_t bk, bool use_c) {
+    if (use_c || tiles >= 64 || k < 1024) {
+        return 0;
+    }
+    const int64_t slices = std::clamp<int64_t>(std::min(256 / tiles, k / 256), 1, 64);
+    if (slices < 2) {
+        return 0;
+    }
+    const int64_t per = (k + slices - 1) / slices;
+    return (per + bk - 1) / bk * bk;
+}
+
+void gpu_sum_slices(const Tensor& out, const Tensor& partial, int64_t slices, float alpha, Device device) {
+    const int64_t batch = out.shape.size() == 3 ? out.shape[0] : 1, mn = numel(out) / std::max<int64_t>(batch, 1);
+    Tensor sums = out;
+    sums.shape = {batch, mn};
+    sums.strides = {mn, 1};
+    Tensor parts = partial;
+    parts.shape = {batch, slices, mn};
+    parts.strides = {slices * mn, mn, 1};
+    Kernel how;
+    how.device = device;
+    gpu_reduce(ReduceOp::sum, sums, parts, {1}, alpha, how);
+}
+
+struct GpuGemmParams { // gemm.h's GemmParams
+    uint32_t m, n, k, a_off, a_row, a_col, b_off, b_row, b_col, c_off, c_row, c_col, has_c;
+    float alpha, beta;
+    uint32_t a_batch, b_batch, count, k_split;
+};
+
+Tensor gpu_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, Device device) {
+    const size_t r = a.shape.size(); // 2, or 3 for a batch
+    const int64_t batch = r == 3 ? a.shape[0] : 1;
+    const int64_t m = what.trans_a ? a.shape[r - 1] : a.shape[r - 2], k = what.trans_a ? a.shape[r - 2] : a.shape[r - 1];
+    const int64_t n = what.trans_b ? b.shape[r - 2] : b.shape[r - 1];
+    Tensor out = device_empty(r == 3 ? Shape{batch, m, n} : Shape{m, n}, device, Writer::gpu);
+    if (m == 0 || n == 0 || batch == 0) {
+        return out;
+    }
+    require_small_storage("gemm", a);
+    require_small_storage("gemm", b);
+    const auto u = [](int64_t v) { return index32("gemm", v); };
+    const bool use_c = c && what.beta != 0; // with beta = 0, C is not read (BLAS: even NaNs do not matter)
+    GpuGemmParams p = {};
+    p.m = u(m), p.n = u(n), p.k = u(k);
+    // op(X)[i][j] is X[j][i] when transposed: swap the strides.
+    p.a_off = u(a.offset), p.a_row = u(a.strides[what.trans_a ? r - 1 : r - 2]), p.a_col = u(a.strides[what.trans_a ? r - 2 : r - 1]);
+    p.b_off = u(b.offset), p.b_row = u(b.strides[what.trans_b ? r - 1 : r - 2]), p.b_col = u(b.strides[what.trans_b ? r - 2 : r - 1]);
+    if (use_c) {
+        require_small_storage("gemm", *c);
+        p.has_c = 1;
+        p.c_off = u(c->offset);
+        p.c_row = rank(*c) == 2 ? u(c->strides[0]) : 0; // a [n] C is one row, repeated for every row of out
+        p.c_col = u(c->strides[rank(*c) - 1]);
+    }
+    const int64_t tiles = ((m + 63) / 64) * ((n + 63) / 64) * batch;
+    const int64_t k_split = gemm_k_split(tiles, k, 16, use_c);
+    const int64_t slices = k_split ? (k + k_split - 1) / k_split : 1;
+    // With split k the workgroups write their slices' products here, summed into out below.
+    const Tensor partial = k_split ? device_empty({batch * slices, m, n}, device, Writer::gpu) : out;
+    p.alpha = k_split ? 1.0f : what.alpha;
+    p.beta = use_c ? what.beta : 0.0f;
+    p.a_batch = r == 3 ? u(a.strides[0]) : 0;
+    p.b_batch = r == 3 ? u(b.strides[0]) : 0;
+    p.count = u(tiles * slices);
+    p.k_split = u(k_split);
+    GpuCall call;
+    call.kernel = "gemm";
+    call.variant = "x0";
+    const bool aligned = m % 64 == 0 && n % 64 == 0 && k % 32 == 0;
+    call.op = (aligned ? 1u : 0u) | (p.a_col == 1 ? 2u : 0u) | (p.b_row == 1 && p.b_col != 1 ? 4u : 0u);
+    call.buffers = {{&a, false}, {&b, false}, {use_c ? c : &a, false}, {&partial, true}};
+    call.params = params_bytes(p);
+    call.block = 256;
+    call.groups = std::min(p.count, most_groups);
+    gpu_launch(call, device);
+    if (k_split) {
+        gpu_sum_slices(out, partial, slices, what.alpha, device);
+    }
     return out;
 }
 
@@ -958,19 +1059,25 @@ struct GpuConvParams { // conv.h's ConvParams
     uint32_t n, c, h, w, o, ho, wo, kh, kw, sh, sw, ph, pw, dh, dw, cg, og, x_off, w_off, b_off, has_b, count;
 };
 
-static Tensor conv_launch(int op, const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Shape shape,
+// op 0 direct, 2 implicit gemm, 3 transposed implicit gemm (kernels/conv.h); o the output's channels.
+static Tensor conv_launch(int op, const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, int64_t o,
                           Device device) {
-    require_small_storage("conv2d", x);
-    Tensor out = device_empty(shape, device, Writer::gpu);
+    const char* name = op == 3 ? "conv_transpose2d" : "conv2d";
+    require_small_storage(name, x);
+    Tensor out = device_empty({x.shape[0], o, s.ho, s.wo}, device, Writer::gpu);
     if (numel(out) == 0) {
         return out;
     }
-    const int64_t c = x.shape[1], o = weight.shape[0];
-    // OP 2 runs a 64 × 128 tile per workgroup, the others an element per thread.
-    const int64_t count = op == 2 ? x.shape[0] * s.groups * ((o / s.groups + 63) / 64) * ((s.ho * s.wo + 127) / 128) : numel(out);
-    const auto u = [](int64_t v) { return index32("conv2d", v); };
+    const int64_t c = x.shape[1], og = o / s.groups;
+    // The gemms run a tile of 64 channels × 64 or 128 pixels of one phase per workgroup (a transposed
+    // convolution has sh · sw phases), counted here for 64; the direct kernel 4 outputs of a row per thread.
+    const int64_t phases = op == 3 ? s.sh * s.sw : 1;
+    const int64_t grid = ((s.ho + s.sh - 1) / s.sh) * ((s.wo + s.sw - 1) / s.sw);
+    const int64_t count = op == 0 ? x.shape[0] * o * s.ho * ((s.wo + 3) / 4)
+                                  : x.shape[0] * s.groups * phases * ((og + 63) / 64) * (((op == 3 ? grid : s.ho * s.wo) + 63) / 64);
+    const auto u = [&](int64_t v) { return index32(name, v); };
     GpuConvParams p = {u(x.shape[0]), u(c), u(x.shape[2]), u(x.shape[3]), u(o), u(s.ho), u(s.wo), u(s.kh), u(s.kw),
-                       u(s.sh), u(s.sw), u(s.ph), u(s.pw), u(s.dh), u(s.dw), u(c / s.groups), u(o / s.groups),
+                       u(s.sh), u(s.sw), u(s.ph), u(s.pw), u(s.dh), u(s.dw), u(c / s.groups), u(og),
                        u(x.offset), u(weight.offset), bias ? u(bias->offset) : 0u, bias ? 1u : 0u, u(count)};
     GpuCall call;
     call.kernel = "conv";
@@ -979,22 +1086,21 @@ static Tensor conv_launch(int op, const Tensor& x, const Tensor& weight, const T
     call.buffers = {{&x, false}, {&weight, false}, {bias ? bias : &weight, false}, {&out, true}};
     call.params = params_bytes(p);
     call.block = 256;
-    call.groups = uint32_t(std::min<int64_t>(op == 2 ? count : (count + 255) / 256, int64_t(most_groups)));
+    call.groups = uint32_t(std::min<int64_t>(op == 0 ? (count + 255) / 256 : count, int64_t(most_groups)));
     gpu_launch(call, device);
     return out;
 }
 
-Tensor gpu_conv2d_tiled(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device) {
-    return conv_launch(2, x, weight, bias, s, {x.shape[0], weight.shape[0], s.ho, s.wo}, device);
-}
-
 Tensor gpu_conv2d(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device) {
-    return conv_launch(0, x, weight, bias, s, {x.shape[0], weight.shape[0], s.ho, s.wo}, device);
+    return conv_launch(0, x, weight, bias, s, weight.shape[0], device);
 }
 
-Tensor gpu_conv_patches(const Tensor& x, const Tensor& weight, const ConvShape& s, Device device) {
-    const int64_t k = x.shape[1] / s.groups * s.kh * s.kw;
-    return conv_launch(1, x, weight, nullptr, s, {x.shape[0] * s.groups, k, s.ho * s.wo}, device);
+Tensor gpu_conv2d_tiled(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device) {
+    return conv_launch(2, x, weight, bias, s, weight.shape[0], device);
+}
+
+Tensor gpu_conv_transpose2d(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device) {
+    return conv_launch(3, x, weight, bias, s, s.groups * weight.shape[1], device);
 }
 
 struct GpuPoolParams { // pool.h's PoolParams

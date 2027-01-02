@@ -90,13 +90,11 @@ Tensor conv2d(const Tensor& x, const Tensor& weight, const Tensor* bias, Size2d 
         const int64_t wo = windows("conv2d", x.shape[3] + 2 * padding.w, dilation.w * (kw - 1) + 1, stride.w);
         const Tensor xc = contiguous(x, k), wc = contiguous(weight, k), bc = bias ? contiguous(*bias, k) : Tensor{};
         const ConvShape s = {kh, kw, stride.h, stride.w, padding.h, padding.w, dilation.h, dilation.w, groups, ho, wo};
-        const int64_t taps = c / groups * kh * kw, og = out_channels / groups;
-        if (taps <= 32) { // depthwise and the like: nothing for a gemm to reuse
+        if (out_channels / groups < 16) { // depthwise and the like: a gemm's 64-channel tiles would be mostly empty
             return gpu_conv2d(xc, wc, bias ? &bc : nullptr, s, k.device);
         }
         // Many taps: an implicit gemm, W[g] [og, K] times the patches of x, the patches read into shared memory
         // tile by tile and never written out.
-        (void)og;
         return gpu_conv2d_tiled(xc, wc, bias ? &bc : nullptr, s, k.device);
     }
     const Tensor xp = padded(x, padding, 0, k);
@@ -143,9 +141,23 @@ Tensor conv_transpose2d(const Tensor& x, const Tensor& weight, const Tensor* bia
                                          shape_text(x.shape));
     }
     const int64_t og = weight.shape[1], kh = weight.shape[2], kw = weight.shape[3];
+    if (bias) {
+        require_shape("conv_transpose2d", "bias", *bias, {groups * og});
+    }
     Kernel k = plain(how);
     k.device = op_device("conv_transpose2d", how.device, {{"x", &x}, {"weight", &weight}, {"bias", bias}});
     how.device = k.device;
+    if (k.device.kind != DeviceKind::cpu && x.dtype == DType::f32) {
+        // One kernel on the GPU, per stride phase: x is never spread with zeros, padded or copied.
+        const int64_t ho = (x.shape[2] - 1) * stride.h - 2 * padding.h + dilation.h * (kh - 1) + output_padding.h + 1;
+        const int64_t wo = (x.shape[3] - 1) * stride.w - 2 * padding.w + dilation.w * (kw - 1) + output_padding.w + 1;
+        if (ho <= 0 || wo <= 0) {
+            op_error("conv_transpose2d", "the padding leaves no output for x " + shape_text(x.shape));
+        }
+        const Tensor xc = contiguous(x, k), wc = contiguous(weight, k), bc = bias ? contiguous(*bias, k) : Tensor{};
+        const ConvShape s = {kh, kw, stride.h, stride.w, padding.h, padding.w, dilation.h, dilation.w, groups, ho, wo};
+        return gpu_conv_transpose2d(xc, wc, bias ? &bc : nullptr, s, k.device);
+    }
     // x spread out by the stride (zeros between), then padded so a plain convolution gives the transpose.
     const int64_t hd = (x.shape[2] - 1) * stride.h + 1, wd = (x.shape[3] - 1) * stride.w + 1;
     Tensor spread = output_on({x.shape[0], c, hd, wd}, DType::f32, k.device);

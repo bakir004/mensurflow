@@ -111,6 +111,15 @@ MF_BINARY(113, prelu, F, x > 0.0f ? x : y * x)
 MF_BINARY(114, bce_logits, F, mf_maximum(x, 0.0f) - x * y + mf_log1p(mf_exp(-mf_abs(x))))
 MF_BINARY(115, kl_div, F, y == 0.0f ? 0.0f : y * (mf_log(y) - x))
 MF_BINARY(116, kl_div_log, F, mf_exp(y) * (y - x))
+// internal, autograd's backward passes in one pass each: the input's gradient from y (the output's gradient)
+// and x, the forward's input (gelu, silu, relu, leaky_relu with slope a) or its output (tanh, sigmoid). gelu's
+// a is its forward's: 0 exact, 1 the tanh approximation.
+MF_BINARY(117, gelu_grad, F, y * mf_gelu_slope(x, a))
+MF_BINARY(118, silu_grad, F, y * mf_silu_slope(x))
+MF_BINARY(119, relu_grad, F, x > 0.0f ? y : 0.0f)
+MF_BINARY(120, leaky_relu_grad, F, x > 0.0f ? y : a * y)
+MF_BINARY(121, tanh_grad, F, y * (1.0f - x * x))
+MF_BINARY(122, sigmoid_grad, F, y * x * (1.0f - x))
 // CPU only
 MF_BINARY(130, eq, P, x == y)
 MF_BINARY(131, ne, P, x != y)

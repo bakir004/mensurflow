@@ -16,7 +16,7 @@ void metal_launch(const GpuCall& call, Device device) {
         std::lock_guard<std::mutex> guard(ctx.lock);
         const std::string library = std::string(call.kernel) + "_" + call.variant;
         id<MTLComputePipelineState> pipeline =
-            metal_pipeline(ctx, library.c_str(), gpu_kernel_source(call, false), "mf_kernel", {call.op});
+            metal_pipeline(ctx, library.c_str(), gpu_kernel_source(call, false, ctx.simdgroup_matrix), "mf_kernel", {call.op});
         if (call.block > pipeline.maxTotalThreadsPerThreadgroup) {
             block_too_large(call.kernel, call.block, pipeline.maxTotalThreadsPerThreadgroup, device);
         }

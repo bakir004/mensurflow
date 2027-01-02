@@ -11,6 +11,7 @@
 #include "ops/reduction/reduction.hpp"
 #include "tensor/layout.hpp"
 
+#include <mensurflow/blas/gemm.hpp>
 #include <mensurflow/device.hpp>
 #include <mensurflow/tensor.hpp>
 
@@ -67,6 +68,19 @@ void gpu_reduce(ReduceOp op, const Tensor& out, const Tensor& x, const std::vect
 // x·y of two f32 vectors as a 0-d tensor on how.device (Metal or Vulkan): the dot kernel's partial sums, one
 // per workgroup of how.block threads adding how.items elements each, then the reduce kernel adds them up.
 Tensor gpu_dot(const Tensor& x, const Tensor& y, const Kernel& how);
+
+// How long a slice of k each workgroup of a gemm takes (0: all of it), for a result of `tiles` output tiles
+// with no C to add: few tiles over a long k would leave most of the GPU idle (a weight gradient: 32 × 27
+// over 65536), so k is cut into up to 64 slices of at least 256, a multiple of bk, for about 256
+// workgroups; the slices' products are then summed by the reduce kernel (gpu_sum_slices).
+int64_t gemm_k_split(int64_t tiles, int64_t k, int64_t bk, bool use_c);
+// out [batch, m, n] (contiguous) = alpha · the sums of partial [batch · slices, m, n] over each batch's slices.
+void gpu_sum_slices(const Tensor& out, const Tensor& partial, int64_t slices, float alpha, Device device);
+
+// out = alpha·op(A)·op(B) + beta·C on the SIMD-group matrix units of an Apple GPU (kernels/gemm.h): A and B
+// 2-d views of any strides, C null or a [m, n] or [n] view; or A and B [batch, ·, ·] (no C) into
+// [batch, m, n]. f32. Only for a Metal device whose context has simdgroup_matrix.
+Tensor gpu_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmParams& what, Device device);
 
 // alpha·op(A)·x + beta·y (y optional) as a new [m] tensor on `device`, with the gemv kernel: a workgroup per
 // output when op(A)'s rows are contiguous, 32 outputs per workgroup when its columns are. f32; A any 2-d view.
@@ -135,16 +149,17 @@ void gpu_compact(int op, const Tensor& out, const Tensor& mask, const Tensor& po
 // Sorts the lines along axis of the contiguous x into values and indices (i64), x's shape (as cpu_sort).
 void gpu_sort(const Tensor& values, const Tensor& indices, const Tensor& x, int axis, bool descending, const Kernel& how);
 // Where each value goes in its row of sorted (as cpu_search); sorted and values contiguous.
-// Convolution (kernels/conv.h) of the contiguous f32 x [N, C, H, W] and weight [O, C / groups, kh, kw]:
-// gpu_conv2d directly into a new [N, O, Ho, Wo] (bias [O] contiguous or null), gpu_conv_patches the im2col
-// matrix [N·groups, C / groups·kh·kw, Ho·Wo] (weight only sets O).
+// Convolution (kernels/conv.h) of the contiguous f32 x [N, C, H, W] and weight [O, C / groups, kh, kw] into a
+// new [N, O, Ho, Wo] (bias [O] contiguous or null): gpu_conv2d a thread per output (few taps per output),
+// gpu_conv2d_tiled an implicit gemm over 64 × 128 output tiles (many taps). gpu_conv_transpose2d is the
+// transposed convolution of weight [C, O / groups, kh, kw] into [N, O, Ho, Wo], as an implicit gemm per
+// stride phase; s's padding is the transposed convolution's, and Ho and Wo include its output padding.
 struct ConvShape {
     int64_t kh, kw, sh, sw, ph, pw, dh, dw, groups, ho, wo;
 };
 Tensor gpu_conv2d(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device);
-Tensor gpu_conv_patches(const Tensor& x, const Tensor& weight, const ConvShape& s, Device device);
-// The same as gpu_conv2d, as an implicit gemm over 64 × 64 output tiles (many taps per output).
 Tensor gpu_conv2d_tiled(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device);
+Tensor gpu_conv_transpose2d(const Tensor& x, const Tensor& weight, const Tensor* bias, const ConvShape& s, Device device);
 
 // Pooling and resizing of the contiguous f32 x [N, C, H, W] into a new [N, C, ho, wo] (kernels/pool.h):
 // op 0 max, 1 average, 2 max with *indices (i64, ih·W + iw), 3 nearest, 4 bilinear; include_pad is the

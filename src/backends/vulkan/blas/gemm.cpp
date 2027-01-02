@@ -1,9 +1,11 @@
 // gemm on Vulkan: out = alpha·op(A)·op(B) + beta·C, with our tiled shader (gemm.comp).
+#include "backends/gpu.hpp"
 #include "backends/vulkan/backend.hpp"
 #include "backends/vulkan/context.hpp"
 #include "runtime/memory.hpp"
 #include "tensor/tensor.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -13,7 +15,7 @@ namespace mensurflow {
 static const uint32_t gemm_spirv[] = {
 #include "backends/vulkan/blas/gemm.spv.inc"
 };
-static const VulkanShader gemm_shader = {"gemm", gemm_spirv, sizeof(gemm_spirv), 4, 16 * sizeof(uint32_t)};
+static const VulkanShader gemm_shader = {"gemm", gemm_spirv, sizeof(gemm_spirv), 4, 17 * sizeof(uint32_t)};
 
 struct GemmPush { // gemm.comp's push constants
     uint32_t m, n, k;
@@ -22,6 +24,7 @@ struct GemmPush { // gemm.comp's push constants
     uint32_t c_off, c_row, c_col;
     float alpha, beta;
     uint32_t a_batch, b_batch;
+    uint32_t k_split;
 };
 
 // The tiles a call runs with: its own, else the defaults. 64 × 64 tiles of 8 × 4 per thread are 128
@@ -81,44 +84,55 @@ Tensor vulkan_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const Gemm
                                     " result needs more workgroups than " + ctx.name + " has; use larger bm and bn");
     }
 
-    std::lock_guard<std::mutex> guard(ctx.lock);
-    const VulkanView va = vulkan_view(ctx, a, "gemm", "A");
-    const VulkanView vb = vulkan_view(ctx, b, "gemm", "B");
     const bool use_c = c && what.beta != 0; // with beta = 0, C is not read (BLAS: even NaNs do not matter)
-    const VulkanView vc = use_c ? vulkan_view(ctx, *c, "gemm", "C") : va; // any buffer binds when unread
-    const VulkanBuffer& result = vulkan_output(ctx, out);
+    const int64_t k_split = gemm_k_split(int64_t(groups_x) * groups_y * batch, k, t.bk, use_c);
+    const int64_t slices = k_split ? (k + k_split - 1) / k_split : 1;
+    // With split k the workgroups write their slices' products here, summed into out below.
+    const Tensor partial = k_split ? device_empty({batch * slices, m, n}, how.device) : out;
+    { // encoding holds the device's lock, which the slices' sum below takes again
+        std::lock_guard<std::mutex> guard(ctx.lock);
+        const VulkanView va = vulkan_view(ctx, a, "gemm", "A");
+        const VulkanView vb = vulkan_view(ctx, b, "gemm", "B");
+        const VulkanView vc = use_c ? vulkan_view(ctx, *c, "gemm", "C") : va; // any buffer binds when unread
+        const VulkanBuffer& result = vulkan_output(ctx, partial);
 
-    GemmPush push = {};
-    push.m = uint32_t(m), push.n = uint32_t(n), push.k = uint32_t(k);
-    push.a_off = va.offset, push.b_off = vb.offset, push.c_off = use_c ? vc.offset : 0;
-    // op(X)[i][j] is X[j][i] when transposed: swap the strides.
-    push.a_row = what.trans_a ? va.strides[r - 1] : va.strides[r - 2];
-    push.a_col = what.trans_a ? va.strides[r - 2] : va.strides[r - 1];
-    push.b_row = what.trans_b ? vb.strides[r - 1] : vb.strides[r - 2];
-    push.b_col = what.trans_b ? vb.strides[r - 2] : vb.strides[r - 1];
-    push.a_batch = r == 3 ? va.strides[0] : 0;
-    push.b_batch = r == 3 ? vb.strides[0] : 0;
-    if (use_c) { // a [n] C is one row, repeated for every row of out
-        push.c_row = rank(*c) == 2 ? vc.strides[0] : 0;
-        push.c_col = rank(*c) == 2 ? vc.strides[1] : vc.strides[0];
+        GemmPush push = {};
+        push.m = uint32_t(m), push.n = uint32_t(n), push.k = uint32_t(k);
+        push.a_off = va.offset, push.b_off = vb.offset, push.c_off = use_c ? vc.offset : 0;
+        // op(X)[i][j] is X[j][i] when transposed: swap the strides.
+        push.a_row = what.trans_a ? va.strides[r - 1] : va.strides[r - 2];
+        push.a_col = what.trans_a ? va.strides[r - 2] : va.strides[r - 1];
+        push.b_row = what.trans_b ? vb.strides[r - 1] : vb.strides[r - 2];
+        push.b_col = what.trans_b ? vb.strides[r - 2] : vb.strides[r - 1];
+        push.a_batch = r == 3 ? va.strides[0] : 0;
+        push.b_batch = r == 3 ? vb.strides[0] : 0;
+        if (use_c) { // a [n] C is one row, repeated for every row of out
+            push.c_row = rank(*c) == 2 ? vc.strides[0] : 0;
+            push.c_col = rank(*c) == 2 ? vc.strides[1] : vc.strides[0];
+        }
+        push.alpha = k_split ? 1.0f : what.alpha;
+        push.beta = use_c ? what.beta : 0.0f;
+        push.k_split = uint32_t(k_split);
+
+        // vec4 loads where a row of the slice is 4 aligned, contiguous floats: rows contiguous, and the offset,
+        // the row stride and the row length all multiples of 4.
+        const bool vec_a = push.a_col == 1 && push.a_off % 4 == 0 && push.a_row % 4 == 0 && push.a_batch % 4 == 0 && k % 4 == 0;
+        const bool vec_b = push.b_col == 1 && push.b_off % 4 == 0 && push.b_row % 4 == 0 && push.b_batch % 4 == 0 && n % 4 == 0;
+        // No tile crosses an edge (with split k, the slices' ends are multiples of bk too).
+        const bool aligned = m % t.bm == 0 && n % t.bn == 0 && k % t.bk == 0 && k > 0;
+        const std::vector<uint32_t> constants = {uint32_t((t.bm / t.tm) * (t.bn / t.tn)), uint32_t(t.bm), uint32_t(t.bn),
+                                                 uint32_t(t.bk), uint32_t(t.tm), uint32_t(t.tn), vec_a, vec_b, aligned};
+        const VulkanPipeline& pipeline = vulkan_pipeline(ctx, gemm_shader, constants);
+        mark_used(how.device, {&a, &b, &partial, use_c ? c : nullptr});
+        vulkan_enqueue(ctx, {&pipeline,
+                             {va.buffer, vb.buffer, &result, vc.buffer},
+                             1u << 2, // writes out
+                             push_bytes(push),
+                             {groups_x, groups_y, uint32_t(batch * slices)}});
     }
-    push.alpha = what.alpha;
-    push.beta = use_c ? what.beta : 0.0f;
-
-    // vec4 loads where a row of the slice is 4 aligned, contiguous floats: rows contiguous, and the offset,
-    // the row stride and the row length all multiples of 4.
-    const bool vec_a = push.a_col == 1 && push.a_off % 4 == 0 && push.a_row % 4 == 0 && push.a_batch % 4 == 0 && k % 4 == 0;
-    const bool vec_b = push.b_col == 1 && push.b_off % 4 == 0 && push.b_row % 4 == 0 && push.b_batch % 4 == 0 && n % 4 == 0;
-    const bool aligned = m % t.bm == 0 && n % t.bn == 0 && k % t.bk == 0 && k > 0; // no tile crosses an edge
-    const std::vector<uint32_t> constants = {uint32_t((t.bm / t.tm) * (t.bn / t.tn)), uint32_t(t.bm), uint32_t(t.bn),
-                                             uint32_t(t.bk), uint32_t(t.tm), uint32_t(t.tn), vec_a, vec_b, aligned};
-    const VulkanPipeline& pipeline = vulkan_pipeline(ctx, gemm_shader, constants);
-    mark_used(how.device, {&a, &b, &out, use_c ? c : nullptr});
-    vulkan_enqueue(ctx, {&pipeline,
-                         {va.buffer, vb.buffer, &result, vc.buffer},
-                         1u << 2, // writes out
-                         push_bytes(push),
-                         {groups_x, groups_y, uint32_t(batch)}});
+    if (k_split) {
+        gpu_sum_slices(out, partial, slices, what.alpha, how.device);
+    }
     return out; // the GPU has not run it yet: reading out on the host waits for it
 }
 

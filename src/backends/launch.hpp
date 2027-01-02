@@ -27,8 +27,10 @@ struct GpuCall {
 };
 
 // The kernel's source in MSL (Metal) or CUDA C++ for the call's variant: the prelude and the kernel file's
-// four parts around the language's entry point. Built once per variant and cached.
-const std::string& gpu_kernel_source(const GpuCall& call, bool cuda);
+// four parts around the language's entry point. Built once per variant and cached. With simdgroup_matrix
+// (MSL on Apple GPUs of the M1 and A14 on), MF_SIMDGROUP_MATRIX is defined: kernels then multiply on the
+// SIMD-groups' 8 × 8 matrix units.
+const std::string& gpu_kernel_source(const GpuCall& call, bool cuda, bool simdgroup_matrix = false);
 
 // The params struct of a call as bytes.
 template <class P>

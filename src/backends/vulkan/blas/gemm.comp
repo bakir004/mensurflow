@@ -20,6 +20,10 @@
 // constants, so it unrolls the inner loops and keeps acc[] in registers. Every load and store is
 // bounds-checked, so any m, n, k works (k = 0 too: out = beta·C), unless ALIGNED says no tile crosses an
 // edge; the checks then fold away. BK and BN must be multiples of 4.
+//
+// Split k: with k_split > 0, k is cut into slices of k_split (a multiple of BK) and workgroup z runs slice
+// z % slices of batch z / slices, writing its partial product to matrix z of out; the host adds the slices
+// up. So a result of few tiles over a long k (a weight gradient: 32 × 27 over 65536) still fills the GPU.
 layout(local_size_x_id = 0) in; // (BM/TM)·(BN/TN)
 layout(constant_id = 1) const uint BM = 64;
 layout(constant_id = 2) const uint BN = 64;
@@ -45,6 +49,7 @@ layout(push_constant) uniform Params {
     uint c_off, c_row, c_col;
     float alpha, beta; // beta = 0: C is not read
     uint a_batch, b_batch; // a batch of matrices: workgroup z multiplies A and B that many elements on (0: one)
+    uint k_split;          // 0: all of k in one workgroup
 } p;
 
 const uint RT = BM / TM; // threads along the tile's rows
@@ -64,6 +69,7 @@ shared vec4 Bs[2 * BK * BN / 4]; // copy s, word s·BK·BN + kk·BN + col
 float word(uint w, bool of_a) { return of_a ? As[w / 4][w % 4] : Bs[w / 4][w % 4]; }
 
 uint a_base, b_base; // where this workgroup's A and B start: a_off (b_off) plus its batch's offset
+uint k_end;          // the end of this workgroup's slice of k
 
 vec4 ra4[LOADS_A]; // the next slices, on their way from global memory to shared memory
 vec4 rb4[LOADS_B];
@@ -73,11 +79,11 @@ vec4 load_a(uint g, uint k0) {
     const uint r = gl_WorkGroupID.y * BM + g / (BK / 4);
     const uint q = k0 + (g % (BK / 4)) * 4;
     if (VEC_A) { // k is a multiple of 4: a group is all in or all out
-        return (ALIGNED || (r < p.m && q < p.k)) ? a4[(a_base + r * p.a_row + q) / 4] : vec4(0.0);
+        return (ALIGNED || (r < p.m && q < k_end)) ? a4[(a_base + r * p.a_row + q) / 4] : vec4(0.0);
     }
     vec4 v;
     for (uint t = 0; t < 4; ++t) {
-        v[t] = (ALIGNED || (r < p.m && q + t < p.k)) ? a[a_base + r * p.a_row + (q + t) * p.a_col] : 0.0;
+        v[t] = (ALIGNED || (r < p.m && q + t < k_end)) ? a[a_base + r * p.a_row + (q + t) * p.a_col] : 0.0;
     }
     return v;
 }
@@ -87,11 +93,11 @@ vec4 load_b(uint g, uint k0) {
     const uint q = k0 + g / (BN / 4);
     const uint cc = gl_WorkGroupID.x * BN + (g % (BN / 4)) * 4;
     if (VEC_B) { // n is a multiple of 4: a group is all in or all out
-        return (ALIGNED || (q < p.k && cc < p.n)) ? b4[(b_base + q * p.b_row + cc) / 4] : vec4(0.0);
+        return (ALIGNED || (q < k_end && cc < p.n)) ? b4[(b_base + q * p.b_row + cc) / 4] : vec4(0.0);
     }
     vec4 v;
     for (uint t = 0; t < 4; ++t) {
-        v[t] = (ALIGNED || (q < p.k && cc + t < p.n)) ? b[b_base + q * p.b_row + (cc + t) * p.b_col] : 0.0;
+        v[t] = (ALIGNED || (q < k_end && cc + t < p.n)) ? b[b_base + q * p.b_row + (cc + t) * p.b_col] : 0.0;
     }
     return v;
 }
@@ -128,8 +134,11 @@ void store_slices(uint tid, uint s) {
 }
 
 void main() {
-    a_base = p.a_off + gl_WorkGroupID.z * p.a_batch;
-    b_base = p.b_off + gl_WorkGroupID.z * p.b_batch;
+    const uint slices = p.k_split == 0u ? 1u : (p.k + p.k_split - 1u) / p.k_split;
+    const uint batch = gl_WorkGroupID.z / slices, k_begin = (gl_WorkGroupID.z % slices) * p.k_split;
+    k_end = p.k_split == 0u ? p.k : min(p.k, k_begin + p.k_split);
+    a_base = p.a_off + batch * p.a_batch;
+    b_base = p.b_off + batch * p.b_batch;
     const uint out_base = gl_WorkGroupID.z * p.m * p.n;
     const uint tid = gl_LocalInvocationID.x;
     const uint tr = tid / CT;
@@ -142,12 +151,12 @@ void main() {
     float ra[TM];
     float rb[TN];
 
-    load_slices(tid, 0);
+    load_slices(tid, k_begin);
     store_slices(tid, 0);
     barrier();
-    for (uint k0 = 0; k0 < p.k; k0 += BK) {
-        const uint s = (k0 / BK) & 1u;
-        const bool more = k0 + BK < p.k;
+    for (uint k0 = k_begin; k0 < k_end; k0 += BK) {
+        const uint s = ((k0 - k_begin) / BK) & 1u;
+        const bool more = k0 + BK < k_end;
         if (more) {
             load_slices(tid, k0 + BK); // in flight while this slice is multiplied
         }

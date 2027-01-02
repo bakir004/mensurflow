@@ -2,7 +2,8 @@
 // broadcast to. OP is the op's code (0 for cast). A variant is an (X_ID, O_ID) pair; it has the ops whose
 // kinds take that pair: F ops f32 to f32, N ops a number type to itself, I ops an integer to itself, A ops
 // any type to itself, P ops any type to bool, FP ops f32 to bool, cast any type to any other. Each thread
-// takes outputs i, i + NTHREADS, ...: it walks i's index into the output's, x's and y's offsets.
+// takes outputs i, i + NTHREADS, ...: it walks i's index into the output's, x's and y's offsets. Most maps
+// merge into one dimension (contiguous tensors, a scalar broadcast): those skip the walk's divisions.
 #if MF_PART == 1
 
 struct MapParams {
@@ -76,6 +77,13 @@ MF_OUT(2, O_T, out_)
 MF_PARAMS(MapParams)
 
 #elif MF_PART == 4
+if (p.rank == 1u) {
+    const u32 os = p.o_str[0], xs = p.x_str[0], ys = p.y_str[0];
+    for (u32 i = GID; i < p.n; i += NTHREADS) {
+        out_[p.o_off + i * os] = O_T(mf_apply(OP, XC(x_[p.x_off + i * xs]), XC(y_[p.y_off + i * ys]), p.a, p.b));
+    }
+    return;
+}
 for (u32 i = GID; i < p.n; i += NTHREADS) {
     u32 oo = p.o_off, xo = p.x_off, yo = p.y_off, rest = i;
     for (int d = int(p.rank) - 1; d >= 0; --d) {

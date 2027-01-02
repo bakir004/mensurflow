@@ -121,28 +121,30 @@ Machine: M3 Pro, PyTorch 2.16.0 on CPU and MPS. Every implementation ends at the
 | Model | Device | Forward (ms) | Step (ms) | PyTorch forward | PyTorch step | Step vs PyTorch |
 |---|---|---|---|---|---|---|
 | mlp | CPU | 1.03 | 4.39 | 0.84 | 2.45 | 0.56× |
-| mlp | Metal | 2.16 | 2.93 | 0.93 (MPS) | 1.62 (MPS) | 0.55× |
-| mlp | Vulkan | 2.05 | 2.72 | 0.93 (MPS) | 1.62 (MPS) | 0.59× |
+| mlp | Metal | 1.07 | 2.15 | 0.93 (MPS) | 1.62 (MPS) | 0.75× |
+| mlp | Vulkan | 1.42 | 2.52 | 0.93 (MPS) | 1.62 (MPS) | 0.64× |
 | cnn | CPU | 15.0 | 37.0 | 3.16 | 7.53 | 0.20× |
-| cnn | Metal | 2.56 | 7.68 | 1.08 (MPS) | 2.38 (MPS) | 0.31× |
-| cnn | Vulkan | 2.82 | 17.4 | 1.08 (MPS) | 2.38 (MPS) | 0.14× |
+| cnn | Metal | 1.75 | 5.24 | 1.08 (MPS) | 2.38 (MPS) | 0.45× |
+| cnn | Vulkan | 3.17 | 6.94 | 1.08 (MPS) | 2.38 (MPS) | 0.34× |
 | transformer | CPU | 10.9 | 29.7 | 4.38 | 16.2 | 0.55× |
-| transformer | Metal | 3.21 | 10.1 | 2.52 (MPS) | 5.03 (MPS) | 0.50× |
-| transformer | Vulkan | 3.17 | 12.8 | 2.52 (MPS) | 5.03 (MPS) | 0.39× |
+| transformer | Metal | 2.95 | 8.60 | 2.52 (MPS) | 5.03 (MPS) | 0.58× |
+| transformer | Vulkan | 3.53 | 11.0 | 2.52 (MPS) | 5.03 (MPS) | 0.46× |
 
 Above 1× would mean we're faster.
 
 **What the numbers say:**
 - **Autograd itself costs little.** A backward should cost about twice the forward. On Metal the step is
-  1.4–3.2× the forward pass; PyTorch's is 1.7–2.2×. The gap to PyTorch is mostly in the forward kernels the
-  backward reuses:
-  - **mlp:** the 256×784×1024 gemm alone takes 0.55–0.8 ms on Metal through our MPS path (0.55 ms without a
-    bias and transpose), about as long as PyTorch's whole forward pass. So speeding up the MPS gemm path (the
-    bias add, the transposed B) would speed up both the forward and the backward.
-  - **cnn:** the forward conv is ours, not MPS's (`docs/OPS_BENCHMARKS.md`: dense conv is 0.28× PyTorch). The
-    backward adds `conv_transpose2d` (0.17× in the same report).
+  2–3× the forward pass; PyTorch's is 1.7–2.2×. The gap to PyTorch is mostly in the kernels the backward
+  reuses:
+  - **mlp:** linear layers with a bias or a transposed weight now run on our own simdgroup-matrix gemm on
+    Metal, in one pass, where MPS needed a second kernel for the bias; MPS keeps the large plain products.
+  - **cnn:** forward and transposed convolution are now one tiled kernel on the matrix units
+    (`conv_transpose2d` is ahead of PyTorch, dense conv at 0.5–0.7×), and the weight gradient's gemm splits
+    its long k across workgroups (0.33 ms, was 1 ms).
   - **transformer:** the causal attention writes the whole score matrix, where PyTorch uses a fused kernel.
-    The backward does the same, twice.
+    The backward does the same, twice. Activation backward passes are now one fused elementwise op each
+    (gelu's was 12).
+  All before/after numbers for this round are in `docs/OPS_BENCHMARKS.md`.
 - **One change made here:** the conv2d weight gradient began as a conv2d with g as a 32×32 filter. On our
   direct conv kernel that took 20 ms for the first layer. It is now the patches of x (one strided view, one
   copy) times g as a single gemm: 1 ms. The CNN step on Metal went from 32.4 to 7.7 ms, and on Vulkan from
@@ -151,11 +153,12 @@ Above 1× would mean we're faster.
   completeness.
 
 **Next, for training speed,** in order of gain:
-1. the MPS gemm path with bias and transposes (every linear layer, forward and backward);
-2. a simdgroup-matrix conv and `conv_transpose2d` on Metal;
-3. a fused attention with its own backward;
-4. fusing the elementwise chains of the backward formulas (gelu's slope is 12 elementwise ops; the graph
-   layer planned in `FINAL_PLAN.md` would fuse them).
+1. a fused attention with its own backward (the transformer's largest gap);
+2. a better register blocking for dense conv, and Winograd for 3×3;
+3. fusing the remaining elementwise chains of the backward formulas (layer norm's, the losses'); the graph
+   layer planned in `FINAL_PLAN.md` would fuse them in general.
+   Done: the gemm path with bias and transposes, simdgroup-matrix conv and `conv_transpose2d`, the fused
+   activation backward passes.
 
 Rerun with, one process per case:
 

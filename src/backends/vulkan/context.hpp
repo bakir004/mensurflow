@@ -32,7 +32,7 @@ namespace mensurflow {
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier)                \
     X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkGetFenceStatus)                  \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp)                  \
-    X(vkGetQueryPoolResults) X(vkGetPhysicalDeviceFeatures2)
+    X(vkGetQueryPoolResults) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceProperties2)
 
 struct VulkanFunctions {
 #define MF_VULKAN_MEMBER(name) PFN_##name name = nullptr;

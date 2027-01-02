@@ -8,6 +8,11 @@
 // body. Its variant picks the element types: X_ID, Y_ID, O_ID, I_ID are dtype ids (0 f32, 1 i32, 2 i64,
 // 3 bool), each 0 unless the variant sets it; X_T is the stored type of X_ID, XC the type it is computed in
 // (bool is stored as one byte and computed as u32), and likewise Y_T, O_T, OC, I_T.
+//
+// Subgroups (CUDA's warps, Metal's SIMD-groups): MF_LANE is a thread's lane in its subgroup of MF_SG_SIZE
+// threads, MF_SG_ID the subgroup's index in the workgroup, of MF_SUBGROUPS. mf_shuffle_down(v, d) is lane
+// (MF_LANE + d)'s v and mf_broadcast0(v) lane 0's, for f32 and u32; every lane of the subgroup must call them
+// together. The folds at the end of this file are built on them.
 
 #define MF_CAT2(a, b) a##b
 #define MF_CAT(a, b) MF_CAT2(a, b)
@@ -28,6 +33,9 @@
 // ---- the language ----
 
 #if defined(MF_GLSL)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
 #define u32 uint
 #define i32 int
 #define f32 float
@@ -41,6 +49,12 @@
 #define GROUPS gl_NumWorkGroups.x
 #define GID gl_GlobalInvocationID.x
 #define NTHREADS (gl_NumWorkGroups.x * gl_WorkGroupSize.x)
+#define MF_LANE gl_SubgroupInvocationID
+#define MF_SG_ID gl_SubgroupID
+#define MF_SG_SIZE gl_SubgroupSize
+#define MF_SUBGROUPS gl_NumSubgroups
+#define mf_shuffle_down(v, d) subgroupShuffleDown(v, d)
+#define mf_broadcast0(v) subgroupBroadcastFirst(v)
 #define BARRIER barrier()
 #define INFINITY uintBitsToFloat(0x7f800000u)
 #define NAN uintBitsToFloat(0x7fc00000u)
@@ -78,6 +92,12 @@ typedef uchar u8;
 #define GROUPS mf_groups
 #define GID mf_gid
 #define NTHREADS mf_nthreads
+#define MF_LANE mf_lane
+#define MF_SG_ID mf_sg
+#define MF_SG_SIZE mf_sg_size
+#define MF_SUBGROUPS mf_subgroups
+#define mf_shuffle_down(v, d) simd_shuffle_down(v, ushort(d))
+#define mf_broadcast0(v) simd_broadcast_first(v)
 #define BARRIER threadgroup_barrier(mem_flags::mem_threadgroup)
 #define mf_float_bits(x) as_type<uint>(x)
 #define mf_bits_float(x) as_type<float>(x)
@@ -114,6 +134,17 @@ typedef unsigned char u8;
 #define GROUPS gridDim.x
 #define GID (blockIdx.x * blockDim.x + threadIdx.x)
 #define NTHREADS (gridDim.x * blockDim.x)
+#define MF_LANE (threadIdx.x & 31u)
+#define MF_SG_ID (threadIdx.x >> 5)
+#define MF_SG_SIZE 32u
+#define MF_SUBGROUPS ((blockDim.x + 31u) >> 5)
+// The lanes of this thread's warp that exist: all 32, except in a last warp cut short by the block size.
+__device__ inline unsigned mf_warp_mask() {
+    const unsigned width = min(32u, blockDim.x - (threadIdx.x & ~31u));
+    return width == 32u ? 0xffffffffu : ((1u << width) - 1u);
+}
+#define mf_shuffle_down(v, d) __shfl_down_sync(mf_warp_mask(), v, d)
+#define mf_broadcast0(v) __shfl_sync(mf_warp_mask(), v, 0)
 #define BARRIER __syncthreads()
 #define INFINITY __int_as_float(0x7f800000)
 #define NAN __int_as_float(0x7fc00000)
@@ -253,6 +284,19 @@ MF_FN float mf_remainder(float x, float y) {
     return (r != 0.0f && ((r < 0.0f) != (y < 0.0f))) ? r + y : r;
 }
 MF_FN float mf_floor_div(float x, float y) { return floor(x / y); }
+// The slopes of gelu and silu at x, for their backward passes (table.def's gelu_grad, silu_grad). gelu's
+// exact slope is Φ(x) + x φ(x); with approximate != 0, that of its tanh form. Both tend to 1 and 0 at ±∞.
+MF_FN float mf_gelu_slope(float x, float approximate) {
+    if (approximate != 0.0f) {
+        const float c = 0.7978845608028654f, t = mf_tanh(c * (x + 0.044715f * x * x * x));
+        return 0.5f * (1.0f + t) + 0.5f * c * x * (1.0f - t * t) * (1.0f + 3.0f * 0.044715f * x * x);
+    }
+    return 0.5f * (1.0f + mf_erf(x * 0.7071067811865476f)) + x * 0.3989422804014327f * exp(-0.5f * x * x);
+}
+MF_FN float mf_silu_slope(float x) {
+    const float s = mf_sigmoid(x);
+    return s * (1.0f + x * (1.0f - s));
+}
 
 // Integers: as the CPU's (C semantics written out, since GLSL leaves % of negatives undefined): division
 // truncates and by 0 gives 0, the remainder has the dividend's sign, shifts outside [0, width) give 0 to
@@ -284,3 +328,58 @@ MF_INTEGER_FUNCTIONS(i64, 64)
 #endif
 // bool as computed (u32 0 or 1): only the table's comparisons and copies take it.
 MF_FN u32 mf_abs(u32 x) { return x; }
+
+// ---- folds across threads ----
+
+// The lanes of this thread's subgroup that exist: MF_SG_SIZE, except in a last subgroup cut short by BLOCK.
+#define MF_SG_WIDTH min(MF_SG_SIZE, BLOCK - MF_SG_ID * MF_SG_SIZE)
+
+// v (a variable) folded with combine over the first `width` lanes of the subgroup, into lane 0's v: log2 of
+// the subgroup's size shuffles, no shared memory and no barrier. Every lane of the subgroup takes part.
+#define MF_SUBGROUP_FOLD(T, v, combine, width)                      \
+    {                                                               \
+        for (u32 mf_o = 1u; mf_o < MF_SG_SIZE; mf_o *= 2u) {        \
+            const T mf_t = mf_shuffle_down(v, mf_o);                \
+            if (MF_LANE + mf_o < (width)) {                         \
+                v = combine(v, mf_t);                               \
+            }                                                       \
+        }                                                           \
+    }
+
+// The same, with the result in every lane's v.
+#define MF_SUBGROUP_ALL(T, v, combine)                              \
+    {                                                               \
+        MF_SUBGROUP_FOLD(T, v, combine, MF_SG_WIDTH)                \
+        v = mf_broadcast0(v);                                       \
+    }
+
+// `value` folded with combine over the whole workgroup into every thread's `result`: each subgroup folds
+// its lanes by shuffles, subgroup 0 folds the subgroups' results (one slot each in `scratch`, a shared array
+// of at least BLOCK / 8 entries), and the result comes back through scratch[0]. Three barriers, where a
+// tree in shared memory takes one per halving. Every thread of the workgroup takes part.
+#define MF_WORKGROUP_FOLD(T, result, value, combine, scratch)                          \
+    {                                                                                  \
+        T mf_v = value;                                                                \
+        MF_SUBGROUP_FOLD(T, mf_v, combine, MF_SG_WIDTH)                                \
+        if (MF_LANE == 0u) {                                                           \
+            scratch[MF_SG_ID] = mf_v;                                                  \
+        }                                                                              \
+        BARRIER;                                                                       \
+        if (MF_SG_ID == 0u) {                                                          \
+            const u32 mf_count = MF_SUBGROUPS;                                         \
+            T mf_w = scratch[MF_LANE < mf_count ? MF_LANE : 0u];                       \
+            for (u32 mf_i = MF_LANE + MF_SG_SIZE; mf_i < mf_count; mf_i += MF_SG_SIZE) { \
+                mf_w = combine(mf_w, scratch[mf_i]);                                   \
+            }                                                                          \
+            MF_SUBGROUP_FOLD(T, mf_w, combine, min(MF_SG_SIZE, mf_count))              \
+            if (MF_LANE == 0u) {                                                       \
+                scratch[0] = mf_w;                                                     \
+            }                                                                          \
+        }                                                                              \
+        BARRIER;                                                                       \
+        result = scratch[0];                                                           \
+        BARRIER;                                                                       \
+    }
+
+#define MF_ADD(a, b) ((a) + (b))
+#define MF_MAX(a, b) mf_maximum(a, b)
