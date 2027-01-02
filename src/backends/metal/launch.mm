@@ -10,13 +10,26 @@
 
 namespace mensurflow {
 
+// call's pipeline, compiled on first use; the caller holds ctx.lock.
+static id<MTLComputePipelineState> pipeline_of(MetalContext& ctx, const GpuCall& call) {
+    const std::string library = std::string(call.kernel) + "_" + call.variant;
+    return metal_pipeline(ctx, library.c_str(), gpu_kernel_source(call, false, ctx.simdgroup_matrix), "mf_kernel", {call.op});
+}
+
+// Metal's limit is per pipeline: a kernel that uses many registers gets fewer threads than the device's 1024.
+uint32_t metal_block_limit(const GpuCall& call, Device device) {
+    @autoreleasepool {
+        MetalContext& ctx = metal_context(device.index);
+        std::lock_guard<std::mutex> guard(ctx.lock);
+        return uint32_t(pipeline_of(ctx, call).maxTotalThreadsPerThreadgroup);
+    }
+}
+
 void metal_launch(const GpuCall& call, Device device) {
     @autoreleasepool {
         MetalContext& ctx = metal_context(device.index);
         std::lock_guard<std::mutex> guard(ctx.lock);
-        const std::string library = std::string(call.kernel) + "_" + call.variant;
-        id<MTLComputePipelineState> pipeline =
-            metal_pipeline(ctx, library.c_str(), gpu_kernel_source(call, false, ctx.simdgroup_matrix), "mf_kernel", {call.op});
+        id<MTLComputePipelineState> pipeline = pipeline_of(ctx, call);
         if (call.block > pipeline.maxTotalThreadsPerThreadgroup) {
             block_too_large(call.kernel, call.block, pipeline.maxTotalThreadsPerThreadgroup, device);
         }

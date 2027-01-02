@@ -47,6 +47,11 @@ Tensor output_on(Shape shape, DType dtype, Device device);
 Tensor full_on(Shape shape, double value, DType dtype, Device device);
 Tensor scalar_on(double value, DType dtype, Device device); // 0-d
 
+// The integer values of a few elements t (a view) on the host, for an op that needs a count from the GPU
+// (how many elements a mask selects). Reading a view on the host downloads its whole storage, so on a GPU
+// t's elements are first copied out into a tensor of their own: 8 bytes move, not the storage behind them.
+std::vector<int64_t> read_ints(const Tensor& t);
+
 // ---- argument checks ----
 
 void require_defined(const char* op, const char* name, const Tensor& t); // not a default-constructed Tensor

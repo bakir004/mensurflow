@@ -63,16 +63,24 @@ static bool same(const mf::Tensor& got, const mf::Tensor& want, double tolerance
         }
         return true;
     }
+    // Every element that differs is counted, and the first few are listed, so a failure on a machine we
+    // cannot run (a CI runner's GPU) shows its pattern.
     const std::vector<float> g = mf::to_vector(got), w = mf::to_vector(want);
+    size_t wrong = 0;
     for (size_t i = 0; i < w.size(); ++i) {
         const bool both_nan = (std::isnan(g[i]) && std::isnan(w[i])) || g[i] == w[i]; // equal infinities too
         const double scale = std::max(1.0, std::fabs(double(w[i])));
         if (!both_nan && !(std::fabs(double(g[i]) - double(w[i])) <= tolerance * scale)) {
-            why = "element " + std::to_string(i) + ": " + std::to_string(g[i]) + " vs " + std::to_string(w[i]);
-            return false;
+            if (++wrong <= 8) {
+                why += (wrong == 1 ? "" : ", ") + std::string("[") + std::to_string(i) + "] " + std::to_string(g[i]) + " vs " +
+                       std::to_string(w[i]);
+            }
         }
     }
-    return true;
+    if (wrong > 0) {
+        why = std::to_string(wrong) + " of " + std::to_string(w.size()) + " elements differ: " + why;
+    }
+    return wrong == 0;
 }
 
 // Runs `op` on the CPU and on `device` (inputs moved there by the case through `on`), and compares.
@@ -306,6 +314,12 @@ static void movement_and_layers(mf::Device device) {
          const mf::Tensor keep = on(bools({6, 9}, 0.8f));
          return {mf::attention(on(q), on(k), on(v), &keep, false, 0, {.device = d}),
                  mf::attention(on(q), on(k), on(v), nullptr, true, 0, {.device = d})};);
+    CASE("causal probabilities", 1e-5, // with v the identity, attention returns its probabilities
+         const mf::Tensor q = floats({2, 6, 8}), k = floats({2, 9, 8}), kk = floats({2, 6, 8});
+         const mf::Tensor eye9 = mf::contiguous(mf::broadcast_to(mf::eye(9), {2, 9, 9}));
+         const mf::Tensor eye6 = mf::contiguous(mf::broadcast_to(mf::eye(6), {2, 6, 6}));
+         return {mf::attention(on(q), on(k), on(eye9), nullptr, true, 0, {.device = d}),
+                 mf::attention(on(q), on(kk), on(eye6), nullptr, true, 0, {.device = d})};);
     CASE("label losses", 1e-5,
          const mf::Tensor logits = floats({16, 10});
          const mf::Tensor labels = ints({16}, 0, 10);

@@ -1,6 +1,6 @@
 // Keeping the elements a mask selects, in order (masked_select, nonzero, unique). The contiguous mask_
-// [n] and position_ [n] (i64, the running count of the mask: element i's place is position_[i] - 1) say
-// where each kept element goes. OP 0: out[place] = x[i]; 1: out[place] = i; 2: out[place * rank + d] =
+// [n] and position_ [n] (the running count of the mask, i32 or i64 by I_ID: element i's place is
+// position_[i] - 1) say where each kept element goes. OP 0: out[place] = x[i]; 1: out[place] = i; 2: out[place * rank + d] =
 // index d of i over `shape` (nonzero). X_ID is x's and out's dtype (i64 for 1 and 2).
 #if MF_PART == 1
 
@@ -11,7 +11,7 @@ struct CompactParams {
 
 #elif MF_PART == 2
 MF_IN(0, u8, mask_)
-MF_IN(1, i64, position_)
+MF_IN(1, I_T, position_)
 MF_IN(2, X_T, x_)
 MF_OUT(3, X_T, out_)
 MF_PARAMS(CompactParams)

@@ -22,6 +22,11 @@ static const VulkanKernelCode& kernel_code(const std::string& name) {
     throw std::logic_error("mensurflow: internal: no Vulkan kernel " + name + " (cmake/vulkan_kernels.cmake lists them)");
 }
 
+uint32_t vulkan_block_limit(Device device) {
+    const VkPhysicalDeviceLimits& limits = vulkan_context(device.index).properties.limits;
+    return std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
+}
+
 void vulkan_launch(const GpuCall& call, Device device) {
     const VulkanKernelCode& code = kernel_code(std::string(call.kernel) + "_" + call.variant);
     VulkanContext& ctx = vulkan_context(device.index);

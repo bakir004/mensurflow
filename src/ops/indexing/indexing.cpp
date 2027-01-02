@@ -66,11 +66,16 @@ static int64_t product(const Shape& shape, size_t from, size_t to) {
     return p;
 }
 
-// The running count of a bool mask (i64, inclusive) and its total, read back from the device: where each
-// selected element goes, and how many there are.
-static Tensor running_count(const Tensor& mask, int64_t& total, const Kernel& k) {
-    const Tensor count = cumsum(mask, 0, false, k);
-    total = numel(mask) == 0 ? 0 : to_ints(select(count, 0, -1))[0];
+// The running count of a bool mask on a GPU (inclusive) and its total, read back from the device: where
+// each selected element goes, and how many there are. i64, or i32 with `narrow` when it fits: for the
+// callers that only hand it to gpu_compact, half the bytes to write and read again.
+static Tensor running_count(const Tensor& mask, int64_t& total, const Kernel& k, bool narrow = false) {
+    const bool i32 = narrow && numel(mask) < (int64_t(1) << 31);
+    Tensor count = output_on(mask.shape, i32 ? DType::i32 : DType::i64, k.device);
+    if (numel(mask) > 0) {
+        gpu_scan(false, count, mask, 0, false, k);
+    }
+    total = numel(mask) == 0 ? 0 : read_ints(select(count, 0, -1))[0];
     return count;
 }
 
@@ -494,7 +499,7 @@ Tensor masked_select(const Tensor& x, const Tensor& mask, Kernel how) {
     if (on_gpu(k)) {
         const Tensor flags = reshape(contiguous(broadcast_to(mask, shape), k), {-1});
         int64_t count = 0;
-        const Tensor place = running_count(flags, count, k);
+        const Tensor place = running_count(flags, count, k, true);
         Tensor out = output_on({count}, x.dtype, k.device);
         gpu_compact(0, out, flags, place, reshape(contiguous(broadcast_to(x, shape), k), {-1}), shape, k);
         return out;
@@ -549,10 +554,11 @@ Tensor nonzero(const Tensor& x, Kernel how) {
     how = tuned.how;
     require_defined("nonzero", "x", x);
     const Kernel k = on_device("nonzero", how, {{"x", &x}});
-    const Tensor flags = reshape(contiguous(cast(x, DType::boolean, k), k), {-1});
+    // A bool x is already the mask: no cast, no copy when it is contiguous.
+    const Tensor flags = reshape(contiguous(x.dtype == DType::boolean ? x : cast(x, DType::boolean, k), k), {-1});
     if (on_gpu(k)) {
         int64_t count = 0;
-        const Tensor place = running_count(flags, count, k);
+        const Tensor place = running_count(flags, count, k, true);
         Tensor out = output_on({count, int64_t(rank(x))}, DType::i64, k.device);
         gpu_compact(2, out, flags, place, place, x.shape, k); // each selected element's coordinates
         return out;

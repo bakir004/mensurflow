@@ -34,6 +34,9 @@ GpuLaunch map_launch(const Kernel& how);    // items default 1
 GpuLaunch reduce_launch(const Kernel& how); // items default 16: runs are split into pieces of 4096
 uint32_t map_groups(uint32_t n, GpuLaunch launch, uint32_t most); // workgroups for n elements, at most `most`
 [[noreturn]] void block_too_large(const char* op, uint32_t block, uint64_t most, Device device);
+// The most threads a workgroup of call's kernel can have on device (Metal: per pipeline, fewer for kernels
+// that use many registers), for ops that pick large blocks themselves.
+uint32_t gpu_block_limit(const GpuCall& call, Device device);
 
 // ---- index errors ----
 // A kernel cannot throw. One that finds an index out of range writes its op's code (gpu_check_code) into

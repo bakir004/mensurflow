@@ -39,5 +39,6 @@ inline Tensor vulkan_gemm_batched(const Tensor& a, const Tensor& b, const GemmPa
 // The ops outside BLAS run our own kernels (src/backends/kernels/): src/backends/gpu.cpp builds each
 // dispatch, this runs it (launch.cpp).
 void vulkan_launch(const GpuCall& call, Device device);
+uint32_t vulkan_block_limit(Device device); // the most threads a workgroup has
 
 } // namespace mensurflow

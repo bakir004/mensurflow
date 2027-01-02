@@ -159,6 +159,21 @@ void gpu_launch(const GpuCall& call, Device device) {
     not_implemented(call.kernel, device);
 }
 
+uint32_t gpu_block_limit(const GpuCall& call, Device device) {
+    switch (device.kind) {
+#if MENSURFLOW_HAS_METAL
+    case DeviceKind::metal:
+        return metal_block_limit(call, device);
+#endif
+#if MENSURFLOW_HAS_VULKAN
+    case DeviceKind::vulkan:
+        return vulkan_block_limit(device);
+#endif
+    default:
+        return 1024;
+    }
+}
+
 GpuLaunch map_launch(const Kernel& how) { return {uint32_t(how.block ? how.block : 256), uint32_t(how.items ? how.items : 1)}; }
 
 GpuLaunch reduce_launch(const Kernel& how) {
@@ -642,16 +657,19 @@ Tensor gpu_rows(RowsOp op, const Tensor& x, int64_t n, const RowsWeights& weight
     // a workgroup of 256; a longer one has a workgroup of at least n / 16 threads, so that its row fits in
     // their registers (kernels/rows.h). Groups are counted for subgroups of 32: with other sizes the kernel
     // walks the rows the same way, only with more or fewer of them at a time.
+    // The large blocks stay within what this kernel's pipeline takes: a row beyond their registers is read
+    // from memory again, which is slower but the same result.
     const int64_t cache = 16, short_row = 32 * cache;
+    const uint32_t most = std::min<uint32_t>(gpu_block_limit(call, how.device), 1024);
     uint32_t block = 256;
     if (n > short_row) {
         block = 64;
-        while (block < 1024 && int64_t(block) * cache < n) {
+        while (2 * block <= most && int64_t(block) * cache < n) {
             block *= 2;
         }
     }
     if (step > 1) { // rows across memory: 32 rows a workgroup, each in block / 32 slices
-        block = 1024;
+        block = most / 32 * 32;
     }
     block = uint32_t(how.block ? how.block : int(block));
     if (step > 1 && (block < 32 || block % 32 != 0)) {
@@ -973,7 +991,7 @@ void gpu_compact(int op, const Tensor& out, const Tensor& mask, const Tensor& po
     const GpuLaunch launch = map_launch(how);
     GpuCall call;
     call.kernel = "compact";
-    call.variant = id('x', out.dtype);
+    call.variant = id('x', out.dtype) + id('i', positions.dtype);
     call.op = uint32_t(op);
     call.buffers = {{&mask, false}, {&positions, false}, {&x, false}, {&out, true}};
     call.params = params_bytes(p);

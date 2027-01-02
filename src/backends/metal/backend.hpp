@@ -39,5 +39,6 @@ Tensor metal_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& wh
 // The ops outside BLAS run our own kernels (src/backends/kernels/): src/backends/gpu.cpp builds each
 // dispatch, this runs it (launch.mm).
 void metal_launch(const GpuCall& call, Device device);
+uint32_t metal_block_limit(const GpuCall& call, Device device); // the most threads call's pipeline takes
 
 } // namespace mensurflow

@@ -82,6 +82,18 @@ Tensor full_on(Shape shape, double value, DType dtype, Device device) {
 
 Tensor scalar_on(double value, DType dtype, Device device) { return full_on({}, value, dtype, device); }
 
+std::vector<int64_t> read_ints(const Tensor& t) {
+    const Device device = device_of(t);
+    if (device.kind == DeviceKind::cpu || t.storage->host_valid) {
+        return to_ints(t);
+    }
+    Tensor own = output_on(t.shape, t.dtype, device);
+    Kernel how;
+    how.device = device;
+    unary_into(UnaryOp::copy, own, t, how);
+    return to_ints(own);
+}
+
 Tensor full_like(const Tensor& x, double value) {
     require_defined("full_like", "x", x);
     return full_on(x.shape, value, x.dtype, device_of(x));

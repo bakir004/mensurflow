@@ -8,15 +8,15 @@
 
 set(mf_vulkan_variants)
 foreach(x 0 1 2 3)
-    list(APPEND mf_vulkan_variants where:x${x} sort:x${x} compact:x${x})
+    list(APPEND mf_vulkan_variants where:x${x} sort:x${x})
     foreach(o 0 1 2 3)
         list(APPEND mf_vulkan_variants map:x${x}o${o} reduce:x${x}o${o})
     endforeach()
     foreach(i 1 2)
-        list(APPEND mf_vulkan_variants gather:x${x}i${i} scatter:x${x}i${i})
+        list(APPEND mf_vulkan_variants gather:x${x}i${i} scatter:x${x}i${i} compact:x${x}i${i})
     endforeach()
 endforeach()
-list(APPEND mf_vulkan_variants scan:x0o0 scan:x1o2 scan:x2o2 scan:x3o2 generate:o0 generate:o1 generate:o2 generate:o3
+list(APPEND mf_vulkan_variants scan:x0o0 scan:x1o1 scan:x1o2 scan:x2o2 scan:x3o1 scan:x3o2 generate:o0 generate:o1 generate:o2 generate:o3
                                offsets:i1 offsets:i2 search:x0 search:x1 search:x2 dot:x0 gemv:x0 ger:x0 rows:x0 segments:x0 conv:x0 pool:x0 triangle:x0)
 # Kernels that use 64-bit integers or bytes whatever their variant.
 set(mf_always_int64 compact generate offsets pool search segments sort)
