@@ -160,17 +160,18 @@ for (u32 first = WG * teams; first < p.rows; first += GROUPS * teams) {
         f32 s;
         MF_TEAM_FOLD(s, s_mine == 0.0f ? 0.0f : s_mine * mf_exp(m_mine - m), MF_ADD)
         const f32 log_s = mf_log(s);
-        // A masked element (causal) is written as its exact result, not computed from -inf.
+        // A masked element (causal) is -inf, as on the CPU: 0 (or -inf) in a row with a visible element, and
+        // 0 / 0 = NaN in a row with none.
         for (u32 c = 0u; c < u32(MF_ROW_CACHE); ++c) {
             const u32 j = me + c * team;
             if (live && j < cached) {
                 const f32 v = row[c] - m;
-                out_[out_base + j * step] = int(j) > limit ? (op == 0 ? 0.0f : -INFINITY) : op == 0 ? mf_exp(v) / s : v - log_s;
+                out_[out_base + j * step] = op == 0 ? mf_exp(v) / s : v - log_s;
             }
         }
         for (u32 j = cached + me; live && j < p.n; j += team) {
-            const f32 v = int(j) <= limit ? x_[base + j * step] - m : 0.0f;
-            out_[out_base + j * step] = int(j) > limit ? (op == 0 ? 0.0f : -INFINITY) : op == 0 ? mf_exp(v) / s : v - log_s;
+            const f32 v = (int(j) <= limit ? x_[base + j * step] : -INFINITY) - m;
+            out_[out_base + j * step] = op == 0 ? mf_exp(v) / s : v - log_s;
         }
     } else {
         f32 mean = 0.0f;

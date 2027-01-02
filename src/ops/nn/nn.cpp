@@ -428,6 +428,12 @@ Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor
     const int64_t dv = v.shape.back();
     const Tensor q3 = reshape(q, {-1, l, d}), k3 = reshape(k, {-1, s, d}), v3 = reshape(v, {-1, s, dv});
     const float factor = scale != 0 ? scale : float(1 / std::sqrt(double(d)));
+    if (!mask && gpu_matrix_units(on.device) && d <= 64 && dv <= 64 && q3.shape[0] * l * s < (int64_t(1) << 31)) {
+        // One kernel that never stores the [L, S] scores.
+        Shape out_shape(q.shape.begin(), q.shape.end() - 1);
+        out_shape.push_back(dv);
+        return reshape(gpu_attention(contiguous(q3, on), contiguous(k3, on), contiguous(v3, on), causal, factor, on), out_shape);
+    }
     Tensor scores = gemm_strided_batched(q3, k3, nullptr, {.alpha = factor, .trans_b = true}, g); // [B, L, S]
     if (mask) {
         Shape scores_shape(q.shape.begin(), q.shape.end() - 2);

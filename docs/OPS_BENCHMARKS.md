@@ -1,6 +1,6 @@
 # Benchmarks: mensurflow against PyTorch
 
-Measured 2027-01-01 on Apple M3 Pro, Darwin 27.2.1; PyTorch 2.16.0 (CPU threads: 5); mensurflow at 893aff7 + uncommitted changes.
+Measured 2027-01-02 on Apple M3 Pro, Darwin 27.2.1; PyTorch 2.16.0 (CPU threads: 5); mensurflow at 8ae98a3 + uncommitted changes.
 
 Regenerate with `make && uv run client/bench_report.py` (the tables are rewritten; the findings are written by hand).
 
@@ -40,8 +40,8 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 
 | Ours | PyTorch | Cases | We are faster | Mean speed | Mean speed, streamed | Same result |
 |---|---|---|---|---|---|---|
-| `metal:0` | `mps` | 202 | 99 of 201 | 0.92× | 0.86× | 201 of 202 |
-| `vulkan:0` | `mps` | 202 | 18 of 202 | 0.77× | 0.84× | 202 of 202 |
+| `metal:0` | `mps` | 202 | 103 of 201 | 0.94× | 0.89× | 201 of 202 |
+| `vulkan:0` | `mps` | 202 | 18 of 202 | 0.78× | 0.85× | 202 of 202 |
 | `cpu` | `cpu` | 202 | 36 of 202 | 0.53× | 0.52× | 202 of 202 |
 
 ## Every op
@@ -128,7 +128,7 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `logical_not` | 2048x2048 | 286 µs | 162 µs | 0.57× | 128 µs | 54.1 µs | 0.42× | 4.0 MB | 4.0 MB | yes |
 | `where` | 2048x2048 | 626 µs | 612 µs | 0.98× | 457 µs | 463 µs | **1.01×** | 16.0 MB | 16.0 MB | yes |
 | `axpy` | 2048x2048 | 560 µs | 526 µs | 0.94× | 426 µs | 438 µs | **1.03×** | 16.0 MB | 16.0 MB | yes |
-| `bias_add` | 2048x2048 | 459 µs | 454 µs | 0.99× | 298 µs | 266 µs | 0.89× | 16.0 MB | 16.0 MB | yes |
+| `bias_add` | 2048x2048 | 414 µs | 454 µs | **1.10×** | 257 µs | 266 µs | **1.03×** | 16.0 MB | 16.0 MB | yes |
 | `add_n` | 3 x 2048x2048 | 967 µs | 971 µs | **1.00×** | 816 µs | 887 µs | **1.09×** | 32.0 MB | 16.0 MB | yes |
 | `prelu` | 2048x2048 | 426 µs | 448 µs | **1.05×** | 272 µs | 266 µs | 0.98× | 16.0 MB | 16.0 MB | yes |
 | `bitwise_and` | 2048x2048 i32 | 555 µs | 580 µs | **1.05×** | 438 µs | 412 µs | 0.94× | 16.0 MB | 16.0 MB | yes |
@@ -168,22 +168,22 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `gemv_trans` | 4096x4096 | 709 µs | 706 µs | 0.99× | 617 µs | 580 µs | 0.94× | 16 KB | 16 KB | yes |
 | `ger` | 4096x4096 | 1.25 ms | 1.25 ms | 0.99× | 1.12 ms | 1.15 ms | **1.03×** | 64.0 MB | 64.0 MB | yes |
 | `gemm_strided_batched` | 64 x 256x256x256 | 952 µs | 801 µs | 0.84× | 751 µs | 627 µs | 0.83× | 16.0 MB | 16.0 MB | yes |
-| `transpose` | 2048x2048 | 470 µs | 479 µs | **1.02×** | 320 µs | 365 µs | **1.14×** | 16.0 MB | 16.0 MB | yes |
-| `permute` | 32x64x32x64 | 573 µs | 448 µs | 0.78× | 458 µs | 272 µs | 0.59× | 16.0 MB | 16.0 MB | yes |
-| `concat` | 2 x 2048x2048 | 742 µs | 710 µs | 0.96× | 579 µs | 584 µs | **1.01×** | 32.0 MB | 32.0 MB | yes |
-| `stack` | 2 x 2048x2048 | 720 µs | 695 µs | 0.97× | 572 µs | 531 µs | 0.93× | 32.0 MB | 32.0 MB | yes |
-| `flip` | 2048x2048 | 430 µs | 434 µs | **1.01×** | 274 µs | 268 µs | 0.98× | 16.0 MB | 16.0 MB | yes |
-| `roll` | 2048x2048 | 435 µs | 445 µs | **1.02×** | 316 µs | 270 µs | 0.85× | 16.0 MB | 16.0 MB | yes |
-| `pad` | 2048x2048 | 609 µs | 435 µs | 0.71× | 428 µs | 288 µs | 0.67× | 16.0 MB | 16.5 MB | yes |
-| `pad_reflect` | 2048x2048 | 753 µs | 425 µs | 0.56× | 580 µs | 290 µs | 0.50× | 32.1 MB | 16.5 MB | yes |
-| `repeat` | 1024x1024 x (2, 2) | 618 µs | 359 µs | 0.58× | 450 µs | 169 µs | 0.38× | 16.0 MB | 16.0 MB | yes |
+| `transpose` | 2048x2048 | 459 µs | 479 µs | **1.04×** | 310 µs | 365 µs | **1.18×** | 16.0 MB | 16.0 MB | yes |
+| `permute` | 32x64x32x64 | 456 µs | 448 µs | 0.98× | 279 µs | 272 µs | 0.98× | 16.0 MB | 16.0 MB | yes |
+| `concat` | 2 x 2048x2048 | 654 µs | 710 µs | **1.08×** | 507 µs | 584 µs | **1.15×** | 32.0 MB | 32.0 MB | yes |
+| `stack` | 2 x 2048x2048 | 660 µs | 695 µs | **1.05×** | 505 µs | 531 µs | **1.05×** | 32.0 MB | 32.0 MB | yes |
+| `flip` | 2048x2048 | 387 µs | 434 µs | **1.12×** | 255 µs | 268 µs | **1.05×** | 16.0 MB | 16.0 MB | yes |
+| `roll` | 2048x2048 | 437 µs | 445 µs | **1.02×** | 262 µs | 270 µs | **1.03×** | 16.0 MB | 16.0 MB | yes |
+| `pad` | 2048x2048 | 558 µs | 435 µs | 0.78× | 419 µs | 288 µs | 0.69× | 16.0 MB | 16.5 MB | yes |
+| `pad_reflect` | 2048x2048 | 1.13 ms | 425 µs | 0.37× | 555 µs | 290 µs | 0.52× | 32.1 MB | 16.5 MB | yes |
+| `repeat` | 1024x1024 x (2, 2) | 409 µs | 359 µs | 0.88× | 249 µs | 169 µs | 0.68× | 16.0 MB | 16.0 MB | yes |
 | `tril` | 2048x2048 | 418 µs | 342 µs | 0.82× | 266 µs | 199 µs | 0.75× | 16.0 MB | 16.0 MB | yes |
 | `triu` | 2048x2048 | 412 µs | 359 µs | 0.87× | 220 µs | 211 µs | 0.96× | 16.0 MB | 16.0 MB | yes |
 | `gather` | 2048x2048 | 745 µs | 987 µs | **1.33×** | 569 µs | 853 µs | **1.50×** | 16.0 MB | 16.0 MB | yes |
 | `index_select` | 2048x2048, 1024 rows | 289 µs | 356 µs | **1.23×** | 143 µs | 153 µs | **1.07×** | 8.0 MB | 8.0 MB | yes |
 | `diagonal` | 2048x2048 | 99.1 µs | 109 µs | **1.10×** | 9.4 µs | 11.0 µs | **1.18×** | 8 KB | 8 KB | yes |
-| `depth_to_space` | 8x256x64x64, block 2 | 1.22 ms | 945 µs | 0.78× | 1.03 ms | 579 µs | 0.56× | 32.0 MB | 32.0 MB | yes |
-| `space_to_depth` | 8x64x128x128, block 2 | 1.21 ms | 712 µs | 0.59× | 1.03 ms | 531 µs | 0.52× | 32.0 MB | 32.0 MB | yes |
+| `depth_to_space` | 8x256x64x64, block 2 | 779 µs | 945 µs | **1.21×** | 556 µs | 579 µs | **1.04×** | 32.0 MB | 32.0 MB | yes |
+| `space_to_depth` | 8x64x128x128, block 2 | 835 µs | 712 µs | 0.85× | 604 µs | 531 µs | 0.88× | 32.0 MB | 32.0 MB | yes |
 | `embedding` | 50000x256, 16384 ids | 430 µs | 442 µs | **1.03×** | 281 µs | 271 µs | 0.97× | 16.0 MB | 16.0 MB | yes |
 | `one_hot` | 65536 ids, 1000 classes | 4.62 ms | 4.26 ms | 0.92× | 4.47 ms | 4.10 ms | 0.92× | 500.0 MB | 504.0 MB | yes |
 | `scatter` | 2048x2048 | 1.19 ms | 1.47 ms | **1.23×** | 1.01 ms | 1.13 ms | **1.13×** | 16.0 MB | 16.0 MB | yes |
@@ -192,15 +192,15 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `masked_select` | 2048x2048 | 2.51 ms | 1.31 ms | 0.52× | 2.41 ms | 1.15 ms | 0.48× | 40.0 MB | 8.0 MB | yes |
 | `masked_scatter` | 2048x2048 | 3.96 ms | 2.28 ms | 0.58× | 3.85 ms | 2.15 ms | 0.56× | 128.0 MB | 16.0 MB | yes |
 | `nonzero` | 2048x2048 | 2.76 ms | 814 µs | 0.30× | 2.57 ms | 677 µs | 0.26× | 68.0 MB | 32.0 MB | yes |
-| `unique` | 1M in [0, 4096) | 10.5 ms | 3.00 ms | 0.29× | 10.6 ms | 2.90 ms | 0.27× | 46.1 MB | 32 KB | yes |
+| `unique` | 1M in [0, 4096) | 3.13 ms | 3.00 ms | 0.96× | 3.01 ms | 2.90 ms | 0.96× | 50.3 MB | 32 KB | yes |
 | `arange` | 16777216 | 836 µs | 717 µs | 0.86× | 607 µs | 508 µs | 0.84× | 64.0 MB | 64.0 MB | yes |
 | `full_like` | 2048x2048 | 327 µs | 289 µs | 0.88× | 152 µs | 132 µs | 0.87× | 16.0 MB | 16.0 MB | yes |
 | `slice_scatter` | 2048x2048 | 827 µs | 831 µs | **1.00×** | 684 µs | 621 µs | 0.91× | 16.0 MB | 16.0 MB | yes |
 | `select_scatter` | 2048x2048 | 437 µs | 446 µs | **1.02×** | 272 µs | 265 µs | 0.97× | 16.0 MB | 16.0 MB | yes |
 | `diagonal_scatter` | 2048x2048 | 444 µs | 443 µs | 1.00× | 283 µs | 267 µs | 0.94× | 16.0 MB | 16.0 MB | yes |
-| `sort` | 2048x2048 | 5.46 ms | 1.28 ms | 0.23× | 5.29 ms | 1.04 ms | 0.20× | 80.0 MB | 16.0 MB | yes |
-| `sort_flat` | 1M | 5.43 ms | 1.58 ms | 0.29× | 5.26 ms | 1.33 ms | 0.25× | 20.0 MB | 4.0 MB | yes |
-| `argsort` | 2048x2048 | 5.49 ms | 1.28 ms | 0.23× | 5.25 ms | 1.04 ms | 0.20× | 80.0 MB | 32.0 MB | yes |
+| `sort` | 2048x2048 | 5.74 ms | 1.28 ms | 0.22× | 5.52 ms | 1.04 ms | 0.19× | 80.0 MB | 16.0 MB | yes |
+| `sort_flat` | 1M | 2.45 ms | 1.58 ms | 0.64× | 2.19 ms | 1.33 ms | 0.61× | 28.1 MB | 4.0 MB | yes |
+| `argsort` | 2048x2048 | 5.75 ms | 1.28 ms | 0.22× | 5.53 ms | 1.04 ms | 0.19× | 80.0 MB | 32.0 MB | yes |
 | `searchsorted` | 65536 sorted, 1M values | 479 µs | 538 µs | **1.12×** | 309 µs | 354 µs | **1.14×** | 8.0 MB | 8.0 MB | yes |
 | `bucketize` | 1M values, 1024 boundaries | 317 µs | 402 µs | **1.27×** | 142 µs | 216 µs | **1.52×** | 8.0 MB | 8.0 MB | yes |
 | `unsorted_segment_sum` | 4M into 1024 | 3.39 ms | 850 µs | 0.25× | 3.19 ms | 638 µs | 0.20× | 4 KB | 4 KB | yes |
@@ -219,8 +219,8 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `cross_entropy` | 8192x1000 | 695 µs | 928 µs | **1.34×** | 586 µs | 698 µs | **1.19×** | 31.3 MB | 0 KB | yes |
 | `nll_loss` | 8192x1000 | 146 µs | 160 µs | **1.09×** | 26.2 µs | 23.3 µs | 0.89× | 64 KB | 0 KB | yes |
 | `accuracy` | 8192x1000 | 486 µs | 392 µs | 0.81× | 367 µs | 264 µs | 0.72× | 168 KB | 0 KB | yes |
-| `attention` | 8x8x1024x64 | 11.1 ms | 5.77 ms | 0.52× | 11.3 ms | 5.53 ms | 0.49× | 528.0 MB | 16.0 MB | yes |
-| `attention_causal` | 8x8x1024x64 | 10.3 ms | 3.21 ms | 0.31× | 10.3 ms | 2.96 ms | 0.29× | 528.0 MB | 16.0 MB | yes |
+| `attention` | 8x8x1024x64 | 6.11 ms | 5.77 ms | 0.94× | 6.08 ms | 5.53 ms | 0.91× | 16.0 MB | 16.0 MB | yes |
+| `attention_causal` | 8x8x1024x64 | 3.57 ms | 3.21 ms | 0.90× | 3.31 ms | 2.96 ms | 0.90× | 16.0 MB | 16.0 MB | yes |
 | `lstm_cell` | 256x512 | 1.24 ms | 717 µs | 0.58× | 1.09 ms | 427 µs | 0.39× | 10.0 MB | 1.0 MB | yes |
 | `gru_cell` | 256x512 | 545 µs | 566 µs | **1.04×** | 384 µs | 318 µs | 0.83× | 6.0 MB | 512 KB | yes |
 | `rnn_cell` | 256x512 | 377 µs | 335 µs | 0.89× | 240 µs | 126 µs | 0.53× | 2.0 MB | 512 KB | yes |
@@ -248,7 +248,7 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `uniform` | 2048x2048 | 278 µs | 308 µs | **1.11×** | 137 µs | 141 µs | **1.03×** | 16.0 MB | 16.0 MB | yes |
 | `normal` | 2048x2048 | 371 µs | 318 µs | 0.86× | 204 µs | 148 µs | 0.72× | 16.0 MB | 16.0 MB | yes |
 | `bernoulli` | 2048x2048 | 269 µs | 248 µs | 0.92× | 106 µs | 81.8 µs | 0.77× | 4.0 MB | 4.0 MB | yes |
-| `randperm` | 1M | 8.95 ms | 1.46 ms | 0.16× | 8.95 ms | 1.20 ms | 0.13× | 36.0 MB | 8.0 MB | yes |
+| `randperm` | 1M | 5.64 ms | 1.46 ms | 0.26× | 5.48 ms | 1.20 ms | 0.22× | 48.1 MB | 8.0 MB | yes |
 | `dropout` | 2048x2048 | 838 µs | 485 µs | 0.58× | 712 µs | 304 µs | 0.43× | 36.0 MB | 16.0 MB | **no** (2.0974e+06 vs 2.09519e+06) |
 | `xavier_uniform` | 4096x1024 | 306 µs | 308 µs | **1.01×** | 157 µs | 145 µs | 0.93× | 16.0 MB | 16.0 MB | yes |
 | `kaiming_normal` | 4096x1024 | 382 µs | 318 µs | 0.83× | 206 µs | 147 µs | 0.72× | 16.0 MB | 16.0 MB | yes |
@@ -335,7 +335,7 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `logical_not` | 2048x2048 | 377 µs | 170 µs | 0.45× | 145 µs | 53.5 µs | 0.37× | 4.0 MB | 4.0 MB | yes |
 | `where` | 2048x2048 | 699 µs | 625 µs | 0.89× | 421 µs | 434 µs | **1.03×** | 16.0 MB | 16.0 MB | yes |
 | `axpy` | 2048x2048 | 628 µs | 565 µs | 0.90× | 404 µs | 390 µs | 0.97× | 16.0 MB | 16.0 MB | yes |
-| `bias_add` | 2048x2048 | 491 µs | 434 µs | 0.88× | 281 µs | 270 µs | 0.96× | 16.0 MB | 16.0 MB | yes |
+| `bias_add` | 2048x2048 | 486 µs | 434 µs | 0.89× | 274 µs | 270 µs | 0.98× | 16.0 MB | 16.0 MB | yes |
 | `add_n` | 3 x 2048x2048 | 1.05 ms | 1.00 ms | 0.95× | 758 µs | 775 µs | **1.02×** | 32.0 MB | 16.0 MB | yes |
 | `prelu` | 2048x2048 | 501 µs | 429 µs | 0.86× | 281 µs | 264 µs | 0.94× | 16.0 MB | 16.0 MB | yes |
 | `bitwise_and` | 2048x2048 i32 | 624 µs | 557 µs | 0.89× | 388 µs | 388 µs | **1.00×** | 16.0 MB | 16.0 MB | yes |
@@ -375,22 +375,22 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `gemv_trans` | 4096x4096 | 840 µs | 722 µs | 0.86× | 606 µs | 533 µs | 0.88× | 16 KB | 16 KB | yes |
 | `ger` | 4096x4096 | 1.28 ms | 1.24 ms | 0.97× | 1.00 ms | 1.08 ms | **1.08×** | 64.0 MB | 64.0 MB | yes |
 | `gemm_strided_batched` | 64 x 256x256x256 | 1.29 ms | 850 µs | 0.66× | 1.07 ms | 658 µs | 0.61× | 16.0 MB | 16.0 MB | yes |
-| `transpose` | 2048x2048 | 573 µs | 497 µs | 0.87× | 343 µs | 325 µs | 0.95× | 16.0 MB | 16.0 MB | yes |
-| `permute` | 32x64x32x64 | 739 µs | 442 µs | 0.60× | 432 µs | 271 µs | 0.63× | 16.0 MB | 16.0 MB | yes |
-| `concat` | 2 x 2048x2048 | 808 µs | 729 µs | 0.90× | 523 µs | 562 µs | **1.07×** | 32.0 MB | 32.0 MB | yes |
-| `stack` | 2 x 2048x2048 | 823 µs | 743 µs | 0.90× | 542 µs | 521 µs | 0.96× | 32.0 MB | 32.0 MB | yes |
-| `flip` | 2048x2048 | 501 µs | 442 µs | 0.88× | 270 µs | 265 µs | 0.98× | 16.0 MB | 16.0 MB | yes |
-| `roll` | 2048x2048 | 499 µs | 446 µs | 0.90× | 276 µs | 271 µs | 0.98× | 16.0 MB | 16.0 MB | yes |
-| `pad` | 2048x2048 | 729 µs | 409 µs | 0.56× | 431 µs | 268 µs | 0.62× | 16.0 MB | 16.5 MB | yes |
-| `pad_reflect` | 2048x2048 | 831 µs | 418 µs | 0.50× | 584 µs | 271 µs | 0.46× | 32.1 MB | 16.5 MB | yes |
-| `repeat` | 1024x1024 x (2, 2) | 753 µs | 317 µs | 0.42× | 438 µs | 170 µs | 0.39× | 16.0 MB | 16.0 MB | yes |
+| `transpose` | 2048x2048 | 560 µs | 497 µs | 0.89× | 339 µs | 325 µs | 0.96× | 16.0 MB | 16.0 MB | yes |
+| `permute` | 32x64x32x64 | 610 µs | 442 µs | 0.73× | 367 µs | 271 µs | 0.74× | 16.0 MB | 16.0 MB | yes |
+| `concat` | 2 x 2048x2048 | 809 µs | 729 µs | 0.90× | 530 µs | 562 µs | **1.06×** | 32.0 MB | 32.0 MB | yes |
+| `stack` | 2 x 2048x2048 | 804 µs | 743 µs | 0.92× | 556 µs | 521 µs | 0.94× | 32.0 MB | 32.0 MB | yes |
+| `flip` | 2048x2048 | 485 µs | 442 µs | 0.91× | 261 µs | 265 µs | **1.01×** | 16.0 MB | 16.0 MB | yes |
+| `roll` | 2048x2048 | 521 µs | 446 µs | 0.86× | 289 µs | 271 µs | 0.94× | 16.0 MB | 16.0 MB | yes |
+| `pad` | 2048x2048 | 647 µs | 409 µs | 0.63× | 407 µs | 268 µs | 0.66× | 16.0 MB | 16.5 MB | yes |
+| `pad_reflect` | 2048x2048 | 842 µs | 418 µs | 0.50× | 600 µs | 271 µs | 0.45× | 32.1 MB | 16.5 MB | yes |
+| `repeat` | 1024x1024 x (2, 2) | 619 µs | 317 µs | 0.51× | 374 µs | 170 µs | 0.45× | 16.0 MB | 16.0 MB | yes |
 | `tril` | 2048x2048 | 439 µs | 344 µs | 0.78× | 242 µs | 200 µs | 0.82× | 16.0 MB | 16.0 MB | yes |
 | `triu` | 2048x2048 | 429 µs | 378 µs | 0.88× | 279 µs | 201 µs | 0.72× | 16.0 MB | 16.0 MB | yes |
 | `gather` | 2048x2048 | 798 µs | 1.06 ms | **1.32×** | 515 µs | 870 µs | **1.69×** | 16.0 MB | 16.0 MB | yes |
 | `index_select` | 2048x2048, 1024 rows | 397 µs | 299 µs | 0.75× | 155 µs | 109 µs | 0.70× | 8.0 MB | 8.0 MB | yes |
 | `diagonal` | 2048x2048 | 187 µs | 105 µs | 0.56× | 15.5 µs | 10.9 µs | 0.70× | 8 KB | 8 KB | yes |
-| `depth_to_space` | 8x256x64x64, block 2 | 1.32 ms | 696 µs | 0.53× | 1.03 ms | 583 µs | 0.57× | 32.0 MB | 32.0 MB | yes |
-| `space_to_depth` | 8x64x128x128, block 2 | 1.31 ms | 737 µs | 0.56× | 1.02 ms | 565 µs | 0.56× | 32.0 MB | 32.0 MB | yes |
+| `depth_to_space` | 8x256x64x64, block 2 | 1.23 ms | 696 µs | 0.57× | 891 µs | 583 µs | 0.65× | 32.0 MB | 32.0 MB | yes |
+| `space_to_depth` | 8x64x128x128, block 2 | 1.24 ms | 737 µs | 0.60× | 879 µs | 565 µs | 0.64× | 32.0 MB | 32.0 MB | yes |
 | `embedding` | 50000x256, 16384 ids | 527 µs | 418 µs | 0.79× | 285 µs | 326 µs | **1.14×** | 16.0 MB | 16.0 MB | yes |
 | `one_hot` | 65536 ids, 1000 classes | 4.05 ms | 4.63 ms | **1.14×** | 3.74 ms | 4.27 ms | **1.14×** | 500.0 MB | 504.0 MB | yes |
 | `scatter` | 2048x2048 | 1.02 ms | 1.30 ms | **1.27×** | 768 µs | 1.14 ms | **1.48×** | 16.0 MB | 16.0 MB | yes |
@@ -399,15 +399,15 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `masked_select` | 2048x2048 | 2.57 ms | 1.32 ms | 0.51× | 2.30 ms | 1.22 ms | 0.53× | 40.0 MB | 8.0 MB | yes |
 | `masked_scatter` | 2048x2048 | 3.95 ms | 2.42 ms | 0.61× | 3.82 ms | 2.24 ms | 0.59× | 128.0 MB | 16.0 MB | yes |
 | `nonzero` | 2048x2048 | 2.77 ms | 734 µs | 0.27× | 2.44 ms | 644 µs | 0.26× | 68.0 MB | 32.0 MB | yes |
-| `unique` | 1M in [0, 4096) | 12.3 ms | 2.88 ms | 0.23× | 11.9 ms | 2.98 ms | 0.25× | 46.1 MB | 32 KB | yes |
+| `unique` | 1M in [0, 4096) | 3.36 ms | 2.88 ms | 0.86× | 3.12 ms | 2.98 ms | 0.95× | 50.3 MB | 32 KB | yes |
 | `arange` | 16777216 | 776 µs | 686 µs | 0.88× | 505 µs | 578 µs | **1.14×** | 64.0 MB | 64.0 MB | yes |
 | `full_like` | 2048x2048 | 399 µs | 274 µs | 0.69× | 167 µs | 139 µs | 0.83× | 16.0 MB | 16.0 MB | yes |
 | `slice_scatter` | 2048x2048 | 906 µs | 773 µs | 0.85× | 632 µs | 645 µs | **1.02×** | 16.0 MB | 16.0 MB | yes |
 | `select_scatter` | 2048x2048 | 510 µs | 419 µs | 0.82× | 273 µs | 274 µs | **1.00×** | 16.0 MB | 16.0 MB | yes |
 | `diagonal_scatter` | 2048x2048 | 503 µs | 416 µs | 0.83× | 272 µs | 303 µs | **1.12×** | 16.0 MB | 16.0 MB | yes |
-| `sort` | 2048x2048 | 7.34 ms | 1.19 ms | 0.16× | 6.49 ms | 1.08 ms | 0.17× | 80.0 MB | 16.0 MB | yes |
-| `sort_flat` | 1M | 6.45 ms | 1.50 ms | 0.23× | 5.98 ms | 1.36 ms | 0.23× | 20.0 MB | 4.0 MB | yes |
-| `argsort` | 2048x2048 | 6.80 ms | 1.18 ms | 0.17× | 6.40 ms | 1.09 ms | 0.17× | 80.0 MB | 32.0 MB | yes |
+| `sort` | 2048x2048 | 6.93 ms | 1.19 ms | 0.17× | 6.37 ms | 1.08 ms | 0.17× | 80.0 MB | 16.0 MB | yes |
+| `sort_flat` | 1M | 2.89 ms | 1.50 ms | 0.52× | 2.54 ms | 1.36 ms | 0.54× | 28.1 MB | 4.0 MB | yes |
+| `argsort` | 2048x2048 | 6.73 ms | 1.18 ms | 0.18× | 6.54 ms | 1.09 ms | 0.17× | 80.0 MB | 32.0 MB | yes |
 | `searchsorted` | 65536 sorted, 1M values | 555 µs | 502 µs | 0.90× | 318 µs | 358 µs | **1.13×** | 8.0 MB | 8.0 MB | yes |
 | `bucketize` | 1M values, 1024 boundaries | 388 µs | 367 µs | 0.94× | 152 µs | 219 µs | **1.44×** | 8.0 MB | 8.0 MB | yes |
 | `unsorted_segment_sum` | 4M into 1024 | 3.48 ms | 832 µs | 0.24× | 3.19 ms | 686 µs | 0.22× | 4 KB | 4 KB | yes |
@@ -426,8 +426,8 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `cross_entropy` | 8192x1000 | 852 µs | 912 µs | **1.07×** | 608 µs | 747 µs | **1.23×** | 31.3 MB | 0 KB | yes |
 | `nll_loss` | 8192x1000 | 217 µs | 142 µs | 0.65× | 48.1 µs | 22.2 µs | 0.46× | 64 KB | 0 KB | yes |
 | `accuracy` | 8192x1000 | 599 µs | 391 µs | 0.65× | 391 µs | 305 µs | 0.78× | 200 KB | 0 KB | yes |
-| `attention` | 8x8x1024x64 | 13.6 ms | 5.97 ms | 0.44× | 13.3 ms | 5.74 ms | 0.43× | 528.0 MB | 16.0 MB | yes |
-| `attention_causal` | 8x8x1024x64 | 12.4 ms | 3.21 ms | 0.26× | 12.3 ms | 3.12 ms | 0.25× | 528.0 MB | 16.0 MB | yes |
+| `attention` | 8x8x1024x64 | 12.4 ms | 5.97 ms | 0.48× | 12.0 ms | 5.74 ms | 0.48× | 528.0 MB | 16.0 MB | yes |
+| `attention_causal` | 8x8x1024x64 | 11.5 ms | 3.21 ms | 0.28× | 11.2 ms | 3.12 ms | 0.28× | 528.0 MB | 16.0 MB | yes |
 | `lstm_cell` | 256x512 | 1.89 ms | 700 µs | 0.37× | 1.59 ms | 466 µs | 0.29× | 10.0 MB | 1.0 MB | yes |
 | `gru_cell` | 256x512 | 917 µs | 542 µs | 0.59× | 625 µs | 317 µs | 0.51× | 6.0 MB | 512 KB | yes |
 | `rnn_cell` | 256x512 | 458 µs | 320 µs | 0.70× | 238 µs | 128 µs | 0.54× | 2.0 MB | 512 KB | yes |
@@ -455,7 +455,7 @@ faster and one 2× slower cancel. Cases with an error or a different result are 
 | `uniform` | 2048x2048 | 385 µs | 281 µs | 0.73× | 175 µs | 153 µs | 0.88× | 16.0 MB | 16.0 MB | yes |
 | `normal` | 2048x2048 | 499 µs | 297 µs | 0.60× | 288 µs | 156 µs | 0.54× | 16.0 MB | 16.0 MB | yes |
 | `bernoulli` | 2048x2048 | 360 µs | 221 µs | 0.61× | 135 µs | 81.2 µs | 0.60× | 4.0 MB | 4.0 MB | yes |
-| `randperm` | 1M | 10.3 ms | 1.35 ms | 0.13× | 9.91 ms | 1.27 ms | 0.13× | 36.0 MB | 8.0 MB | yes |
+| `randperm` | 1M | 6.17 ms | 1.35 ms | 0.22× | 5.88 ms | 1.27 ms | 0.22× | 48.1 MB | 8.0 MB | yes |
 | `dropout` | 2048x2048 | 960 µs | 485 µs | 0.51× | 722 µs | 307 µs | 0.42× | 36.0 MB | 16.0 MB | yes |
 | `xavier_uniform` | 4096x1024 | 365 µs | 294 µs | 0.81× | 162 µs | 163 µs | **1.01×** | 16.0 MB | 16.0 MB | yes |
 | `kaiming_normal` | 4096x1024 | 498 µs | 324 µs | 0.65× | 286 µs | 174 µs | 0.61× | 16.0 MB | 16.0 MB | yes |
@@ -752,7 +752,7 @@ it moves its data where the tuning file says (`matmul_device()` and friends).
 | `logical_not` | 2048x2048 | 74.8 µs on `cpu` | 51.2 µs on `cpu` | 0.68× |
 | `where` | 2048x2048 | 551 µs on `cpu` | 455 µs on `cpu` | 0.83× |
 | `axpy` | 2048x2048 | 526 µs on `cpu` | 426 µs on `cpu` | 0.81× |
-| `bias_add` | 2048x2048 | 459 µs on `metal:0` | 211 µs on `cpu` | 0.46× |
+| `bias_add` | 2048x2048 | 414 µs on `metal:0` | 211 µs on `cpu` | 0.51× |
 | `add_n` | 3 x 2048x2048 | 967 µs on `metal:0` | 885 µs on `cpu` | 0.92× |
 | `prelu` | 2048x2048 | 426 µs on `metal:0` | 220 µs on `cpu` | 0.52× |
 | `bitwise_and` | 2048x2048 i32 | 555 µs on `metal:0` | 415 µs on `cpu` | 0.75× |
@@ -792,22 +792,22 @@ it moves its data where the tuning file says (`matmul_device()` and friends).
 | `gemv_trans` | 4096x4096 | 709 µs on `metal:0` | 706 µs on `mps` | 0.99× |
 | `ger` | 4096x4096 | 1.25 ms on `metal:0` | 1.08 ms on `cpu` | 0.86× |
 | `gemm_strided_batched` | 64 x 256x256x256 | 952 µs on `metal:0` | 801 µs on `mps` | 0.84× |
-| `transpose` | 2048x2048 | 470 µs on `metal:0` | 479 µs on `mps` | **1.02×** |
-| `permute` | 32x64x32x64 | 573 µs on `metal:0` | 290 µs on `cpu` | 0.51× |
-| `concat` | 2 x 2048x2048 | 742 µs on `metal:0` | 710 µs on `mps` | 0.96× |
-| `stack` | 2 x 2048x2048 | 720 µs on `metal:0` | 546 µs on `cpu` | 0.76× |
-| `flip` | 2048x2048 | 394 µs on `cpu` | 399 µs on `cpu` | **1.01×** |
-| `roll` | 2048x2048 | 435 µs on `metal:0` | 298 µs on `cpu` | 0.68× |
-| `pad` | 2048x2048 | 598 µs on `cpu` | 377 µs on `cpu` | 0.63× |
-| `pad_reflect` | 2048x2048 | 753 µs on `metal:0` | 192 µs on `cpu` | 0.25× |
-| `repeat` | 1024x1024 x (2, 2) | 411 µs on `cpu` | 286 µs on `cpu` | 0.70× |
+| `transpose` | 2048x2048 | 459 µs on `metal:0` | 479 µs on `mps` | **1.04×** |
+| `permute` | 32x64x32x64 | 456 µs on `metal:0` | 290 µs on `cpu` | 0.64× |
+| `concat` | 2 x 2048x2048 | 654 µs on `metal:0` | 710 µs on `mps` | **1.08×** |
+| `stack` | 2 x 2048x2048 | 660 µs on `metal:0` | 546 µs on `cpu` | 0.83× |
+| `flip` | 2048x2048 | 387 µs on `metal:0` | 399 µs on `cpu` | **1.03×** |
+| `roll` | 2048x2048 | 437 µs on `metal:0` | 298 µs on `cpu` | 0.68× |
+| `pad` | 2048x2048 | 558 µs on `metal:0` | 377 µs on `cpu` | 0.68× |
+| `pad_reflect` | 2048x2048 | 842 µs on `vulkan:0` | 192 µs on `cpu` | 0.23× |
+| `repeat` | 1024x1024 x (2, 2) | 409 µs on `metal:0` | 286 µs on `cpu` | 0.70× |
 | `tril` | 2048x2048 | 418 µs on `metal:0` | 331 µs on `cpu` | 0.79× |
 | `triu` | 2048x2048 | 412 µs on `metal:0` | 330 µs on `cpu` | 0.80× |
 | `gather` | 2048x2048 | 745 µs on `metal:0` | 578 µs on `cpu` | 0.78× |
 | `index_select` | 2048x2048, 1024 rows | 154 µs on `cpu` | 88.2 µs on `cpu` | 0.57× |
 | `diagonal` | 2048x2048 | 1.7 µs on `cpu` | 2.2 µs on `cpu` | **1.32×** |
-| `depth_to_space` | 8x256x64x64, block 2 | 1.22 ms on `metal:0` | 696 µs on `mps` | 0.57× |
-| `space_to_depth` | 8x64x128x128, block 2 | 1.11 ms on `cpu` | 712 µs on `mps` | 0.64× |
+| `depth_to_space` | 8x256x64x64, block 2 | 779 µs on `metal:0` | 696 µs on `mps` | 0.89× |
+| `space_to_depth` | 8x64x128x128, block 2 | 835 µs on `metal:0` | 712 µs on `mps` | 0.85× |
 | `embedding` | 50000x256, 16384 ids | 430 µs on `metal:0` | 418 µs on `mps` | 0.97× |
 | `one_hot` | 65536 ids, 1000 classes | 4.05 ms on `vulkan:0` | 4.26 ms on `mps` | **1.05×** |
 | `scatter` | 2048x2048 | 1.02 ms on `vulkan:0` | 996 µs on `cpu` | 0.97× |
@@ -816,15 +816,15 @@ it moves its data where the tuning file says (`matmul_device()` and friends).
 | `masked_select` | 2048x2048 | 2.51 ms on `metal:0` | 1.31 ms on `mps` | 0.52× |
 | `masked_scatter` | 2048x2048 | 3.95 ms on `vulkan:0` | 2.28 ms on `mps` | 0.58× |
 | `nonzero` | 2048x2048 | 2.76 ms on `metal:0` | 734 µs on `mps` | 0.27× |
-| `unique` | 1M in [0, 4096) | 10.5 ms on `metal:0` | 2.88 ms on `mps` | 0.27× |
+| `unique` | 1M in [0, 4096) | 3.13 ms on `metal:0` | 2.88 ms on `mps` | 0.92× |
 | `arange` | 16777216 | 776 µs on `vulkan:0` | 686 µs on `mps` | 0.88× |
 | `full_like` | 2048x2048 | 327 µs on `metal:0` | 147 µs on `cpu` | 0.45× |
 | `slice_scatter` | 2048x2048 | 715 µs on `cpu` | 591 µs on `cpu` | 0.83× |
 | `select_scatter` | 2048x2048 | 355 µs on `cpu` | 188 µs on `cpu` | 0.53× |
 | `diagonal_scatter` | 2048x2048 | 327 µs on `cpu` | 199 µs on `cpu` | 0.61× |
-| `sort` | 2048x2048 | 5.46 ms on `metal:0` | 1.19 ms on `mps` | 0.22× |
-| `sort_flat` | 1M | 5.43 ms on `metal:0` | 1.50 ms on `mps` | 0.28× |
-| `argsort` | 2048x2048 | 5.49 ms on `metal:0` | 1.18 ms on `mps` | 0.22× |
+| `sort` | 2048x2048 | 5.74 ms on `metal:0` | 1.19 ms on `mps` | 0.21× |
+| `sort_flat` | 1M | 2.45 ms on `metal:0` | 1.50 ms on `mps` | 0.61× |
+| `argsort` | 2048x2048 | 5.75 ms on `metal:0` | 1.18 ms on `mps` | 0.21× |
 | `searchsorted` | 65536 sorted, 1M values | 479 µs on `metal:0` | 502 µs on `mps` | **1.05×** |
 | `bucketize` | 1M values, 1024 boundaries | 317 µs on `metal:0` | 367 µs on `mps` | **1.16×** |
 | `unsorted_segment_sum` | 4M into 1024 | 3.39 ms on `metal:0` | 832 µs on `mps` | 0.25× |
@@ -843,8 +843,8 @@ it moves its data where the tuning file says (`matmul_device()` and friends).
 | `cross_entropy` | 8192x1000 | 695 µs on `metal:0` | 912 µs on `mps` | **1.31×** |
 | `nll_loss` | 8192x1000 | 54.2 µs on `cpu` | 7.7 µs on `cpu` | 0.14× |
 | `accuracy` | 8192x1000 | 486 µs on `metal:0` | 391 µs on `mps` | 0.80× |
-| `attention` | 8x8x1024x64 | 11.1 ms on `metal:0` | 5.77 ms on `mps` | 0.52× |
-| `attention_causal` | 8x8x1024x64 | 10.3 ms on `metal:0` | 3.21 ms on `mps` | 0.31× |
+| `attention` | 8x8x1024x64 | 6.11 ms on `metal:0` | 5.77 ms on `mps` | 0.94× |
+| `attention_causal` | 8x8x1024x64 | 3.57 ms on `metal:0` | 3.21 ms on `mps` | 0.90× |
 | `lstm_cell` | 256x512 | 1.24 ms on `metal:0` | 700 µs on `mps` | 0.56× |
 | `gru_cell` | 256x512 | 545 µs on `metal:0` | 542 µs on `mps` | 0.99× |
 | `rnn_cell` | 256x512 | 321 µs on `cpu` | 320 µs on `mps` | 1.00× |
@@ -872,7 +872,7 @@ it moves its data where the tuning file says (`matmul_device()` and friends).
 | `uniform` | 2048x2048 | 278 µs on `metal:0` | 281 µs on `mps` | **1.01×** |
 | `normal` | 2048x2048 | 371 µs on `metal:0` | 297 µs on `mps` | 0.80× |
 | `bernoulli` | 2048x2048 | 269 µs on `metal:0` | 221 µs on `mps` | 0.82× |
-| `randperm` | 1M | 8.95 ms on `metal:0` | 1.35 ms on `mps` | 0.15× |
+| `randperm` | 1M | 5.64 ms on `metal:0` | 1.35 ms on `mps` | 0.24× |
 | `dropout` | 2048x2048 | 838 µs on `metal:0` | 485 µs on `mps` | 0.58× |
 | `xavier_uniform` | 4096x1024 | 306 µs on `metal:0` | 294 µs on `mps` | 0.96× |
 | `kaiming_normal` | 4096x1024 | 382 µs on `metal:0` | 318 µs on `mps` | 0.83× |
@@ -948,9 +948,11 @@ gemm | auto Apple M3 Pro, 11 threads | m=1024 n=64 k=1024 ta=0 tb=0 c=0 | device
 ## Findings
 
 <!-- findings -->
-**Rerun note.** The cases touched by the two latest rounds of GPU kernels were rerun on `metal:0` and
+**Rerun note.** The cases touched by the three latest rounds of GPU kernels were rerun on `metal:0` and
 `vulkan:0` with 5 timed calls instead of 20 (20 for the few that looked slower, which were noise), one case
-per process with a pause between, to keep the laptop's load down. Every other row is from the first full run.
+per process with a pause between, to keep the laptop's load down. The latest (2027-01-02): sort, argsort,
+`sort_flat`, unique, randperm, both attentions and the strided copies (permute, repeat, depth/space, transpose,
+flip, roll, pad, concat, stack, `bias_add`). Every other row is from the first full run.
 
 **Overall.** On Metal we are faster than MPS in 99 of 201 ops, with a geometric mean of 0.92× (0.81× after the
 first run, 0.89× after the round below). Vulkan, through MoltenVK on the same GPU, is at 0.77× (0.69×, 0.75×):
@@ -1013,14 +1015,26 @@ and backward went from 2324 to 988 µs. `client/train_bench` steps, before → n
 | `sort` | 9234 | 5949 | 1276 | 2048-element chunks in shared memory, 32-bit indices |
 
 **Where we are still far behind**, and why:
-- **Sort, argsort, unique, randperm (0.15–0.3×).** Ours is a bitonic network, O(n log² n) compares, with one
-  launch per pass across chunks. PyTorch uses a radix sort. A radix sort per backend is the fix; it is a large
-  kernel in three languages.
+- **Sort of long lines: a radix sort now (`sort_flat` 0.22× → 0.64×, unique 0.29× → 0.96×).** A line longer
+  than the bitonic network's 2048-element chunk goes through kernels/radix.h: 4-bit digits, each pass a count
+  per tile, a scan of the counts and a move that orders each tile by digit in shared memory first, so its
+  writes are coalesced. i64 keys skip the passes of digits every element shares (unique's small values take 3
+  of 16). Still behind: 32-bit keys take 8 passes where PyTorch's 8-bit digits take 4, and lines of up to 2048
+  (`sort` and `argsort` of 2048 × 2048, 0.2×) still take the bitonic network. randperm (0.26×) sorts 56-bit
+  keys, 14 passes.
 - **Dense convolution (0.5–0.7×).** Now on the matrix units too, but MPS's convolution still has a better
   register blocking and picks per-shape kernels (Winograd for 3×3). Transposed convolution is now ahead (1.1–1.8×).
-- **Causal attention (0.3×).** We write the full [L, S] score matrix and read it back; PyTorch runs a fused
-  attention kernel that never stores it. The causal mask is now applied inside the softmax kernel, which
-  removed the mask tensor but not the score matrix.
+- **Attention on Apple GPUs is one kernel now (0.48× → 0.94×, causal 0.28× → 0.90×; 528 MB → 16 MB).**
+  kernels/attention.h never stores the [L, S] scores: 64 queries a workgroup, both products on the SIMD-group
+  matrix units, the softmax on the matrices' registers, and the key tiles past a causal row's last visible key
+  skipped. Vulkan (and CUDA) keep gemm, softmax, gemm, so `vulkan:0` is still at 0.3–0.5×. What moved it: 64
+  queries a workgroup instead of 32 halved the key and value reads (6.0 ms from 10.4); 128, or prefetching
+  the next tiles into registers, cost more occupancy than they saved.
+- **Strided copies divide by multiplying (permute 0.78× → 0.98×, depth_to_space 0.78× → 1.21×).** The map
+  kernel walks an index through each dimension; a hardware division per dimension was most of a rank-4 to
+  rank-6 copy's time. Each dimension now has a magic number (Granlund–Montgomery, exact for every 32-bit
+  index): a multiply-high, an add and two shifts. repeat (0.88×) and `space_to_depth` (0.85×) are closer; pad
+  still runs a fill and then a copy (0.71×).
 - **`batch_norm`, `nonzero`, `unsorted_segment_sum`, `softmax_columns` (0.25–0.4×).** Each is still several
   generic kernels (means over non-last axes, a count then a compaction, atomics). Each would want its own
   kernel.

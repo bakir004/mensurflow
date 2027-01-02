@@ -17,6 +17,10 @@ static id<MTLComputePipelineState> pipeline_of(MetalContext& ctx, const GpuCall&
 }
 
 // Metal's limit is per pipeline: a kernel that uses many registers gets fewer threads than the device's 1024.
+bool metal_matrix_units(Device device) {
+    return metal_context(device.index).simdgroup_matrix;
+}
+
 uint32_t metal_block_limit(const GpuCall& call, Device device) {
     @autoreleasepool {
         MetalContext& ctx = metal_context(device.index);

@@ -103,8 +103,14 @@ Tensor randperm(int64_t n, uint64_t seed, Device device) {
         op_error("randperm", "n must not be negative");
     }
     const uint64_t s = seed_of(seed);
-    const Tensor keys = generated("randperm", {n}, DType::i64, device, 4, s, 0, 0, [=](Tensor& out, int64_t i) {
-        data<int64_t>(out)[i] = int64_t(mix(s, uint64_t(i)));
+    // Keys of 2·log2(n) + 16 random bits instead of 64: two of n keys then tie with a chance of about
+    // 2^-16 in all, and the GPU's radix sort skips the passes of the bits no key has.
+    int bits = 16;
+    while (bits < 64 && (uint64_t(1) << ((bits - 16) / 2)) < uint64_t(n)) {
+        bits += 2;
+    }
+    const Tensor keys = generated("randperm", {n}, DType::i64, device, 4, s, float(64 - bits), 0, [=](Tensor& out, int64_t i) {
+        data<int64_t>(out)[i] = int64_t(mix(s, uint64_t(i)) >> (64 - bits));
     });
     return argsort(keys, 0, false, {.device = device_of(keys)});
 }

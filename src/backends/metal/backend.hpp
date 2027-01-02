@@ -40,5 +40,6 @@ Tensor metal_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& wh
 // dispatch, this runs it (launch.mm).
 void metal_launch(const GpuCall& call, Device device);
 uint32_t metal_block_limit(const GpuCall& call, Device device); // the most threads call's pipeline takes
+bool metal_matrix_units(Device device);                         // SIMD-group matrices (Apple7 or later)
 
 } // namespace mensurflow

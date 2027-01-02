@@ -123,12 +123,19 @@ static void encode_start(MetalContext& metal, Device device, const Tensor& c, co
     [blit endEncoding];
 }
 
+// Zeros into the contiguous t, on the GPU.
+static void clear_on_gpu(MetalContext& metal, Device device, const Tensor& t) {
+    id<MTLBlitCommandEncoder> blit = [metal_commands(metal) blitCommandEncoder];
+    [blit fillBuffer:buffer_of(t, device)
+               range:NSMakeRange(NSUInteger(t.offset) * sizeof(float), NSUInteger(numel(t)) * sizeof(float))
+               value:0];
+    [blit endEncoding];
+}
+
 // A GPU tensor of zeros, filled on the GPU.
 static Tensor gpu_zeros(MetalContext& metal, Device device, Shape shape) {
     Tensor z = device_empty(std::move(shape), device);
-    id<MTLBlitCommandEncoder> blit = [metal_commands(metal) blitCommandEncoder];
-    [blit fillBuffer:buffer_of(z, device) range:NSMakeRange(0, NSUInteger(numel(z)) * sizeof(float)) value:0];
-    [blit endEncoding];
+    clear_on_gpu(metal, device, z);
     return z;
 }
 
@@ -183,8 +190,13 @@ Tensor metal_gemm(const Tensor& a, const Tensor& b, const Tensor* c, const GemmP
             op_a = operand("a", a, what.trans_a, device);
             op_b = operand("b", b, what.trans_b, device);
         }
+        // MPS computes alpha·A·B + beta·out and may read out even with beta = 0 (some GPUs' MPS does): out, a
+        // recycled buffer, holds whatever it held last, and 0 · inf or 0 · NaN would be NaN. So out starts as
+        // C, or as zeros.
         if (use_c) {
             encode_start(metal, device, *c, out, m, n);
+        } else {
+            clear_on_gpu(metal, device, out);
         }
         MPSMatrix* left = mps_matrix(device, op_a);
         MPSMatrix* right = mps_matrix(device, op_b);
@@ -248,6 +260,7 @@ Tensor metal_gemm_batched(const Tensor& a, const Tensor& b, const GemmParams& wh
                                                                                      beta:0.0];
         kernel.batchStart = 0;
         kernel.batchSize = NSUInteger(batch);
+        clear_on_gpu(metal, device, out); // MPS may read out even with beta = 0 (as in metal_gemm)
         [kernel encodeToCommandBuffer:metal_commands(metal)
                            leftMatrix:matrices(a, ra, ca)
                           rightMatrix:matrices(b, rb, cb)

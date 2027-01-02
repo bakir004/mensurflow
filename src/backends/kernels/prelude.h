@@ -58,6 +58,11 @@
 #define BARRIER barrier()
 #define INFINITY uintBitsToFloat(0x7f800000u)
 #define NAN uintBitsToFloat(0x7fc00000u)
+uint mf_mulhi(uint a, uint b) {
+    uint high, low;
+    umulExtended(a, b, high, low);
+    return high;
+}
 #define mf_float_bits(x) floatBitsToUint(x)
 #define mf_bits_float(x) uintBitsToFloat(x)
 // GLSL's names for C's math functions.
@@ -98,6 +103,7 @@ typedef uchar u8;
 #define MF_SUBGROUPS mf_subgroups
 #define mf_shuffle_down(v, d) simd_shuffle_down(v, ushort(d))
 #define mf_broadcast0(v) simd_broadcast_first(v)
+#define mf_mulhi(a, b) mulhi(a, b)
 #define BARRIER threadgroup_barrier(mem_flags::mem_threadgroup)
 #define mf_float_bits(x) as_type<uint>(x)
 #define mf_bits_float(x) as_type<float>(x)
@@ -145,6 +151,7 @@ __device__ inline unsigned mf_warp_mask() {
 }
 #define mf_shuffle_down(v, d) __shfl_down_sync(mf_warp_mask(), v, d)
 #define mf_broadcast0(v) __shfl_sync(mf_warp_mask(), v, 0)
+#define mf_mulhi(a, b) __umulhi(a, b)
 #define BARRIER __syncthreads()
 #define INFINITY __int_as_float(0x7f800000)
 #define NAN __int_as_float(0x7fc00000)
@@ -195,6 +202,13 @@ __device__ inline unsigned mf_warp_mask() {
             mf_rest /= shape[mf_d];                                     \
         }                                                               \
     }
+
+// n / d for every 32-bit n and a divisor d of at least 2, by a multiply-high and shifts instead of the
+// GPU's slow integer division: magic and shift from the host's magic_divider (src/tensor/layout.cpp).
+MF_FN u32 mf_divide(u32 n, u32 magic, u32 shift) {
+    const u32 t = mf_mulhi(n, magic);
+    return (t + ((n - t) >> 1u)) >> (shift - 1u);
+}
 
 // ---- the mf_* functions of the elementwise table (src/ops/elementwise/table.def) ----
 // Those every GPU's library lacks or defines differently from the CPU (src/backends/cpu/elementwise/prelude.hpp):

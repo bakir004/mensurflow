@@ -66,6 +66,17 @@ MapLoop map_loop(const Tensor& out, std::initializer_list<const Tensor*> inputs)
     return loop;
 }
 
+void magic_divider(uint32_t d, uint32_t& magic, uint32_t& shift) {
+    if (d < 2) {
+        throw std::logic_error("mensurflow: internal: magic_divider needs a divisor of at least 2");
+    }
+    shift = 0;
+    while ((uint64_t(1) << shift) < d) {
+        ++shift;
+    }
+    magic = uint32_t((uint64_t(1) << 32) * ((uint64_t(1) << shift) - d) / d + 1);
+}
+
 GpuMapParams gpu_map_params(const char* op, const MapLoop& loop, float a, float b) {
     const int dims = int(loop.shape.size());
     if (dims > gpu_map_dims) {
@@ -104,6 +115,9 @@ GpuMapParams gpu_map_params(const char* op, const MapLoop& loop, float a, float 
         p.o_str[d] = uint32_t(loop.strides[0][size_t(d)]); // two's complement for a negative stride
         p.x_str[d] = uint32_t(loop.strides[1][size_t(d)]);
         p.y_str[d] = uint32_t(loop.strides[size_t(y)][size_t(d)]);
+        if (dims > 1 && p.shape[d] >= 2) { // the kernel walks only these (coalesce leaves no size 1; 0 runs nothing)
+            magic_divider(p.shape[d], p.magic[d], p.shift[d]);
+        }
     }
     return p;
 }

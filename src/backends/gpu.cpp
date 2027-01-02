@@ -3,6 +3,7 @@
 
 #include "backends/cpu/backend.hpp"
 #include "ops/ops.hpp"
+#include <mensurflow/movement.hpp>
 #include "runtime/memory.hpp"
 #include "tensor/layout.hpp"
 #include "tensor/tensor.hpp"
@@ -86,6 +87,12 @@ static const char* kernel_text(const std::string& name) {
         },
         {"sort",
 #include "kernels/sort.inc"
+        },
+        {"radix",
+#include "kernels/radix.inc"
+        },
+        {"attention",
+#include "kernels/attention.inc"
         },
         {"search",
 #include "kernels/search.inc"
@@ -509,7 +516,7 @@ void gpu_scan(bool product, const Tensor& out, const Tensor& x, int axis, bool r
     // Enough lines: one piece each. Otherwise the lines are cut into pieces, whose totals (a first reduce)
     // are scanned, so each piece starts from the total of the pieces before it: up to about 1024
     // workgroups of at least a tile each (mode 0), or 16K threads of at least 32 elements each (mode 1).
-    const int64_t pieces = p.mode == 1 ? std::clamp<int64_t>(4096 / p.lines, 1, std::max<int64_t>(size / 32, 1))
+    const int64_t pieces = p.mode == 1 ? std::clamp<int64_t>(16384 / p.lines, 1, std::max<int64_t>(size / 32, 1))
                                        : std::clamp<int64_t>(1024 / p.lines, 1, (size + 1023) / 1024);
     if (pieces == 1) {
         p.piece = p.size;
@@ -1006,6 +1013,76 @@ struct SortParams {
     uint32_t lines, size, padded, inner, k, j, descending, chunk;
 };
 
+struct RadixParams {
+    uint32_t lines, size, inner, n, tiles, shift, value_bits, descending;
+};
+
+// Lines longer than the bitonic network's shared-memory chunk (kernels/radix.h): 4-bit digits of the
+// value's key from the lowest (8 passes for 32-bit values, 16 for i64, 1 for bool), then of the line number
+// when there are several lines. Each pass counts the digits of each tile of 1024 elements, scans the
+// counts, and moves every element to its place, between two pairs of work buffers.
+static void radix_sort(const Tensor& values, const Tensor& indices, const Tensor& x, int64_t outer, int64_t size,
+                       int64_t inner, bool descending, const Kernel& how) {
+    const int64_t lines = outer * inner, n = lines * size;
+    if (n > int64_t(INT32_MAX)) {
+        throw std::invalid_argument("mensurflow: sort: the GPU kernel sorts fewer than 2^31 elements at once");
+    }
+    const uint32_t block = 128, tile = block * 8; // radix.h's BLOCK · MF_RADIX_ITEMS
+    RadixParams p = {};
+    p.lines = uint32_t(lines);
+    p.size = uint32_t(size);
+    p.inner = uint32_t(inner);
+    p.n = uint32_t(n);
+    p.tiles = uint32_t((n + tile - 1) / tile);
+    p.value_bits = x.dtype == DType::i64 ? 64 : x.dtype == DType::boolean ? 4 : 32;
+    p.descending = descending ? 1 : 0;
+    uint32_t line_bits = 0;
+    while (line_bits < 32 && (uint64_t(lines - 1) >> line_bits) != 0) {
+        line_bits += 4;
+    }
+    Tensor keys[2] = {device_empty({n}, how.device, Writer::gpu, x.dtype), device_empty({n}, how.device, Writer::gpu, x.dtype)};
+    Tensor index[2] = {device_empty({n}, how.device, Writer::gpu, DType::i32),
+                       device_empty({n}, how.device, Writer::gpu, DType::i32)};
+    Tensor counts = device_empty({int64_t(16) * p.tiles}, how.device, Writer::gpu, DType::i32);
+    Tensor offsets = device_empty(counts.shape, how.device, Writer::gpu, DType::i32);
+    GpuCall call;
+    call.kernel = "radix";
+    call.variant = id('x', x.dtype);
+    call.block = block;
+    int from = 0; // the buffers holding the current order
+    const auto run = [&](uint32_t op, uint64_t groups) {
+        call.op = op;
+        call.buffers = {{&x, false}, {&keys[from], true}, {&index[from], true}, {&keys[1 - from], true},
+                        {&index[1 - from], true}, {&counts, true}, {&offsets, false}, {&values, true}, {&indices, true}};
+        call.params = params_bytes(p);
+        call.groups = uint32_t(std::clamp<uint64_t>(groups, 1, most_groups));
+        gpu_launch(call, how.device);
+    };
+    run(0, (n + block - 1) / block);
+    // i64 keys: the value digits some element differs in from the first (a bit each), read back so the
+    // passes of the others, which would move nothing, are skipped. Values of 32 bits take every pass: the
+    // wait for the plan would cost more than the passes it could save.
+    uint32_t moves = ~0u;
+    if (x.dtype == DType::i64) {
+        run(4, p.tiles);
+        moves = 0;
+        for (int64_t bits : read_ints(slice(counts, 0, 0, p.tiles))) {
+            moves |= uint32_t(bits);
+        }
+    }
+    for (uint32_t shift = 0; shift < p.value_bits + line_bits; shift += 4) {
+        if (shift < p.value_bits && (moves >> (shift / 4) & 1u) == 0) {
+            continue;
+        }
+        p.shift = shift;
+        run(1, p.tiles);
+        gpu_scan(false, offsets, counts, 0, false, how);
+        run(2, p.tiles);
+        from = 1 - from;
+    }
+    run(3, (n + block - 1) / block);
+}
+
 void gpu_sort(const Tensor& values, const Tensor& indices, const Tensor& x, int axis, bool descending, const Kernel& how) {
     int64_t outer = 1, size = x.shape[size_t(axis)], inner = 1;
     for (int d = 0; d < rank(x); ++d) {
@@ -1016,6 +1093,9 @@ void gpu_sort(const Tensor& values, const Tensor& indices, const Tensor& x, int 
     int64_t padded = 1;
     while (padded < size) {
         padded *= 2;
+    }
+    if (padded > 2048) {
+        return radix_sort(values, indices, x, outer, size, inner, descending, how);
     }
     SortParams p = {};
     p.lines = index32("sort", outer * inner);
@@ -1191,6 +1271,43 @@ struct GpuTriangleParams { // triangle.h's TriangleParams
     uint32_t count, rows, columns, x_off;
     int32_t diagonal;
 };
+
+bool gpu_matrix_units(Device device) {
+    switch (device.kind) {
+#if MENSURFLOW_HAS_METAL
+    case DeviceKind::metal:
+        return metal_matrix_units(device);
+#endif
+    default:
+        return false;
+    }
+}
+
+struct AttentionParams { // attention.h's
+    uint32_t batch, l, s, d, dv, causal;
+    int32_t shift;
+    float scale;
+};
+
+Tensor gpu_attention(const Tensor& q, const Tensor& k, const Tensor& v, bool causal, float scale, const Kernel& how) {
+    const int64_t batch = q.shape[0], l = q.shape[1], d = q.shape[2], s = k.shape[1], dv = v.shape[2];
+    Tensor out = device_empty({batch, l, dv}, how.device, Writer::gpu);
+    if (numel(out) == 0) {
+        return out;
+    }
+    const AttentionParams p = {uint32_t(batch), uint32_t(l), uint32_t(s), uint32_t(d), uint32_t(dv), causal ? 1u : 0u,
+                               int32_t(s - l), scale};
+    GpuCall call;
+    call.kernel = "attention";
+    call.variant = "x0";
+    call.op = uint32_t((d + 7) / 8 + 16 * ((dv + 7) / 8));
+    call.buffers = {{&q, false}, {&k, false}, {&v, false}, {&out, true}};
+    call.params = params_bytes(p);
+    call.block = 256; // 64 queries a workgroup (kernels/attention.h)
+    call.groups = uint32_t(std::min<int64_t>(batch * ((l + 63) / 64), int64_t(most_groups)));
+    gpu_launch(call, how.device);
+    return out;
+}
 
 Tensor gpu_triangle(const Tensor& x, int64_t diagonal, bool upper, Device device) {
     require_small_storage(upper ? "triu" : "tril", x);

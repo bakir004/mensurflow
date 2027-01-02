@@ -50,8 +50,8 @@ for (u32 i = GID; i < p.n; i += NTHREADS) {
 #elif O_ID == 3
     out_[i] = u8(mf_unit(seed, u64(i)) < p.a ? 1u : 0u);
 #else
-    if (op == 3) { // the hash itself: randperm's sort keys (O_ID 2)
-        out_[i] = O_T(i64(mf_mix(seed, u64(i))));
+    if (op == 3) { // the hash's top 64 - a bits: randperm's sort keys (O_ID 2)
+        out_[i] = O_T(i64(mf_mix(seed, u64(i)) >> u32(p.a)));
     } else {
         const i64 start = i64(mf_u64(p.start_hi, p.start_lo));
         const i64 step = i64(mf_u64(p.step_hi, p.step_lo));

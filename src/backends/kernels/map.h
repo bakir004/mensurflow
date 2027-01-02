@@ -2,14 +2,16 @@
 // broadcast to. OP is the op's code (0 for cast). A variant is an (X_ID, O_ID) pair; it has the ops whose
 // kinds take that pair: F ops f32 to f32, N ops a number type to itself, I ops an integer to itself, A ops
 // any type to itself, P ops any type to bool, FP ops f32 to bool, cast any type to any other. Each thread
-// takes outputs i, i + NTHREADS, ...: it walks i's index into the output's, x's and y's offsets. Most maps
-// merge into one dimension (contiguous tensors, a scalar broadcast): those skip the walk's divisions.
+// takes outputs i, i + NTHREADS, ...: it walks i's index into the output's, x's and y's offsets, dividing
+// by each dimension's size with its magic number (mf_divide). Most maps merge into one dimension (contiguous
+// tensors, a scalar broadcast): those skip the walk.
 #if MF_PART == 1
 
 struct MapParams {
     u32 n, rank, o_off, x_off, y_off;
     f32 a, b;
     u32 shape[6], o_str[6], x_str[6], y_str[6];
+    u32 magic[6], shift[6]; // dividing by shape[d] (mf_divide)
 };
 
 // cast: to bool nonzero; f32 to an integer truncated toward 0, NaN and out-of-range values giving the
@@ -87,9 +89,9 @@ if (p.rank == 1u) {
 for (u32 i = GID; i < p.n; i += NTHREADS) {
     u32 oo = p.o_off, xo = p.x_off, yo = p.y_off, rest = i;
     for (int d = int(p.rank) - 1; d >= 0; --d) {
-        const u32 size = p.shape[d];
-        const u32 at = rest % size;
-        rest /= size;
+        const u32 next = mf_divide(rest, p.magic[d], p.shift[d]);
+        const u32 at = rest - next * p.shape[d];
+        rest = next;
         oo += at * p.o_str[d];
         xo += at * p.x_str[d];
         yo += at * p.y_str[d];

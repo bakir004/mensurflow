@@ -153,7 +153,9 @@ Above 1× would mean we're faster.
   completeness.
 
 **Next, for training speed,** in order of gain:
-1. a fused attention with its own backward (the transformer's largest gap);
+1. a backward for the fused attention (the transformer's largest gap): the forward is one kernel on Apple
+   GPUs now (`mf::attention`), but training still composes matmul, softmax and matmul so it can be
+   differentiated;
 2. a better register blocking for dense conv, and Winograd for 3×3;
 3. fusing the remaining elementwise chains of the backward formulas (layer norm's, the losses'); the graph
    layer planned in `FINAL_PLAN.md` would fuse them in general.

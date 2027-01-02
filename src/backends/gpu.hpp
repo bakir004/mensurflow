@@ -178,6 +178,13 @@ Tensor gpu_pool(int op, const Tensor& x, const PoolShape& s, Device device, Tens
 
 // tril (upper false) or triu of the contiguous f32 x [..., rows, columns] into a new tensor (kernels/triangle.h).
 Tensor gpu_triangle(const Tensor& x, int64_t diagonal, bool upper, Device device);
+// Whether device has matrix multiply units our kernels use (an Apple7 or later Metal GPU): gpu_gemm and
+// gpu_attention run only there.
+bool gpu_matrix_units(Device device);
+// softmax(scale · q kᵀ) v in one kernel (kernels/attention.h): q [batch, l, d], k [batch, s, d], v [batch, s, dv],
+// all contiguous, d and dv at most 64; causal hides key j from query i when j > i + s - l. Only where
+// gpu_matrix_units.
+Tensor gpu_attention(const Tensor& q, const Tensor& k, const Tensor& v, bool causal, float scale, const Kernel& how);
 
 // out [segments, D] = the sums of the row ranges [bounds[s], bounds[s + 1]) of the contiguous f32 data
 // [N, D] (D: the product of data's other axes); bounds i64 [segments + 1], contiguous.

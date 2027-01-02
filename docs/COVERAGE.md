@@ -48,7 +48,9 @@ time, by Metal and NVRTC). So Metal, Vulkan and CUDA run exactly the same kernel
 | `scatter` | writes at indices: assign, or atomically add, multiply, max or min | `scatter`, `scatter_reduce`, `index_put`, `one_hot`, `scatter_nd`, the unsorted segment ops |
 | `offsets` | flat offsets from n-d indices | `index_put`, `gather_nd`, `scatter_nd` |
 | `compact` | keeps the marked elements, in order (a scan of the mask, then a write) | `masked_select`, `nonzero`, `unique` |
-| `sort` | bitonic sort along an axis, with indices: every pass on up to 2048 elements in shared memory, 32-bit work indices (Apple GPUs have no 64-bit integer units) | `sort`, `argsort`, `unique`, `randperm` |
+| `sort` | bitonic sort along an axis, with indices: every pass on up to 2048 elements in shared memory, 32-bit work indices (Apple GPUs have no 64-bit integer units) | `sort`, `argsort`, `unique`, `randperm` of lines up to 2048 |
+| `radix` | stable LSD radix sort of lines longer than that: 4-bit digits, per pass a count per tile, a `scan` of the counts and a move ordered by digit in shared memory; passes of digits every key shares are skipped | the same ops, longer lines |
+| `attention` | fused attention on Apple GPUs' SIMD-group matrix units: the scores never stored, the softmax on the matrices' registers, causal tiles skipped | `attention` on Metal (no mask, head dims up to 64) |
 | `search` | binary search | `searchsorted`, `bucketize`, `segment_sum`'s ranges |
 | `segments` | a workgroup per contiguous range of rows | `segment_sum` |
 
@@ -131,7 +133,7 @@ Every op that runs a kernel can be tuned per device with `--autotune`; a compose
 | `global_avg_pool2d`, `global_max_pool2d` | C: `mean` or `max` over H and W | K(reduce) |
 | `max_pool2d_with_indices` | C: `max` and `argmax` over the window view, the window index mapped to the input's by integer ops | K(pool) |
 | `upsample_nearest2d`, `upsample_bilinear2d` | C: `index_select` and elementwise ops | K(pool) |
-| `attention` (mask, causal) | C: `gemm_strided_batched`, `softmax`, `gemm_strided_batched` | the same, with the causal mask inside K(rows) |
+| `attention` (mask, causal) | C: `gemm_strided_batched`, `softmax`, `gemm_strided_batched` | Metal (Apple7+, no mask, head dims up to 64): K(attention), one kernel; otherwise the same three, with the causal mask inside K(rows) |
 | `lstm_cell`, `gru_cell`, `rnn_cell` | C: `gemm` and elementwise ops | same |
 | `einsum` | C: `permute`, `reshape`, `gemm_strided_batched`, `sum`, `diagonal` | same |
 | `pairwise_squared_distances` | C: `gemm`, `sum_of_squares`, `add` | same |
@@ -185,8 +187,8 @@ Every op that runs a kernel can be tuned per device with `--autotune`; a compose
 - **Composed ops cost extra passes over memory:** `logsumexp`, the losses, `batch_norm` and the optimizers are
   several kernels each, where a fused kernel would read the input once. [`OPS_BENCHMARKS.md`](OPS_BENCHMARKS.md)
   shows where that costs the most.
-- **Three GPU kernels are well behind PyTorch** (see the findings in [`OPS_BENCHMARKS.md`](OPS_BENCHMARKS.md)):
-  - **attention** writes the whole [L, S] score matrix where PyTorch runs a fused flash-attention kernel;
-  - **sort** is a bitonic network (O(n log² n)) where PyTorch uses a radix or merge sort;
-  - **dense convolution** is a portable implicit gemm, where PyTorch's MPS convolution uses Apple's simdgroup
-    matrix instructions.
+- **GPU kernels still behind PyTorch** (see the findings in [`OPS_BENCHMARKS.md`](OPS_BENCHMARKS.md)):
+  - **attention on Vulkan and CUDA** writes the whole [L, S] score matrix (the fused kernel is Metal-only);
+  - **sort** of lines up to 2048 is a bitonic network, and the radix sort takes 4-bit digits where PyTorch's
+    take 8;
+  - **dense convolution**, where PyTorch's MPS convolution has a better register blocking and Winograd for 3×3.

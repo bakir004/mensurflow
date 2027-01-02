@@ -44,8 +44,14 @@ struct GpuMapParams {
     uint32_t n, rank, o_off, x_off, y_off;
     float a, b;
     uint32_t shape[gpu_map_dims], o_str[gpu_map_dims], x_str[gpu_map_dims], y_str[gpu_map_dims];
+    uint32_t magic[gpu_map_dims], shift[gpu_map_dims]; // dividing by shape[d] (magic_divider)
 };
-static_assert(sizeof(GpuMapParams) == 124);
+static_assert(sizeof(GpuMapParams) == 172);
+
+// The multiplier and shift that divide any 32-bit n by d >= 2 in a kernel (prelude.h's mf_divide): shift is
+// ceil(log2 d) and magic the low 32 bits of floor(2^(32 + shift) / d) + 1, Granlund and Montgomery's
+// round-up method, exact for every 32-bit n.
+void magic_divider(uint32_t d, uint32_t& magic, uint32_t& shift);
 
 // Throws std::invalid_argument naming `op` when the map has more dimensions or elements than that.
 GpuMapParams gpu_map_params(const char* op, const MapLoop& loop, float a, float b);
